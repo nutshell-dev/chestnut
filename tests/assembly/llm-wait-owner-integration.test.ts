@@ -24,9 +24,12 @@ import { legacyTestProviderFactory } from '../helpers/llm-provider.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createLLMOrchestrator } from '../../src/foundation/llm-orchestrator/orchestrator.js';
 import {
+  DEFAULT_LLM_TIMEOUT_MS,
   LLM_RECOVERY_RETRY_INITIAL_DELAY_MS,
+  LLM_RECOVERY_QUOTA_INITIAL_DELAY_MS,
   LLM_RECOVERY_COOLDOWN_MS,
 } from '../../src/foundation/llm-orchestrator/defaults.js';
+import { SUBAGENT_TIMEOUT_MS } from '../../src/core/subagent/constants.js';
 import type {
   LLMEvent,
   LLMEventSink,
@@ -54,11 +57,6 @@ import { makeTestRegistry } from '../helpers/task-system.js';
 import { testProviderConnection } from '../helpers/llm-provider.js';
 
 const FULL_ID = '550e8400-e29b-41d4-a716-446655440000';
-const ASSEMBLY_PROVIDER_TIMEOUT_MS = 1000; // 1s provider 预算，集成测试不执行真实网络调用。
-const LLM_WAIT_TASK_TIMEOUT_MS = 600_000; // 10 分钟任务窗口，覆盖 owner 探针下界。
-const PERMANENT_WAIT_TASK_TIMEOUT_MS = 3_600_000; // 1 小时任务窗口，覆盖 permanent cooldown。
-const TEST_CIRCUIT_RESET_TIMEOUT_MS = 30_000; // 30s 测试 breaker 复位预算，对齐 transient 初值。
-const POST_RECOVERY_OBSERVATION_MS = 120_000; // 恢复后观察 2 分钟，低于 5 分钟健康复检 TTL。
 const OK_RESPONSE: LLMResponse = {
   content: [{ type: 'text', text: 'ok' }],
   stop_reason: 'end_turn',
@@ -95,7 +93,7 @@ function providerConfig(
     apiKey: `key-${name}`,
     model: `model-${name}`,
     temperature: 0,
-    timeoutMs: ASSEMBLY_PROVIDER_TIMEOUT_MS,
+    timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     apiFormat: 'anthropic',
     ...extra,
   });
@@ -181,7 +179,7 @@ function makeValidTask(overrides: Partial<SubAgentTask> = {}): SubAgentTask {
     id: FULL_ID as SubAgentTask['id'],
     shortId: '550e8400' as SubAgentTask['shortId'],
     intent: 'test',
-    timeoutMs: LLM_WAIT_TASK_TIMEOUT_MS,  // 等待窗口须覆盖 owner 探针下界（expiresAt 语义归 ATS）
+    timeoutMs: SUBAGENT_TIMEOUT_MS * 2,  // 等待窗口须覆盖 owner 探针下界（expiresAt 语义归 ATS）
     maxSteps: 1,
     parentClawId: 'parent',
     createdAt: new Date().toISOString(),
@@ -221,7 +219,7 @@ function makeAssembledStack(primaryBehavior: Behavior, fallbackBehavior: Behavio
     maxAttempts: 1,
     retryDelayMs: 0,
     events: sink,
-    circuitBreaker: { failureThreshold: 1, resetTimeoutMs: TEST_CIRCUIT_RESET_TIMEOUT_MS },
+    circuitBreaker: { failureThreshold: 1, resetTimeoutMs: LLM_RECOVERY_RETRY_INITIAL_DELAY_MS },
     providerFactory: legacyTestProviderFactory((connection: ProviderConnection) =>
         adapters.get((sameName ? connection.model : connection.providerId) ?? '')!,),
   };
@@ -343,7 +341,7 @@ describe('Phase 1934 Step C：owner→Assembly→ATS 集成', () => {
     expect(resumedEvents.length).toBe(1);
     // 成功唤醒不产生新的业务等待事实；后台自主复检不属于业务等待调度。
     expect(onWaitScheduled).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(POST_RECOVERY_OBSERVATION_MS);
+    await vi.advanceTimersByTimeAsync(LLM_RECOVERY_QUOTA_INITIAL_DELAY_MS);
     // ephemeral 显式一次性 probe 完成后不在 ready/at continuation 自主重排。
     expect(p.calls()).toBe(2);
     expect(f.calls()).toBe(1);
@@ -354,7 +352,7 @@ describe('Phase 1934 Step C：owner→Assembly→ATS 集成', () => {
   it('Phase 2034 C：permanent 全故障按 cooldown 持续 probe，gate 就绪后恢复移动', async () => {
     const stack = makeAssembledStack('auth', 'auth');
     const { owner, p, f, fs, fileMap, system, execution, onWaitScheduled } = stack;
-    const task = makeValidTask({ timeoutMs: PERMANENT_WAIT_TASK_TIMEOUT_MS });
+    const task = makeValidTask({ timeoutMs: SUBAGENT_TIMEOUT_MS * 12 });
     fileMap.set(`tasks/queues/running/${task.id}.json`, JSON.stringify(task));
 
     await executeSubAgentTask(task, new AbortController().signal, {

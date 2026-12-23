@@ -365,16 +365,15 @@ describe('PiAiAdapter — openai-completions 协议', () => {
   });
 
   it('内部超时 → LLMTimeoutError', async () => {
-    const NOMINAL_TIMEOUT_MS = 10_000;
     vi.useFakeTimers();
     try {
       vi.stubGlobal('fetch', vi.fn().mockImplementation((_u: string, init: RequestInit) =>
         new Promise((_resolve, reject) => {
           init.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
         })));
-      const adapter = createLLMProvider(baseConfig({ timeoutMs: NOMINAL_TIMEOUT_MS }));
+      const adapter = createLLMProvider(baseConfig({ timeoutMs: DEFAULT_LLM_TIMEOUT_MS }));
       const pending = adapter.call({ messages: [{ role: 'user', content: 'hi' }] }).catch((e) => e);
-      await vi.advanceTimersByTimeAsync(NOMINAL_TIMEOUT_MS);
+      await vi.advanceTimersByTimeAsync(DEFAULT_LLM_TIMEOUT_MS);
       expect(await pending).toBeInstanceOf(LLMTimeoutError);
     } finally {
       vi.useRealTimers();
@@ -680,8 +679,6 @@ describe('PiAiAdapter — Phase 2012 成功响应 context enforcement', () => {
  * 由测试显式推进每一帧与超时时间，不依赖墙钟等待。
  */
 describe('PiAiAdapter — Phase 1941 时限分层（stream 首事件时限 vs call 总时长）', () => {
-  const NOMINAL_STREAM_TIMEOUT_MS = 10_000;
-  const NOMINAL_CALL_TIMEOUT_MS = 10_000;
 
   interface ControllableSse {
     response: Response;
@@ -773,13 +770,13 @@ describe('PiAiAdapter — Phase 1941 时限分层（stream 首事件时限 vs ca
         notifyFetchStarted();
         return sse.response;
       }));
-      const adapter = createLLMProvider(baseConfig({ timeoutMs: NOMINAL_STREAM_TIMEOUT_MS }));
+      const adapter = createLLMProvider(baseConfig({ timeoutMs: DEFAULT_LLM_TIMEOUT_MS }));
       const pending = collectStream(adapter).catch((e) => e);
       await fetchStarted;
-      await vi.advanceTimersByTimeAsync(NOMINAL_STREAM_TIMEOUT_MS);
+      await vi.advanceTimersByTimeAsync(DEFAULT_LLM_TIMEOUT_MS);
       const err = await pending;
       expect(err).toBeInstanceOf(LLMTimeoutError);
-      expect((err as LLMTimeoutError).context).toMatchObject({ provider: 'test-provider', timeoutMs: NOMINAL_STREAM_TIMEOUT_MS });
+      expect((err as LLMTimeoutError).context).toMatchObject({ provider: 'test-provider', timeoutMs: DEFAULT_LLM_TIMEOUT_MS });
     } finally {
       vi.useRealTimers();
     }
@@ -796,7 +793,7 @@ describe('PiAiAdapter — Phase 1941 时限分层（stream 首事件时限 vs ca
         notifyFetchStarted();
         return sse.response;
       }));
-      const adapter = createLLMProvider(baseConfig({ timeoutMs: NOMINAL_STREAM_TIMEOUT_MS }));
+      const adapter = createLLMProvider(baseConfig({ timeoutMs: DEFAULT_LLM_TIMEOUT_MS }));
       const iter = adapter.stream({ messages: [{ role: 'user', content: 'hi' }] });
       const firstP = iter.next();
       await fetchStarted;
@@ -804,7 +801,7 @@ describe('PiAiAdapter — Phase 1941 时限分层（stream 首事件时限 vs ca
       const first = await firstP;
       expect(first.done).toBe(false);
       // 首 event 已交付且握手 timer 已清除；跨越多个标称时限也不得误杀后续流。
-      await vi.advanceTimersByTimeAsync(NOMINAL_STREAM_TIMEOUT_MS * 3);
+      await vi.advanceTimersByTimeAsync(DEFAULT_LLM_TIMEOUT_MS * 3);
       sse.pushAll();
       const chunks: ProviderStreamChunk[] = first.done ? [] : [first.value];
       for await (const chunk of iter) chunks.push(chunk);
@@ -827,7 +824,7 @@ describe('PiAiAdapter — Phase 1941 时限分层（stream 首事件时限 vs ca
         notifyFetchStarted();
         return sse.response;
       }));
-      const adapter = createLLMProvider(baseConfig({ timeoutMs: NOMINAL_STREAM_TIMEOUT_MS }));
+      const adapter = createLLMProvider(baseConfig({ timeoutMs: DEFAULT_LLM_TIMEOUT_MS }));
       const iter = adapter.stream({ messages: [{ role: 'user', content: 'hi' }] });
       const firstP = iter.next();
       await fetchStarted;
@@ -837,7 +834,7 @@ describe('PiAiAdapter — Phase 1941 时限分层（stream 首事件时限 vs ca
       // 消费方提前 return（等价 break for-await）→ generator finally 必须跑 cleanup。
       await iter.return(undefined);
       expect(vi.getTimerCount()).toBe(0);
-      await vi.advanceTimersByTimeAsync(NOMINAL_STREAM_TIMEOUT_MS * 2);
+      await vi.advanceTimersByTimeAsync(DEFAULT_LLM_TIMEOUT_MS * 2);
     } finally {
       vi.useRealTimers();
     }
@@ -855,14 +852,14 @@ describe('PiAiAdapter — Phase 1941 时限分层（stream 首事件时限 vs ca
         notifyFetchStarted();
         return sse.response;
       }));
-      const adapter = createLLMProvider(baseConfig({ timeoutMs: NOMINAL_STREAM_TIMEOUT_MS }));
+      const adapter = createLLMProvider(baseConfig({ timeoutMs: DEFAULT_LLM_TIMEOUT_MS }));
       const iter = adapter.stream({ messages: [{ role: 'user', content: 'hi' }], signal: controller.signal });
       const firstP = iter.next();
       await fetchStarted;
       sse.pushNext();
       const first = await firstP;
       expect(first.done).toBe(false);
-      await vi.advanceTimersByTimeAsync(NOMINAL_STREAM_TIMEOUT_MS * 2);
+      await vi.advanceTimersByTimeAsync(DEFAULT_LLM_TIMEOUT_MS * 2);
       const nextP = iter.next().catch((e) => e);
       controller.abort({ type: 'user' });
       const err = await nextP;
@@ -884,7 +881,7 @@ describe('PiAiAdapter — Phase 1941 时限分层（stream 首事件时限 vs ca
         notifyFetchStarted();
         return sse.response;
       }));
-      const adapter = createLLMProvider(baseConfig({ timeoutMs: NOMINAL_STREAM_TIMEOUT_MS }));
+      const adapter = createLLMProvider(baseConfig({ timeoutMs: DEFAULT_LLM_TIMEOUT_MS }));
       const pending = collectStream(adapter, { signal: controller.signal }).catch((e) => e);
       await fetchStarted;
       controller.abort({ type: 'user' });
@@ -907,14 +904,14 @@ describe('PiAiAdapter — Phase 1941 时限分层（stream 首事件时限 vs ca
         notifyFetchStarted();
         return sse.response;
       }));
-      const adapter = createLLMProvider(baseConfig({ timeoutMs: NOMINAL_CALL_TIMEOUT_MS }));
+      const adapter = createLLMProvider(baseConfig({ timeoutMs: DEFAULT_LLM_TIMEOUT_MS }));
       const pending = adapter.call({ messages: [{ role: 'user', content: 'hi' }] }).catch((e) => e);
       await fetchStarted;
       sse.pushNext();
-      await vi.advanceTimersByTimeAsync(NOMINAL_CALL_TIMEOUT_MS);
+      await vi.advanceTimersByTimeAsync(DEFAULT_LLM_TIMEOUT_MS);
       const err = await pending;
       expect(err).toBeInstanceOf(LLMTimeoutError);
-      expect((err as LLMTimeoutError).context).toMatchObject({ provider: 'test-provider', timeoutMs: NOMINAL_CALL_TIMEOUT_MS });
+      expect((err as LLMTimeoutError).context).toMatchObject({ provider: 'test-provider', timeoutMs: DEFAULT_LLM_TIMEOUT_MS });
     } finally {
       vi.useRealTimers();
     }

@@ -17,6 +17,7 @@ import type { Tool } from '../../../src/foundation/tool-protocol/index.js';
 import type { ExecContext } from '../../../src/foundation/tool-protocol/index.js';
 import { makeExecContext } from '../../helpers/exec-context.js';
 import { makeAudit } from '../../helpers/audit.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
 
 describe('ToolExecutor timeout cleanup barrier (phase 1269 Step D)', () => {
   let registry: ToolRegistryImpl;
@@ -131,7 +132,6 @@ describe('ToolExecutor timeout cleanup barrier (phase 1269 Step D)', () => {
     expect(toolExec[0]).toContain('cleanup=pending');
   });
 
-  const NO_CLEANUP_EXECUTION_BUDGET_MS = 5_000;
 
   it('fast normal tool: no cleanup wait, no cleanup field, success audit unchanged (反向 5)', async () => {
     const tool: Tool = {
@@ -147,7 +147,7 @@ describe('ToolExecutor timeout cleanup barrier (phase 1269 Step D)', () => {
     const executor = new ToolExecutorImpl(registry, 60_000);
 
     const result = await executor.execute({
-      toolName: 'fast', args: {}, ctx: makeCtx(audit), timeoutMs: NO_CLEANUP_EXECUTION_BUDGET_MS,
+      toolName: 'fast', args: {}, ctx: makeCtx(audit), timeoutMs: WAIT_FOR_DEFAULT_BUDGET_MS,
     });
 
     expect(result.success).toBe(true);
@@ -175,7 +175,7 @@ describe('ToolExecutor timeout cleanup barrier (phase 1269 Step D)', () => {
     const executor = new ToolExecutorImpl(registry, 60_000);
 
     const result = await executor.execute({
-      toolName: 'failing', args: {}, ctx: makeCtx(audit), timeoutMs: NO_CLEANUP_EXECUTION_BUDGET_MS,
+      toolName: 'failing', args: {}, ctx: makeCtx(audit), timeoutMs: WAIT_FOR_DEFAULT_BUDGET_MS,
     });
 
     expect(result.success).toBe(false);

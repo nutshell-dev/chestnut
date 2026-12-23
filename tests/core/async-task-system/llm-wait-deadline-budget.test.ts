@@ -23,6 +23,8 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { executeSubAgentTask } from '../../../src/core/async-task-system/subagent-executor.js';
+import { SUBAGENT_TIMEOUT_MS } from '../../../src/core/subagent/constants.js';
+import { DEFAULT_RESET_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
@@ -46,11 +48,8 @@ const FULL_ID_A = '550e8400-e29b-41d4-a716-446655440000';
 /** 确定性时钟基点（固定 epoch，避免依赖真实时间）。 */
 const T0 = 1_700_000_000_000;
 /** 任务等待预算（task.timeoutMs）：10 分钟——便于构造预算过半/耗尽两个相位。 */
-const TASK_TIMEOUT_MS = 600_000;
 /** 预算过半相位：首轮等待持续 5 分钟后再次失败（预算剩一半，可区分钳制/重置）。 */
-const HALF_BUDGET_MS = 300_000;
 /** 探针下界偏移（事实字段，非本测试关注点）：1 分钟。 */
-const PROBE_OFFSET_MS = 60_000;
 
 function makeMockAudit(): { audit: AuditLog; events: Array<[string, ...(string | number)[]]> } {
   const events: Array<[string, ...(string | number)[]]> = [];
@@ -72,7 +71,7 @@ function makeValidTask(id: string, overrides: Partial<SubAgentTask> = {}): SubAg
     id: id as SubAgentTask['id'],
     shortId: id.slice(0, 8) as SubAgentTask['shortId'],
     intent: 'test',
-    timeoutMs: TASK_TIMEOUT_MS,
+    timeoutMs: SUBAGENT_TIMEOUT_MS * 2,
     maxSteps: 1,
     parentClawId: 'parent',
     createdAt: new Date().toISOString(),
@@ -84,9 +83,9 @@ function makeValidTask(id: string, overrides: Partial<SubAgentTask> = {}): SubAg
 function makeProposal(nowMs: number): LLMWaitFact {
   return {
     orchestratorInstance: 'claw-process',
-    nextProbeAt: nowMs + PROBE_OFFSET_MS,
+    nextProbeAt: nowMs + DEFAULT_RESET_TIMEOUT_MS,
     recordedAt: nowMs,
-    expiresAt: nowMs + TASK_TIMEOUT_MS,
+    expiresAt: nowMs + SUBAGENT_TIMEOUT_MS * 2,
     reason: 'All LLM providers failed',
   };
 }
@@ -209,11 +208,11 @@ describe('Phase 1934 Z-D1：等待预算帽（首次持久 deadline 不重置）
 
     // 等待事实按提案持久化
     const fact = readPersistedFact(fileMap, task);
-    expect(fact.expiresAt).toBe(T0 + TASK_TIMEOUT_MS);
+    expect(fact.expiresAt).toBe(T0 + SUBAGENT_TIMEOUT_MS * 2);
     expect(fact.recordedAt).toBe(T0);
     // 首次 deadline 记录落盘（预算帽的唯一持久来源）
     const deadline = readDeadlineRecord(fileMap, task);
-    expect(deadline.expiresAt).toBe(T0 + TASK_TIMEOUT_MS);
+    expect(deadline.expiresAt).toBe(T0 + SUBAGENT_TIMEOUT_MS * 2);
     expect(onWaitScheduled).toHaveBeenCalledTimes(1);
     expect(onWaitScheduled).toHaveBeenCalledWith(expect.objectContaining({
       nextProbeAt: proposal.nextProbeAt,
@@ -231,11 +230,11 @@ describe('Phase 1934 Z-D1：等待预算帽（首次持久 deadline 不重置）
     // 第一轮等待（t0）
     await executeSubAgentTask(task, new AbortController().signal,
       makeExecDeps(fs, audit, makeProposal(T0)));
-    expect(readDeadlineRecord(fileMap, task).expiresAt).toBe(T0 + TASK_TIMEOUT_MS);
+    expect(readDeadlineRecord(fileMap, task).expiresAt).toBe(T0 + SUBAGENT_TIMEOUT_MS * 2);
 
     // 真实 resume 路径（gate ready、nextProbeAt 已到、未到 deadline）→ pending + 事实清除
     // （预算帽记录不随等待事实清除——这是 Z-D1 的关键载体）
-    vi.setSystemTime(T0 + PROBE_OFFSET_MS);
+    vi.setSystemTime(T0 + DEFAULT_RESET_TIMEOUT_MS);
     const system = new AsyncTaskSystem('/tmp/claw', fs, {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,
@@ -250,7 +249,7 @@ describe('Phase 1934 Z-D1：等待预算帽（首次持久 deadline 不重置）
     // ── 中间重启语义：executeSubAgentTask / AsyncTaskSystem 均无内存状态，
     //    第二轮仅经磁盘事实（等价于进程重启后的 dispatch）──
     await fs.move(`tasks/queues/pending/${task.id}.json`, runningPathOf(task));
-    const t1 = T0 + HALF_BUDGET_MS;  // 预算过半
+    const t1 = T0 + SUBAGENT_TIMEOUT_MS;  // 预算过半
     vi.setSystemTime(t1);
 
     // 第二轮等待：executor 按惯例提案完整新预算（t1 + timeoutMs）
@@ -260,13 +259,13 @@ describe('Phase 1934 Z-D1：等待预算帽（首次持久 deadline 不重置）
 
     // 持久化事实被钳制到首次 deadline（不重置为 t1 + timeoutMs）
     const fact2 = readPersistedFact(fileMap, task);
-    expect(fact2.expiresAt).toBe(T0 + TASK_TIMEOUT_MS);
+    expect(fact2.expiresAt).toBe(T0 + SUBAGENT_TIMEOUT_MS * 2);
     expect(fact2.recordedAt).toBe(t1);  // 证据字段如实记录本轮等待时刻
     // deadline 检查安排消费钳制值（钩子载荷 = 持久化事实）
     expect(onWaitScheduled2).toHaveBeenCalledTimes(1);
-    expect((onWaitScheduled2.mock.calls[0][0] as LLMWaitFact).expiresAt).toBe(T0 + TASK_TIMEOUT_MS);
+    expect((onWaitScheduled2.mock.calls[0][0] as LLMWaitFact).expiresAt).toBe(T0 + SUBAGENT_TIMEOUT_MS * 2);
     // 预算帽记录不被第二轮改写
-    expect(readDeadlineRecord(fileMap, task).expiresAt).toBe(T0 + TASK_TIMEOUT_MS);
+    expect(readDeadlineRecord(fileMap, task).expiresAt).toBe(T0 + SUBAGENT_TIMEOUT_MS * 2);
   });
 
   it('预算耗尽后再次等待：钳制到过去的 deadline → deadline 优先于 ready → expired，不得再入等待', async () => {
@@ -278,7 +277,7 @@ describe('Phase 1934 Z-D1：等待预算帽（首次持久 deadline 不重置）
     await executeSubAgentTask(task, new AbortController().signal,
       makeExecDeps(fs, audit, makeProposal(T0)));
     // 模拟到点 resume + 重新 dispatch（budget 帽保留、事实清除）
-    vi.setSystemTime(T0 + PROBE_OFFSET_MS);
+    vi.setSystemTime(T0 + DEFAULT_RESET_TIMEOUT_MS);
     const resumeSystem = new AsyncTaskSystem('/tmp/claw', fs, {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,
@@ -290,14 +289,14 @@ describe('Phase 1934 Z-D1：等待预算帽（首次持久 deadline 不重置）
     await fs.move(`tasks/queues/pending/${task.id}.json`, runningPathOf(task));
 
     // 第二轮：唤醒后再次失败时预算已耗尽（t2 > 首次 deadline）
-    const t2 = T0 + TASK_TIMEOUT_MS + 1_000;
+    const t2 = T0 + SUBAGENT_TIMEOUT_MS * 2 + 1_000;
     vi.setSystemTime(t2);
     await executeSubAgentTask(task, new AbortController().signal,
       makeExecDeps(fs, audit, makeProposal(t2)));
 
     // 事实按钳制后的过去 deadline 落盘（过期语义由处置协议消费，不虚报未来预算）
     const fact2 = readPersistedFact(fileMap, task);
-    expect(fact2.expiresAt).toBe(T0 + TASK_TIMEOUT_MS);
+    expect(fact2.expiresAt).toBe(T0 + SUBAGENT_TIMEOUT_MS * 2);
 
     // 处置入口（deadline 优先于 ready）：gate 就绪也不得唤醒，按 expired 终态
     const sendFallbackResult = vi.fn().mockResolvedValue({ kind: 'delivered' });
@@ -335,7 +334,7 @@ describe('Phase 1934 Z-D1：等待预算帽（首次持久 deadline 不重置）
     const backupKeys = [...fileMap.keys()].filter(k => k.startsWith(`${deadlinePathOf(task)}.corrupt-`));
     expect(backupKeys.length).toBe(1);
     expect(fileMap.get(backupKeys[0])).toBe('{not valid json');
-    expect(readDeadlineRecord(fileMap, task).expiresAt).toBe(T0 + TASK_TIMEOUT_MS);
+    expect(readDeadlineRecord(fileMap, task).expiresAt).toBe(T0 + SUBAGENT_TIMEOUT_MS * 2);
     // audit 留证
     const corruptEvents = events.filter(
       e => e[0] === TASK_AUDIT_EVENTS.RECOVERY_FAILED
@@ -343,6 +342,6 @@ describe('Phase 1934 Z-D1：等待预算帽（首次持久 deadline 不重置）
     );
     expect(corruptEvents.length).toBe(1);
     // 任务正常进入等待（不死锁）
-    expect(readPersistedFact(fileMap, task).expiresAt).toBe(T0 + TASK_TIMEOUT_MS);
+    expect(readPersistedFact(fileMap, task).expiresAt).toBe(T0 + SUBAGENT_TIMEOUT_MS * 2);
   });
 });

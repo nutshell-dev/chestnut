@@ -34,8 +34,6 @@ function stableId(label: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
-const MIGRATED_TASK_EXPIRY_MARGIN_MS = 1000; // 早于当前时间 1s，确保 migrated 任务超过硬超时。
-const TEST_RESTART_SHUTDOWN_TIMEOUT_MS = 1000; // 1s 有界 teardown，避免恢复测试悬挂。
 
 /**
  * Phase 886: overflow parent notification + move propagation + corrupt cancel + cap boundary.
@@ -1125,7 +1123,7 @@ describe('phase 1119', () => {
       args: {},
       parentClawDir: '/tmp',
       parentClawId: 'parent',
-      createdAt: new Date(Date.now() - ASYNC_EXEC_MIGRATED_HARD_TIMEOUT_MS - MIGRATED_TASK_EXPIRY_MARGIN_MS).toISOString(),
+      createdAt: new Date(Date.now() - ASYNC_EXEC_MIGRATED_HARD_TIMEOUT_MS - SUBAGENT_SHORT_TIMEOUT_MS).toISOString(),
       isIdempotent: true,
       maxRetries: 2,
       retryCount: 0,
@@ -1335,7 +1333,7 @@ describe('phase 2146 B5: migrated exec disk restart recovery', () => {
   });
 
   afterEach(async () => {
-    await system?.shutdown(TEST_RESTART_SHUTDOWN_TIMEOUT_MS).catch(() => { /* silent */ });
+    await system?.shutdown(SUBAGENT_SHORT_TIMEOUT_MS).catch(() => { /* silent */ });
     vi.restoreAllMocks();
     fs.rmSync(baseDir, { recursive: true, force: true });
   });

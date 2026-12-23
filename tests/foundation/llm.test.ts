@@ -200,7 +200,6 @@ function createAnthropicSseResponse(text: string): Response {
       const BACKOFF_CAP_BASE_DELAY_MS = 20_000;
       const MAX_BACKOFF_CAP_MS = 30_000;
       const SUB_CAP_STEP_MS = MAX_BACKOFF_CAP_MS - 1;
-      const REMAINING_MS = 1;
       const events: Array<{ type: string; backoffMs?: number }> = [];
 
       vi.useFakeTimers();
@@ -232,7 +231,7 @@ function createAnthropicSseResponse(text: string): Response {
         // Retry 2: min(20_000 * 2^1 * 1.0, 30_000) = 30_000ms (actually hits 30s cap!)
         await vi.advanceTimersByTimeAsync(SUB_CAP_STEP_MS);
         expect(fetchMock()).toHaveBeenCalledTimes(2);
-        await vi.advanceTimersByTimeAsync(REMAINING_MS);
+        await vi.advanceTimersByTimeAsync(1);
         expect(fetchMock()).toHaveBeenCalledTimes(3);
 
         // Retry 3: min(20_000 * 2^2 * 1.0, 30_000) = 30_000ms (still capped at 30s)

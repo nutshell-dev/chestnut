@@ -29,7 +29,6 @@ import {
   type DeliveryDriver,
 } from '../../../src/core/async-task-system/delivery-driver.js';
 
-const IMMEDIATE_SHUTDOWN_OBSERVATION_MS = 0;
 const RETRY_BACKOFF_WINDOW_MS = 500;
 const RETRY_DUE_ADVANCE_MS = 600;
 import {
@@ -320,7 +319,7 @@ describe('Phase 2296 Step E: system delivery-driver lifecycle', () => {
     await waitFor(() => send.mock.calls.length === 1);
     const handle = system.requestShutdown();
     try {
-      expect((await system.shutdown(IMMEDIATE_SHUTDOWN_OBSERVATION_MS)).kind).toBe('timed_out');
+      expect((await system.shutdown(0)).kind).toBe('timed_out');
       expect(handle.snapshot().pending).toContain(`delivery:${packet.packetId}`);
     } finally { release(); }
     expect((await handle.completion).work).toBe('quiesced');

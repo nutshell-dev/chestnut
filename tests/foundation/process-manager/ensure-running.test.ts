@@ -34,6 +34,7 @@ import {
 } from '../../../src/foundation/process-manager/generation.js';
 import { makeAudit, waitForAuditEvent } from '../../helpers/audit.js';
 import { BOOT_DEADLINE_MS } from '../../../src/foundation/process-manager/constants.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
 import { PROCESS_MANAGER_AUDIT_EVENTS } from '../../../src/foundation/process-manager/audit-events.js';
 import {
   ProcessGenerationStateError,
@@ -52,9 +53,6 @@ import { installLegacyProcessRefInspector } from '../../helpers/process-ref-insp
 import { seedOwnerIntent } from '../../helpers/process-owner.js';
 
 // Business deadlines, observation waits, polling, and Vitest runner ceilings are independent.
-const JOIN_SUCCESS_BOOT_DEADLINE_MS = 5_000;
-const ENSURE_AUDIT_WAIT_BUDGET_MS = 5_000;
-const WINNER_PID_WAIT_BUDGET_MS = 5_000;
 const WINNER_PID_POLL_INTERVAL_MS = 5;
 
 // Phase 1995 Step B：BOOT_DEADLINE_MS 由固定值改 hoisted mutable + getter——
@@ -252,11 +250,11 @@ describe('ensureRunning', () => {
 
     const ctx = defaultCtx(nodeFs, audit);
     // Phase 1995 Step B：本用例先等 audit 再写 ready，满负载下 500ms 过紧 → 放宽到 5000ms
-    timing.bootDeadlineMs = JOIN_SUCCESS_BOOT_DEADLINE_MS;
+    timing.bootDeadlineMs = WAIT_FOR_DEFAULT_BUDGET_MS;
     const promise = runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-join-spawning'));
 
     // spawn precheck 已对 foreign spawning 写 commit_lost 审计 → join 已开始轮询
-    await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, ENSURE_AUDIT_WAIT_BUDGET_MS);
+    await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, WAIT_FOR_DEFAULT_BUDGET_MS);
     // winner child 写 ready 事实并 activate
     // Phase 1299：与 production writeReadyFact 同协议原子写（temp+rename），
     // 消除 join 轮询读到写入中间态误判 malformed 的 flaky 窗口
@@ -307,11 +305,11 @@ describe('ensureRunning', () => {
 
     const ctx = defaultCtx(fsProxy as NodeFileSystem, audit);
     // Phase 1995 Step B：本用例先等 audit 再写 ready，满负载下 500ms 过紧 → 放宽到 5000ms
-    timing.bootDeadlineMs = JOIN_SUCCESS_BOOT_DEADLINE_MS;
+    timing.bootDeadlineMs = WAIT_FOR_DEFAULT_BUDGET_MS;
     const promise = runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-join-commit-lost'));
 
     // commit collision 已重读 winner 并写 commit_lost 审计 → join 已开始轮询
-    await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, ENSURE_AUDIT_WAIT_BUDGET_MS);
+    await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, WAIT_FOR_DEFAULT_BUDGET_MS);
     expect(injected).toBe(true);
     // Phase 1299：同 production writeReadyFact 原子写协议，防 join 轮询 partial-read
     await nodeFs.writeAtomicExisting(
@@ -518,7 +516,7 @@ describe('ensureRunning', () => {
     const ctx = defaultCtx(nodeFs, audit);
     const promise = runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-retired-failed')).catch((e) => e);
 
-    await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, ENSURE_AUDIT_WAIT_BUDGET_MS);
+    await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, WAIT_FOR_DEFAULT_BUDGET_MS);
     await fs.mkdir(path.dirname(getRetiredDirFor(daemonDir, generationId)), { recursive: true });
     await fs.rename(getSpawningDir(daemonDir), getRetiredDirFor(daemonDir, generationId));
 
@@ -537,7 +535,7 @@ describe('ensureRunning', () => {
     const ctx = defaultCtx(nodeFs, audit);
     const promise = runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-winner-retired')).catch((e) => e);
 
-    await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, ENSURE_AUDIT_WAIT_BUDGET_MS);
+    await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, WAIT_FOR_DEFAULT_BUDGET_MS);
     await fs.mkdir(path.dirname(getRetiredDirFor(daemonDir, generationId)), { recursive: true });
     await fs.rename(getSpawningDir(daemonDir), getRetiredDirFor(daemonDir, generationId));
 
@@ -557,7 +555,7 @@ describe('ensureRunning', () => {
     const ctx = defaultCtx(nodeFs, audit);
     const promise = runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-winner-replaced')).catch((e) => e);
 
-    await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, ENSURE_AUDIT_WAIT_BUDGET_MS);
+    await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, WAIT_FOR_DEFAULT_BUDGET_MS);
     writeActiveGenerationSync(daemonDir, { generationId: otherGenerationId, pid: process.pid });
     await fs.rm(getSpawningDir(daemonDir), { recursive: true, force: true });
 
@@ -576,7 +574,7 @@ describe('ensureRunning', () => {
     const ctx = defaultCtx(nodeFs, audit);
     const promise = runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-winner-vanished')).catch((e) => e);
 
-    await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, ENSURE_AUDIT_WAIT_BUDGET_MS);
+    await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, WAIT_FOR_DEFAULT_BUDGET_MS);
     await fs.rm(getSpawningDir(daemonDir), { recursive: true, force: true });
 
     const err = await promise;
@@ -594,7 +592,7 @@ describe('ensureRunning', () => {
     const ctx = defaultCtx(nodeFs, audit);
     const promise = runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-join-malformed')).catch((e) => e);
 
-    await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, ENSURE_AUDIT_WAIT_BUDGET_MS);
+    await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, WAIT_FOR_DEFAULT_BUDGET_MS);
     await fs.writeFile(path.join(getSpawningDir(daemonDir), 'generation.json'), '{not json', 'utf-8');
 
     const err = await promise;
@@ -619,7 +617,7 @@ describe('ensureRunning', () => {
 
       // Durable orphan cleanup is async; wait until spawn has lost to the existing
       // winner and join owns the shared deadline before advancing fake time.
-      await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, ENSURE_AUDIT_WAIT_BUDGET_MS);
+      await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, WAIT_FOR_DEFAULT_BUDGET_MS);
       await vi.advanceTimersByTimeAsync(ADVANCE_PAST_DEADLINE_MS);
 
       const err = await promise;
@@ -648,7 +646,7 @@ describe('ensureRunning', () => {
     const promiseB = runEnsure(ctxB, daemonDir, options);
 
     // 等 winner 提交 spawning 并写入 child PID（spawn  readiness loop 前）
-    const deadline = Date.now() + WINNER_PID_WAIT_BUDGET_MS;
+    const deadline = Date.now() + WAIT_FOR_DEFAULT_BUDGET_MS;
     // 磁盘事实轮询间隔：远小于 spawn readiness loop、保证 join 已进入等待。
     const POLL_MS = WINNER_PID_POLL_INTERVAL_MS;
     for (;;) {

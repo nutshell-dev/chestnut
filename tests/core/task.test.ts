@@ -27,7 +27,7 @@ import type { LLMOrchestrator, LLMStreamChunk } from '../../src/foundation/llm-o
 import { TASK_AUDIT_EVENTS } from '../../src/core/async-task-system/audit-events.js';
 
 import { SUBAGENT_AUDIT_EVENTS } from '../../src/core/subagent/audit-events.js';
-import { TEST_LLM_TIMEOUT_MS, SUBAGENT_DEFAULT_TIMEOUT_MS, SUBAGENT_WAIT_TIMEOUT_MS, SUBAGENT_LONG_TIMEOUT_MS } from '../helpers/test-timeouts.js';
+import { TEST_LLM_TIMEOUT_MS, SUBAGENT_DEFAULT_TIMEOUT_MS, SUBAGENT_WAIT_TIMEOUT_MS, SUBAGENT_LONG_TIMEOUT_MS, SUBAGENT_SHORT_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 import { SUBAGENT_TIMEOUT_MS } from '../../src/core/subagent/index.js';
 import { makeAudit, makeMockAudit, waitForAuditEvent, waitForNextAuditEvent } from '../helpers/audit.js';
 import { createTestTaskSystem, createMockWatcherFactory } from '../helpers/task-system.js';
@@ -36,7 +36,6 @@ import { waitForAnyFile } from '../helpers/wait-for-file.js';
 import { makeTestPreparedSubagentInput } from '../helpers/agent-access.js';
 
 // Immediate shutdown forces the timeout path without a real wait.
-const IMMEDIATE_SHUTDOWN_TIMEOUT_MS = 1;
 // Bounded inbox delivery wait shared by timeout and fallback scenarios.
 const INBOX_DELIVERY_BUDGET_MS = 15_000;
 
@@ -144,7 +143,7 @@ async function shutdownWithVirtualGrace(system: AsyncTaskSystem): Promise<TaskLi
   // 原 fake-timer 方案在并发全量跑时会冻结飞行中的真实 timer（如 watcher close、
   // abort 传播链中的在途 setTimeout），导致 case 偶发 15s testTimeout。
   // 真实 timer 下 1ms shutdown timeout + 1000ms drain grace ≈ 1s，在 15s 预算内。
-  return system.shutdown(IMMEDIATE_SHUTDOWN_TIMEOUT_MS);
+  return system.shutdown(1);
 }
 
 describe('Task System + SubAgent', () => {
@@ -152,7 +151,7 @@ describe('Task System + SubAgent', () => {
   describe('AsyncTaskSystem', () => {
     test('should schedule subagent and return taskId', async ({ ctx }) => {
       // Recreate with hanging LLM so task stays in running state for verification
-      await ctx.taskSystem.shutdown(IMMEDIATE_SHUTDOWN_TIMEOUT_MS);
+      await ctx.taskSystem.shutdown(1);
       ctx.replaceTaskSystem(createTestTaskSystem(ctx.tempDir, ctx.mockFs, makeAudit().audit, createHangingMockLLM(), { createWatcher: ctx.createWatcher }));
       await ctx.taskSystem.initialize();
       await ctx.taskSystem.startDispatch();
@@ -181,8 +180,7 @@ describe('Task System + SubAgent', () => {
 
     test('should pass subagent task through watcher → ingest → dispatch chain (phase163)', async ({ ctx }) => {
       // Generous watcher-to-dispatch propagation budget.
-      const WATCHER_DISPATCH_BUDGET_MS = 10_000;
-      await ctx.taskSystem.shutdown(IMMEDIATE_SHUTDOWN_TIMEOUT_MS);
+      await ctx.taskSystem.shutdown(1);
       ctx.replaceTaskSystem(createTestTaskSystem(ctx.tempDir, ctx.mockFs, makeAudit().audit, createHangingMockLLM(), { createWatcher: ctx.createWatcher }));
       await ctx.taskSystem.initialize();
       await ctx.taskSystem.startDispatch();
@@ -206,7 +204,7 @@ describe('Task System + SubAgent', () => {
       // 2. watcher → ingest → dispatch moves it to running/ (async, generous budget)
       await waitFor(async () => {
         return await ctx.mockFs.exists(`tasks/queues/running/${fullTaskId}.json`);
-      }, WATCHER_DISPATCH_BUDGET_MS); // was 3000
+      }, SUBAGENT_LONG_TIMEOUT_MS); // was 3000
 
       // 3. pending/ file has been moved away
       expect(await ctx.mockFs.exists(`tasks/queues/pending/${fullTaskId}.json`)).toBe(false);
@@ -218,7 +216,7 @@ describe('Task System + SubAgent', () => {
 
     test('should move task to done when completed', async ({ ctx }) => {
       // Recreate with mock LLM that returns quickly
-      await ctx.taskSystem.shutdown(IMMEDIATE_SHUTDOWN_TIMEOUT_MS);
+      await ctx.taskSystem.shutdown(1);
       const { audit, events, emitter } = makeAudit();
       ctx.replaceTaskSystem(createTestTaskSystem(ctx.tempDir, ctx.mockFs, audit, createMockLLM([{
         content: [{ type: 'text', text: 'Task result' }],
@@ -243,8 +241,7 @@ describe('Task System + SubAgent', () => {
 
       // Allow brief fs flush after audit event (R1: emit may slightly precede writeAtomic).
       // Budget derive: typical fs.move on local tmpfs ~5ms × CI safety (×200) = 1000ms.
-      const POST_AUDIT_FS_FLUSH_BUDGET_MS = 1000;
-      await waitFor(() => ctx.mockFs.exists(`tasks/queues/done/${fullTaskId}.json`), POST_AUDIT_FS_FLUSH_BUDGET_MS);
+      await waitFor(() => ctx.mockFs.exists(`tasks/queues/done/${fullTaskId}.json`), SUBAGENT_SHORT_TIMEOUT_MS);
 
       // Task should be moved to done
       const doneExists = await ctx.mockFs.exists(`tasks/queues/done/${fullTaskId}.json`);
@@ -259,7 +256,7 @@ describe('Task System + SubAgent', () => {
     });
 
     test('should deliver subagent result to inbox/pending/*.md (bypass transport)', async ({ ctx }) => {
-      await ctx.taskSystem.shutdown(IMMEDIATE_SHUTDOWN_TIMEOUT_MS);
+      await ctx.taskSystem.shutdown(1);
       const { audit, events, emitter } = makeAudit();
       ctx.replaceTaskSystem(createTestTaskSystem(ctx.tempDir, ctx.mockFs, audit, createMockLLM([{
         content: [{ type: 'text', text: 'Subagent output' }],
@@ -325,7 +322,7 @@ describe('Task System + SubAgent', () => {
         yield { type: 'done' };
       }
 
-      await ctx.taskSystem.shutdown(IMMEDIATE_SHUTDOWN_TIMEOUT_MS);
+      await ctx.taskSystem.shutdown(1);
       // phase 381: capture emitter、用 TASK_STARTED audit event 替原 listRunning polling
       const { audit: testAudit } = makeAudit();
       ctx.replaceTaskSystem(createTestTaskSystem(ctx.tempDir, ctx.mockFs, testAudit, {
@@ -368,7 +365,7 @@ describe('Task System + SubAgent', () => {
     });
 
     test('should write task_completed event to audit on subagent success', async ({ ctx }) => {
-      await ctx.taskSystem.shutdown(IMMEDIATE_SHUTDOWN_TIMEOUT_MS);
+      await ctx.taskSystem.shutdown(1);
       const { audit, events, emitter } = makeAudit();
       ctx.replaceTaskSystem(createTestTaskSystem(ctx.tempDir, ctx.mockFs, audit, createMockLLM([{
         content: [{ type: 'text', text: 'task done' }],
@@ -402,7 +399,6 @@ describe('Task System + SubAgent', () => {
     });
 
     test('should write task_completed err to audit when subagent times out', async ({ ctx }) => {
-      const NOMINAL_SUBAGENT_TIMEOUT_MS = 10_000;
       await ctx.taskSystem.requestShutdown().completion;
       const { audit, events, emitter } = makeAudit();
       const streamEntered = barrier();
@@ -422,17 +418,17 @@ describe('Task System + SubAgent', () => {
           kind: 'subagent',
           mode: 'standard',
           intent: 'This will time out',
-          timeoutMs: NOMINAL_SUBAGENT_TIMEOUT_MS,
+          timeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
           executionInput: {
             schema_version: 1,
-            input: makeTestPreparedSubagentInput('test task', NOMINAL_SUBAGENT_TIMEOUT_MS),
+            input: makeTestPreparedSubagentInput('test task', SUBAGENT_LONG_TIMEOUT_MS),
           },
           maxSteps: 5,
           parentClawId: 'test-claw',
         });
 
         await streamEntered.promise;
-        await vi.advanceTimersByTimeAsync(NOMINAL_SUBAGENT_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(SUBAGENT_LONG_TIMEOUT_MS);
       } finally {
         vi.useRealTimers();
       }
@@ -583,7 +579,7 @@ describe('Task System + SubAgent', () => {
     });
 
     test('should write TASK_SHUTDOWN_TIMEOUT audit event when shutdown times out', async ({ ctx }) => {
-      await ctx.taskSystem.shutdown(IMMEDIATE_SHUTDOWN_TIMEOUT_MS);
+      await ctx.taskSystem.shutdown(1);
       const { audit, events, emitter } = makeAudit();
       const entered = barrier();
       const release = barrier();
@@ -622,7 +618,7 @@ describe('Task System + SubAgent', () => {
     });
 
     test('should not throw when shutdown times out with null auditWriter', async ({ ctx }) => {
-      await ctx.taskSystem.shutdown(IMMEDIATE_SHUTDOWN_TIMEOUT_MS);
+      await ctx.taskSystem.shutdown(1);
       ctx.replaceTaskSystem(createTestTaskSystem(ctx.tempDir, ctx.mockFs, { write: () => {} } as any, createHangingMockLLM(), { createWatcher: ctx.createWatcher }));
       await ctx.taskSystem.initialize();
       await ctx.taskSystem.startDispatch();
@@ -657,7 +653,7 @@ describe('Task System + SubAgent', () => {
       });
 
       test('should call postProcessor on success path', async ({ ctx }) => {
-        await ctx.taskSystem.shutdown(IMMEDIATE_SHUTDOWN_TIMEOUT_MS);
+        await ctx.taskSystem.shutdown(1);
         const { audit, events, emitter } = makeAudit();
         const mockProcessor = vi.fn().mockResolvedValue({ schema_version: 1, content: 'transformed-result', isError: false });
         ctx.replaceTaskSystem(createTestTaskSystem(ctx.tempDir, ctx.mockFs, audit, createMockLLM([{
@@ -704,7 +700,7 @@ describe('Task System + SubAgent', () => {
       });
 
       test('should call postProcessor on error path with isError=true', async ({ ctx }) => {
-        await ctx.taskSystem.shutdown(IMMEDIATE_SHUTDOWN_TIMEOUT_MS);
+        await ctx.taskSystem.shutdown(1);
         const { audit, events } = makeAudit();
         const mockProcessor = vi.fn().mockResolvedValue({ schema_version: 1, content: 'error-transformed', isError: true });
 
@@ -745,7 +741,7 @@ describe('Task System + SubAgent', () => {
       });
 
       test('should audit when postProcessor name not found in registry', async ({ ctx }) => {
-        await ctx.taskSystem.shutdown(IMMEDIATE_SHUTDOWN_TIMEOUT_MS);
+        await ctx.taskSystem.shutdown(1);
         const { audit, events, emitter } = makeAudit();
         ctx.replaceTaskSystem(createTestTaskSystem(ctx.tempDir, ctx.mockFs, audit, createMockLLM([{
           content: [{ type: 'text', text: 'raw result' }],
