@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import stringWidth from 'string-width';
 import { createTaskStatusBar, buildTaskLine, makeTaskTrack } from '../../src/viewport/chat-viewport-task-status-bar.js';
+import { SUBAGENT_DEFAULT_TIMEOUT_MS, SUBAGENT_LONG_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 
 describe('chat-viewport-task-status-bar', () => {
   beforeEach(() => {
@@ -124,7 +125,7 @@ describe('chat-viewport-task-status-bar', () => {
   // Phase 833: migrated exec task rendering
   it('addMigratedExec renders exec indicator with command', () => {
     const { bar } = makeDeps();
-    bar.addMigratedExec({ taskId: 'exec-1', command: 'sleep 10', startedAt: Date.now() - 2 * 60_000 });
+    bar.addMigratedExec({ taskId: 'exec-1', command: 'sleep 10', startedAt: Date.now() - SUBAGENT_DEFAULT_TIMEOUT_MS * 2 });
     const rendered = bar.renderMigratedExec(80);
     expect(rendered).toContain('⚙ exec 2m');
     expect(rendered).toContain(' · sleep 10');
@@ -133,7 +134,7 @@ describe('chat-viewport-task-status-bar', () => {
 
   it('addMigratedExec shows 0m for recent tasks', () => {
     const { bar } = makeDeps();
-    bar.addMigratedExec({ taskId: 'exec-2', command: 'sleep 1', startedAt: Date.now() - 10_000 });
+    bar.addMigratedExec({ taskId: 'exec-2', command: 'sleep 1', startedAt: Date.now() - SUBAGENT_LONG_TIMEOUT_MS });
     const rendered = bar.renderMigratedExec(80);
     expect(rendered).toContain('⚙ exec 0m');
     expect(rendered).toContain(' · sleep 1');

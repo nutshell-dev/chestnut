@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
+import { WAIT_FOR_DEFAULT_POLL_MS } from '../../helpers/test-timeouts.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { testClawDaemonDir } from '../../helpers/daemon-dir.js';
 import { makeProcessRefCaptureForTest } from '../../helpers/process-ref-inspector.js';
@@ -182,7 +183,7 @@ describe('phase 2280 B05: owned disposition', () => {
       .mockResolvedValueOnce({
         kind: 'progress',
         checkpoint: 'cp-2' as TerminationCheckpoint,
-        next: { kind: 'wait' as const, atMs: Date.now() + 5 },
+        next: { kind: 'wait' as const, atMs: Date.now() + WAIT_FOR_DEFAULT_POLL_MS },
         evidence: evidence('wait'),
       })
       .mockResolvedValueOnce(complete('cp-3', 'gone'));

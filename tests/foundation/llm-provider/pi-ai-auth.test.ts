@@ -14,6 +14,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import type * as PiAi from '@earendil-works/pi-ai';
 import { createPiAiEndpoint } from '../../../src/foundation/llm-provider/pi-ai-support.js';
+import { DEFAULT_TOOL_TIMEOUT_MS } from '../../../src/foundation/tools/constants.js';
 import { createPiAiCredentialStore, type PiAiCredentialBackend } from '../../../src/foundation/llm-provider/pi-ai-credentials.js';
 import { createLLMProvider } from '../../../src/foundation/llm-provider/provider-factory.js';
 import { LLMError, LLMAuthError } from '../../../src/foundation/llm-provider/errors.js';
@@ -180,7 +181,7 @@ describe('oauth 类：stored credential 生命周期（toAuth / refresh / 持久
   it('stored credential 有效（未临期）→ toAuth 直接派生请求 auth', async () => {
     const { store } = fakeStore({
       PI_AI_CREDENTIAL_OPENAI_CODEX: JSON.stringify({
-        type: 'oauth', refresh: 'r0', access: 'a0', expires: Date.now() + 3_600_000, accountId: 'acct-1',
+        type: 'oauth', refresh: 'r0', access: 'a0', expires: Date.now() + DEFAULT_TOOL_TIMEOUT_MS, accountId: 'acct-1',
       }),
     });
     const ep = await createPiAiEndpoint(codexConfig(), { authContext: fakeAuthContext(), credentials: store });

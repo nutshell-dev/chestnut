@@ -23,6 +23,7 @@ import {
 } from '../../src/watchdog/disposition-records.js';
 import { driveWatchdogDisposition } from '../../src/watchdog/disposition.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
+import { WAIT_FOR_DEFAULT_POLL_MS } from '../helpers/test-timeouts.js';
 
 const TIMING = { graceMs: 10, confirmMs: 10, pollIntervalMs: 1 };
 const WORKSPACE_ROOT = '/workspace/root';
@@ -167,7 +168,7 @@ describe('phase 2280 B07: watchdog disposition records', () => {
       return progress('cp-1', { kind: 'advance' });
     });
     const advance = vi.fn()
-      .mockResolvedValueOnce(progress('cp-2', { kind: 'wait', atMs: Date.now() + 5 }))
+      .mockResolvedValueOnce(progress('cp-2', { kind: 'wait', atMs: Date.now() + WAIT_FOR_DEFAULT_POLL_MS }))
       .mockResolvedValueOnce(complete('cp-3', 'gone'));
     const sleep = vi.fn(async () => {});
 

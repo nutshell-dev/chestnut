@@ -9,6 +9,7 @@ import { snapshotLLMDurableConfig } from '../../src/core/llm-configuration/index
 import type { BusinessSysOutput } from '../../src/assembly/business-systems.js';
 import { createClawTopology } from '../../src/core/claw-topology/topology.js';
 import { CONTRACT_ACTIVE_DIR } from '../../src/core/contract/dirs.js';
+import { EXECUTION_INACTIVITY_TIMEOUT_MS } from '../../src/core/event-loop/constants.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { CronRunner, type CronJob } from '../../src/foundation/cron/runner.js';
 import { createToolRegistry } from '../../src/foundation/tools/index.js';
@@ -113,7 +114,7 @@ describe('Phase 2262 Step B: Assembly executor-supervisor bindings', () => {
     // production check is strict `observedAt - hb.ts > 180_000`; computing
     // `Date.now() - 180_001` inside readHeartbeat only races a 1ms margin and
     // becomes non-stale whenever the read itself takes >=1ms.
-    const staleHeartbeatTs = Date.now() - 180_001 - 60_000;
+    const staleHeartbeatTs = Date.now() - EXECUTION_INACTIVITY_TIMEOUT_MS;
     const executorDaemonProtocol = {
       createSpawnOptions: (input: { clawId: string; agentDir: string; chestnutRoot: string }): SpawnOptions => {
         spawnInputs.push(input);

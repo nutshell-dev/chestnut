@@ -6,6 +6,8 @@
 import { describe, it, expect } from 'vitest';
 import { formatClawSummary } from '../../../src/cli/commands/claw-list.js';
 import type { ContractSubtaskStats } from '../../../src/core/contract/index.js';
+import { DEFAULT_TOOL_TIMEOUT_MS } from '../../../src/foundation/tools/constants.js';
+import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 
 function makeClaw(overrides: Partial<{
   name: string;
@@ -30,7 +32,7 @@ function makeClaw(overrides: Partial<{
     status: 'running',
     pid: 84321,
     lastActive: '2m',
-    lastActiveIso: new Date(Date.now() - 2 * 60_000).toISOString(),
+    lastActiveIso: new Date(Date.now() - SUBAGENT_DEFAULT_TIMEOUT_MS * 2).toISOString(),
     contract: '-',
     outbox: 0,
     lastContract: 'daily-benchmark-july',
@@ -77,7 +79,7 @@ describe('formatClawSummary', () => {
         status: 'stopped',
         pid: undefined,
         lastActive: '23h',
-        lastActiveIso: new Date(Date.now() - 23 * 60 * 60_000).toISOString(),
+        lastActiveIso: new Date(Date.now() - DEFAULT_TOOL_TIMEOUT_MS * 23).toISOString(),
         contract: 'active',
         outbox: 6,
       }),
@@ -125,7 +127,7 @@ describe('formatClawSummary', () => {
 
   it('marks running claw as stalled when inactive for >=5m', () => {
     const output = formatClawSummary(
-      makeClaw({ lastActive: '23h', lastActiveIso: new Date(Date.now() - 23 * 60 * 60_000).toISOString() }),
+      makeClaw({ lastActive: '23h', lastActiveIso: new Date(Date.now() - DEFAULT_TOOL_TIMEOUT_MS * 23).toISOString() }),
       makeStats(),
     );
     expect(output).toContain('daemon: running · last active 23h ago (⚠ stalled) · PID: 84321');

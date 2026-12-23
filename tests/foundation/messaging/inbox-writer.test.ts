@@ -15,6 +15,7 @@ import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { InboxMessage } from '../../../src/foundation/messaging/types.js';
 import { INBOX_PENDING_DIR } from '../../../src/foundation/messaging/dirs.js';
+import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import { decodeInbox } from '../../../src/foundation/messaging/codec-inbox.js';
 
 const UUID_V4_RE = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
@@ -360,7 +361,7 @@ describe('InboxWriter', () => {
     fsSync.mkdirSync(doneDir, { recursive: true });
     const doneFile = path.join(doneDir, original);
     fsSync.renameSync(path.join(testDir, INBOX_PENDING_DIR, original), doneFile);
-    const old = new Date(Date.now() - 120_000);
+    const old = new Date(Date.now() - SUBAGENT_DEFAULT_TIMEOUT_MS * 2);
     fsSync.utimesSync(doneFile, old, old);
 
     expect(writer.writeSync({ ...opts, includeDoneWithinMs: 1_000 })).not.toBe(original);

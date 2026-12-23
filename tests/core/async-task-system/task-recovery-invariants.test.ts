@@ -14,6 +14,7 @@ import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-eve
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { SUBAGENT_SHORT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
+import { DEFAULT_TOOL_TIMEOUT_MS } from '../../../src/foundation/tools/constants.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { EXECUTION_RESUME_INTENT_FILE } from '../../../src/core/async-task-system/execution-resume-intent.js';
@@ -1169,7 +1170,7 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     mocks.observeExecutionTarget.mockReturnValue(unknownObservation('leader_gone_group_alive'));
 
     const sendToolResult = vi.fn().mockResolvedValue(undefined);
-    const task = makeV1MigratedTask({ migratedDeadlineMs: Date.now() + 3_600_000 }); // time-fixture: configuration/payload round-trip input, not an independent wait budget
+    const task = makeV1MigratedTask({ migratedDeadlineMs: Date.now() + DEFAULT_TOOL_TIMEOUT_MS }); // time-fixture: configuration/payload round-trip input, not an independent wait budget
     const taskFile = 'tasks/queues/running/task-1.json';
     const resultPath = `tasks/queues/results/${VALID_TASK_ID}/result.txt`;
     const mockFs = makeMockFs([{ name: 'task-1.json', path: taskFile, content: JSON.stringify(task) }]);
@@ -1291,7 +1292,7 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     const mocks = await importProcessExecMocks();
     mocks.observeExecutionTarget.mockReturnValue(aliveObservation());
 
-    const task = makeV1MigratedTask({ migratedDeadlineMs: Date.now() + 3_600_000 }); // time-fixture: configuration/payload round-trip input, not an independent wait budget
+    const task = makeV1MigratedTask({ migratedDeadlineMs: Date.now() + DEFAULT_TOOL_TIMEOUT_MS }); // time-fixture: configuration/payload round-trip input, not an independent wait budget
     const taskFile = 'tasks/queues/running/task-1.json';
     const mockFs = makeMockFs([{ name: 'task-1.json', path: taskFile, content: JSON.stringify(task) }]);
 
@@ -1392,7 +1393,7 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
   it('identity with PGID !== leader PID stays recoverable and is never observed or signalled', async () => {
     const mocks = await importProcessExecMocks();
 
-    const task = makeV1MigratedTask({ migratedDeadlineMs: Date.now() + 3_600_000 }); // time-fixture: configuration/payload round-trip input, not an independent wait budget
+    const task = makeV1MigratedTask({ migratedDeadlineMs: Date.now() + DEFAULT_TOOL_TIMEOUT_MS }); // time-fixture: configuration/payload round-trip input, not an independent wait budget
     (task.migratedExecution as { processGroupId: number }).processGroupId = LEADER_PID + 1;
     const taskFile = 'tasks/queues/running/task-1.json';
     const mockFs = makeMockFs([{ name: 'task-1.json', path: taskFile, content: JSON.stringify(task) }]);

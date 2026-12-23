@@ -6,6 +6,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { testClawDaemonDir, testMotionDaemonDir } from '../../helpers/daemon-dir.js';
+import { EXECUTION_INACTIVITY_TIMEOUT_MS } from '../../../src/core/event-loop/constants.js';
 import * as fs from 'fs';
 import * as path from 'path';
 import { listCommand } from '../../../src/cli/commands/claw-list.js';
@@ -65,7 +66,7 @@ vi.mock('../../../src/foundation/process-manager/factories.js', () => ({
 
 vi.mock('../../../src/cli/commands/claw-shared.js', () => ({
   formatRelativeTime: vi.fn((ms: number) => `${Math.floor(ms / 60000)}m`),
-  getLastActiveMs: vi.fn().mockResolvedValue(Date.now() - 300_000),
+  getLastActiveMs: vi.fn().mockResolvedValue(Date.now() - EXECUTION_INACTIVITY_TIMEOUT_MS),
   LLM_OUTPUT_EVENTS: new Set(['thinking_delta', 'text_delta', 'tool_call']),
 }));
 
@@ -88,7 +89,7 @@ describe('claw-list', () => {
     } as any);
 
     vi.mocked(formatRelativeTime).mockImplementation((ms: number) => `${Math.floor(ms / 60000)}m`);
-    vi.mocked(getLastActiveMs).mockResolvedValue(Date.now() - 300_000);
+    vi.mocked(getLastActiveMs).mockResolvedValue(Date.now() - EXECUTION_INACTIVITY_TIMEOUT_MS);
   });
 
   afterEach(() => {

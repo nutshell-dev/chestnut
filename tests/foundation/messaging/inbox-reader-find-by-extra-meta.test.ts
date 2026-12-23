@@ -8,7 +8,8 @@ import { createInboxWriter, createInboxReader, InboxReader, InboxWriter, MESSAGI
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 
-import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
+import { SUBAGENT_DEFAULT_TIMEOUT_MS, WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
+import { DEFAULT_TOOL_TIMEOUT_MS } from '../../../src/foundation/tools/constants.js';
 function makeAudit() {
   const events: Array<[string, ...unknown[]]> = [];
   return {
@@ -120,9 +121,10 @@ describe('InboxReader.findByExtraMeta', () => {
     const drained = await reader.drainAndDeliver();
     await reader.ack(drained.handles[0]);
     const doneFiles = await fsAsync.readdir(doneDir);
-    const old = (Date.now() - 86400000 - 60000) / 1000;
+    const dayMs = DEFAULT_TOOL_TIMEOUT_MS * 24;
+    const old = (Date.now() - dayMs - SUBAGENT_DEFAULT_TIMEOUT_MS) / 1000;
     await fsAsync.utimes(path.join(doneDir, doneFiles[0]), old, old);
-    const hit = await reader.findByExtraMeta('hash', 'ghi789', { includeDoneWithinMs: 86400000 });
+    const hit = await reader.findByExtraMeta('hash', 'ghi789', { includeDoneWithinMs: dayMs });
     expect(hit).toBeNull();
   });
 

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { runContractObserver } from '../../../src/core/contract/jobs/contract-observer.js';
+import { DEFAULT_TOOL_TIMEOUT_MS } from '../../../src/foundation/tools/constants.js';
 import * as eventCollector from '../../../src/core/contract/jobs/event-collector.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
@@ -313,7 +314,7 @@ describe('Phase 946 — contract-observer 三项根治修复', () => {
       version: 3,
       lastCheckTs: 0,
       // old-contract archivedAt = Date.now() - 86400000，设 lastArchivedAt 为 oldTs 使其被跳过
-      lastArchivedAt: Date.now() - 86400000,
+      lastArchivedAt: Date.now() - DEFAULT_TOOL_TIMEOUT_MS * 24,
       bootstrapDone: true,
     });
 

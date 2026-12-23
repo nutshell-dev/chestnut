@@ -4,7 +4,7 @@
  * the motion system root, not the chestnut instance root.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { SUBAGENT_LONG_TIMEOUT_MS } from '../helpers/test-timeouts.js';
+import { SUBAGENT_DEFAULT_TIMEOUT_MS, SUBAGENT_LONG_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
@@ -103,7 +103,7 @@ describe('actual Assembly -> Memory normal wait and late settlement', () => {
       if (result.kind !== 'completed') throw new Error('normal Memory wait failed');
       expect(result.content).toContain(report);
       const pending = { taskId: short, fullTaskId: id, contractIds: ['fixture-contract'],
-        scheduledAt: Date.now(), expectedTimeoutAt: Date.now() + 60_000 };
+        scheduledAt: Date.now(), expectedTimeoutAt: Date.now() + SUBAGENT_DEFAULT_TIMEOUT_MS };
       const state = { schema_version: 2, completedContractIds: [], pendingLateSettle: [pending], pendingNotifications: [] };
       // A corrupt owner link must hold the late-settle obligation, even though
       // both result.txt and the wrong-root decoy exist.
