@@ -14,7 +14,6 @@ import { loadContractYaml } from '../../../src/core/contract/persistence.js';
 import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../../src/core/contract/audit-events.js';
 import { isolateCorruptedFile } from '../../../src/core/contract/_isolation-helper.js';
-import * as nodeUtils from '../../../src/foundation/node-utils/index.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { makeContractYaml } from '../../helpers/contract-yaml.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
@@ -142,19 +141,20 @@ describe('Phase 958 corruption isolation', () => {
     await fs.writeFile(path.join(contractDir, 'contract.yaml'), 'schema_version: 1', 'utf-8');
 
     const now = Date.now();
-    vi.spyOn(Date, 'now').mockReturnValue(now);
 
     const r1 = await isolateCorruptedFile(nodeFs, mockAudit as any, {
       contractId,
       contractDir,
       filename: 'progress.json',
       reason: 'json_parse_error',
+      now: () => now,
     });
     const r2 = await isolateCorruptedFile(nodeFs, mockAudit as any, {
       contractId,
       contractDir,
       filename: 'contract.yaml',
       reason: 'schema_invalid',
+      now: () => now,
     });
 
     expect(r1).not.toBeNull();
@@ -301,12 +301,13 @@ describe('Phase 959 corruption isolation follow-up', () => {
     await fs.mkdir(corruptedDir, { recursive: true });
 
     const now = Date.now();
-    vi.spyOn(Date, 'now').mockReturnValue(now);
-
-    // First UUID collides with a pre-existing backup file; second UUID is free.
-    vi.spyOn(nodeUtils, 'newShortUuid')
-      .mockReturnValueOnce('colliding-uuid')
-      .mockReturnValueOnce('free-uuid');
+    const uuids = ['colliding-uuid', 'free-uuid'];
+    let uuidIndex = 0;
+    const generateUuid = (): string => {
+      const next = uuids[uuidIndex++];
+      if (next === undefined) throw new Error('unexpected extra UUID request');
+      return next;
+    };
 
     const existingBackupPath = path.join(corruptedDir, `${now}_colliding-uuid_progress.json`);
     await fs.writeFile(existingBackupPath, 'existing backup', 'utf-8');
@@ -316,6 +317,8 @@ describe('Phase 959 corruption isolation follow-up', () => {
       contractDir,
       filename: 'progress.json',
       reason: 'json_parse_error',
+      now: () => now,
+      generateUuid,
     });
 
     expect(result).not.toBeNull();

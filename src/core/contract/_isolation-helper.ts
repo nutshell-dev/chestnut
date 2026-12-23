@@ -33,6 +33,10 @@ interface IsolationArgs {
   filename: string;        // e.g. 'contract.yaml' | 'progress.json' | 'progress.lock'
   /** 隔离 audit reason——经 corruption.ts isolationReasonFor 单一映射（勿手写散点）。 */
   reason: string;
+  /** Optional clock seam for deterministic backup timestamp tests; defaults to Date.now. */
+  readonly now?: () => number;
+  /** Optional short-UUID seam for deterministic collision-retry tests; defaults to newShortUuid. */
+  readonly generateUuid?: () => string;
 }
 
 interface IsolationResult {
@@ -50,12 +54,13 @@ export async function isolateCorruptedFile(
   const corruptedDir = path.join(args.contractDir, CORRUPTED_SUBDIR);
   try {
     await fs.ensureDir(corruptedDir);
-    const ts = Date.now();
+    const ts = (args.now ?? Date.now)();
+    const nextUuid = args.generateUuid ?? newShortUuid;
     const srcPath = path.join(args.contractDir, args.filename);
 
     // phase 959: never overwrite an existing backup; retry with fresh UUIDs.
     for (let attempt = 0; attempt < MAX_BACKUP_RETRIES; attempt++) {
-      const uuid = newShortUuid();
+      const uuid = nextUuid();
       const backupBasename = `${ts}_${uuid}_${args.filename}`;
       const backupPath = path.join(corruptedDir, backupBasename);
       const relativePath = path.join(CORRUPTED_SUBDIR, backupBasename);
