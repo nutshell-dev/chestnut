@@ -345,6 +345,102 @@ describe('differential runner with real Git and fake pnpm processes', () => {
     expect(receipt.timing.totalMs).toBe(32);
   });
 
+  it('preserves failed assertion details in the receipt report', () => {
+    const cwd = createRepository();
+    createFeatureCommit(cwd, 'docs/assertion-failure.md');
+    const harness = createProcessHarness(cwd, {
+      graph: [{ file: 'tests/design/selected.test.ts', projectName: 'fast' }],
+      testStatus: 1,
+    });
+    const file = path.resolve(cwd, 'tests/design/selected.test.ts');
+    const baseSpawn = harness.spawn;
+    const receipt = runDiff({
+      cwd,
+      env: GIT_ENV,
+      tempRoot: path.dirname(cwd),
+      now: harness.now,
+      spawn: (command, args, options) => {
+        const result = baseSpawn(command, args, options);
+        const outputArg = args.find(arg => arg.startsWith('--outputFile='));
+        if (outputArg && args.includes('run') && !args.includes('list')) {
+          writeFileSync(outputArg.slice('--outputFile='.length), JSON.stringify({
+            numPassedTests: 0,
+            numFailedTests: 1,
+            numPendingTests: 0,
+            numTodoTests: 0,
+            numTotalTests: 1,
+            success: false,
+            testResults: [{
+              name: file,
+              status: 'failed',
+              assertionResults: [{
+                fullName: 'suite > failing case',
+                title: 'failing case',
+                status: 'failed',
+                failureMessages: ['AssertionError: expected 1 to be 2'],
+              }],
+            }],
+          }));
+        }
+        return result;
+      },
+    });
+    expect(receipt.outcome).toBe('failed');
+    expect(receipt.executions[0].execution.report.failures).toEqual([
+      {
+        file,
+        test: 'suite > failing case',
+        messages: ['AssertionError: expected 1 to be 2'],
+      },
+    ]);
+  });
+
+  it('preserves suite-level failure messages when no assertion failed', () => {
+    const cwd = createRepository();
+    createFeatureCommit(cwd, 'docs/suite-failure.md');
+    const harness = createProcessHarness(cwd, {
+      graph: [{ file: 'tests/design/selected.test.ts', projectName: 'fast' }],
+      testStatus: 1,
+    });
+    const file = path.resolve(cwd, 'tests/design/selected.test.ts');
+    const baseSpawn = harness.spawn;
+    const receipt = runDiff({
+      cwd,
+      env: GIT_ENV,
+      tempRoot: path.dirname(cwd),
+      now: harness.now,
+      spawn: (command, args, options) => {
+        const result = baseSpawn(command, args, options);
+        const outputArg = args.find(arg => arg.startsWith('--outputFile='));
+        if (outputArg && args.includes('run') && !args.includes('list')) {
+          writeFileSync(outputArg.slice('--outputFile='.length), JSON.stringify({
+            numPassedTests: 0,
+            numFailedTests: 0,
+            numPendingTests: 0,
+            numTodoTests: 0,
+            numTotalTests: 0,
+            success: false,
+            testResults: [{
+              name: file,
+              status: 'failed',
+              message: 'SyntaxError: import failed',
+              assertionResults: [],
+            }],
+          }));
+        }
+        return result;
+      },
+    });
+    expect(receipt.outcome).toBe('failed');
+    expect(receipt.executions[0].execution.report.failures).toEqual([
+      {
+        file,
+        test: '(suite)',
+        messages: ['SyntaxError: import failed'],
+      },
+    ]);
+  });
+
   it('does not turn a nonzero selected-test execution into a green receipt', () => {
     const cwd = createRepository();
     createFeatureCommit(cwd, 'docs/execution.md');

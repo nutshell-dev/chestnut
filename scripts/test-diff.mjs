@@ -246,6 +246,30 @@ function runBuild({ cwd, env, spawn }) {
   return { command: 'pnpm run build', exitCode: result.status };
 }
 
+function extractFailures(testResults) {
+  const failures = [];
+  for (const result of testResults) {
+    const assertions = Array.isArray(result.assertionResults) ? result.assertionResults : [];
+    const failedAssertions = assertions.filter(item => item && item.status === 'failed');
+    for (const item of failedAssertions) {
+      const test = (typeof item.fullName === 'string' && item.fullName)
+        || (typeof item.title === 'string' && item.title)
+        || '(unnamed)';
+      const messages = Array.isArray(item.failureMessages)
+        ? item.failureMessages.filter(msg => typeof msg === 'string' && msg.length > 0)
+        : [];
+      failures.push({ file: result.name, test, messages });
+    }
+    if (result.status === 'failed' && failedAssertions.length === 0) {
+      const messages = typeof result.message === 'string' && result.message.length > 0
+        ? [result.message]
+        : [];
+      failures.push({ file: result.name, test: '(suite)', messages });
+    }
+  }
+  return failures;
+}
+
 function summarizeReport(report) {
   const countFields = ['numPassedTests', 'numFailedTests', 'numPendingTests', 'numTodoTests', 'numTotalTests'];
   if (!report || countFields.some(field => !Number.isInteger(report[field]) || report[field] < 0)
@@ -253,6 +277,7 @@ function summarizeReport(report) {
     || report.testResults.some(result => !result || typeof result.name !== 'string')) {
     throw new DiffVerificationError('Vitest reporter JSON has an invalid result schema');
   }
+  const failures = extractFailures(report.testResults);
   return {
     passed: report.numPassedTests,
     failed: report.numFailedTests,
@@ -260,6 +285,7 @@ function summarizeReport(report) {
     total: report.numTotalTests,
     success: report.success,
     files: report.testResults.map(result => result.name),
+    ...(failures.length > 0 ? { failures } : {}),
   };
 }
 
