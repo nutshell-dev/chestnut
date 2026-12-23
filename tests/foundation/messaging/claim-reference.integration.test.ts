@@ -11,6 +11,7 @@ import { encodeOutbox } from '../../../src/foundation/messaging/codec-outbox.js'
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { decodeProcessRef, inspectProcessRef, type ProcessRefCapture } from '../../../src/foundation/process-exec/index.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
+import { WAIT_FOR_DEFAULT_POLL_MS } from '../../helpers/test-timeouts.js';
 
 /** Vitest protection budget only; the tested I/O has its own owner. */
 const CLAIM_REFERENCE_SETUP_RUNNER_TIMEOUT_MS = 60_000;
@@ -41,7 +42,6 @@ const ORIGINAL_NAME = 'phase2096-消息-🌰.md';
 const MESSAGE_ID = 'phase2096-real-claim';
 const MESSAGE_BODY = 'first line\n中文与 🌰\n\nlast line with trailing newline\n';
 const WAIT_LIMIT_MS = 30_000;
-const WAIT_POLL_MS = 10;
 const noopAudit = { write: () => { /* audit is outside this process integration */ } };
 
 let bundleDir: string;
@@ -238,7 +238,7 @@ async function waitForReady(holder: ChildHandle): Promise<ReadyFile> {
       throw new Error(`holder exited before ready\n${childDetail(holder)}`);
     }
     if (Date.now() >= deadline) throw new Error(`ready barrier timeout\n${childDetail(holder)}`);
-    await new Promise<void>(resolve => setTimeout(resolve, WAIT_POLL_MS));
+    await new Promise<void>(resolve => setTimeout(resolve, WAIT_FOR_DEFAULT_POLL_MS));
   }
 }
 

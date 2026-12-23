@@ -15,6 +15,7 @@ import { RETRO_AUDIT_EVENTS } from '../../../src/core/evolution-system/retro-aud
 import { makeContractId, type ContractId } from '../../../src/core/contract/types.js';
 import type { FullTaskId } from '../../../src/core/async-task-system/types.js';
 import { prepareRetroInputForTest } from './execution-input-fixture.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
 
 function makeAudit(): { audit: AuditLog; events: Array<[string, ...(string | number)[]]> } {
   const events: Array<[string, ...(string | number)[]]> = [];
@@ -223,14 +224,13 @@ describe('EvolutionSystem archived orphan recovery (Phase 2185)', () => {
     });
     const firstSystem = makeRecoveringSystem();
     const secondSystem = makeRecoveringSystem();
-    const BARRIER_RELEASE_FALLBACK_MS = 5_000;
 
     const first = firstSystem.recoverRetrospectives(recoveryCtx);
     await pathPublished;
     const second = secondSystem.recoverRetrospectives(recoveryCtx);
     await Promise.race([
       partialSeen,
-      new Promise<void>((resolve) => { setTimeout(resolve, BARRIER_RELEASE_FALLBACK_MS); }),
+      new Promise<void>((resolve) => { setTimeout(resolve, WAIT_FOR_DEFAULT_BUDGET_MS); }),
     ]);
     release();
 

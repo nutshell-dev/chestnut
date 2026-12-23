@@ -16,6 +16,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
+import { WAIT_FOR_DEFAULT_POLL_MS } from '../helpers/test-timeouts.js';
 
 const CHILD_FIXTURE = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -24,8 +25,6 @@ const CHILD_FIXTURE = path.join(
 );
 const WAVE_SIZE = 4;
 const READY_BARRIER_WAIT_BUDGET_MS = 15_000;
-/** barrier ready 轮询间隔（ms）：10ms << READY_BARRIER_WAIT_BUDGET_MS，仅防挂死、不参与 winner 排序 */
-const READY_POLL_INTERVAL_MS = 10;
 const RECOVERY_RACE_RUNNER_TIMEOUT_MS = 60_000;
 
 let tmpDir: string;
@@ -44,7 +43,7 @@ async function waitForReady(barrierDir: string, n: number): Promise<void> {
       : 0;
     if (ready >= n) return;
     if (Date.now() > deadline) throw new Error(`barrier ready timeout (${ready}/${n})`);
-    await new Promise((r) => setTimeout(r, READY_POLL_INTERVAL_MS));
+    await new Promise((r) => setTimeout(r, WAIT_FOR_DEFAULT_POLL_MS));
   }
 }
 

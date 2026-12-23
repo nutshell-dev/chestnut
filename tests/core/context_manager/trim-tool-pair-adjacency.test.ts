@@ -20,14 +20,14 @@ import {
 } from '../../../src/core/context_manager/trim-v2.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { estimateMessagesTokens } from '../../../src/foundation/llm-provider/token-estimator.js';
+import { CONTEXT_TRIM_RECENT_WINDOW_MS } from '../../../src/core/context_manager/constants.js';
 
 const NOW = Date.UTC(2026, 9, 22, 12, 0, 0);
-const RECENT_WINDOW_MS = 24 * 60 * 60 * 1000;
 const PREVIEW_BYTES = 100;
 
 function trimOpts(policy: TrimPolicy) {
   return {
-    recentWindowMs: RECENT_WINDOW_MS,
+    recentWindowMs: CONTEXT_TRIM_RECENT_WINDOW_MS,
     previewBytes: PREVIEW_BYTES,
     measureComplete: (messages: readonly Message[]) => ({
       kind: 'estimated' as const,
@@ -105,15 +105,15 @@ function assertToolPairsAdjacent(messages: readonly Message[]): void {
 describe('Phase 1970 trim tool pair adjacency', () => {
   it('事故形态：mid-array recent summary + 大段丢弃不把摘要放进 pair', () => {
     const messages: Message[] = [
-      textMsg('incident turn', NOW - RECENT_WINDOW_MS - 200),
+      textMsg('incident turn', NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 200),
       assistantMsg(
         [{ type: 'tool_use', id: 'incident_send', name: 'send', input: { content: 'x' } }],
-        NOW - RECENT_WINDOW_MS - 199,
+        NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 199,
       ),
-      toolResultMsg('incident_send', NOW - RECENT_WINDOW_MS - 198),
+      toolResultMsg('incident_send', NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 198),
       // 旧 trim 注入的 mid-array recent summary：旧实现会把它当新窗口起点。
       summaryMsg('[context-trim summary] previous boundary', NOW - 100),
-      ...oldSystemMessages(16, NOW - RECENT_WINDOW_MS - 197),
+      ...oldSystemMessages(16, NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 197),
       textMsg('anchor', NOW),
     ];
 
@@ -139,7 +139,7 @@ describe('Phase 1970 trim tool pair adjacency', () => {
         { type: 'thinking', thinking: '测'.repeat(200) },
         { type: 'text', text: '测'.repeat(200) },
         { type: 'tool_use', id: 'boundary_pair', name: 'read', input: { path: '/x' } },
-      ], NOW - RECENT_WINDOW_MS - 1),
+      ], NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1),
       toolResultMsg('boundary_pair', NOW - 10),
       textMsg('anchor', NOW),
     ];
@@ -163,7 +163,7 @@ describe('Phase 1970 trim tool pair adjacency', () => {
         { type: 'thinking', thinking: '测'.repeat(200) },
         { type: 'text', text: '测'.repeat(200) },
         { type: 'tool_use', id: 'tail_open', name: 'exec', input: { command: 'true' } },
-      ], NOW - RECENT_WINDOW_MS - 1),
+      ], NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1),
     ];
     // 窗口足够大，确保走「压缩够用 → injectSummaryAtEnd」而不是整 turn 丢弃。
     const policy = buildReactiveTrimPolicy({ contextWindow: 400, explicitMaxTokens: 10 });

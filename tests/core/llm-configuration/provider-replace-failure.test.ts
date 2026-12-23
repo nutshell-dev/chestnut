@@ -13,8 +13,8 @@ import {
 import { classifyDirFsyncError } from '../../../src/foundation/fs/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../../utils/temp.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
 
-const BARRIER_TIMEOUT_MS = 5_000; // 仅保护文件锁握手；实际等待由 EEXIST 事实触发。
 const deps = { fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }) };
 let projectDir: string;
 let configPath: string;
@@ -43,7 +43,7 @@ async function awaitBarrier(promise: Promise<void>, label: string): Promise<void
     await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${label} timed out`)), BARRIER_TIMEOUT_MS);
+        timer = setTimeout(() => reject(new Error(`${label} timed out`)), WAIT_FOR_DEFAULT_BUDGET_MS);
       }),
     ]);
   } finally {

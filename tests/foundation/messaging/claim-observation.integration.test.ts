@@ -8,6 +8,7 @@ import type { ClaimRecord } from '../../../src/foundation/messaging/claim-observ
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { decodeProcessRef, inspectProcessRef, type ProcessRef } from '../../../src/foundation/process-exec/index.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
+import { WAIT_FOR_DEFAULT_POLL_MS } from '../../helpers/test-timeouts.js';
 
 /** Vitest protection budget only; the tested I/O has its own owner. */
 const CLAIM_OBSERVATION_RUNNER_TIMEOUT_MS = 60_000;
@@ -28,8 +29,6 @@ type Holder = {
 const START_TIME = 'Mon Jan 01 00:00:00 2020';
 const START_HEX = Buffer.from(START_TIME).toString('hex');
 const WAIT_LIMIT_MS = 30_000;
-// Poll the atomic ready barrier without assuming child scheduling latency.
-const WAIT_POLL_MS = 10;
 const supported = process.platform === 'darwin' || process.platform === 'linux';
 const noopAudit = { write: () => { /* silent: integration does not require audit */ } };
 const HOLDER_SCRIPT = String.raw`
@@ -155,7 +154,7 @@ async function waitForReady(holder: Holder): Promise<ReadyFile> {
       throw new Error(`holder exited before ready\n${holderDetail(holder)}`);
     }
     if (Date.now() >= deadline) throw new Error(`ready barrier timeout\n${holderDetail(holder)}`);
-    await new Promise<void>(resolve => setTimeout(resolve, WAIT_POLL_MS));
+    await new Promise<void>(resolve => setTimeout(resolve, WAIT_FOR_DEFAULT_POLL_MS));
   }
 }
 

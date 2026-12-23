@@ -17,13 +17,13 @@ import {
 } from '../../src/foundation/process-exec/index.js';
 import { makeClawCommandDeps } from '../helpers/claw-command-deps.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
+import { WAIT_FOR_DEFAULT_POLL_MS } from '../helpers/test-timeouts.js';
 
 const FIXTURE_SRC = path.resolve(
   process.cwd(), 'tests/cli/fixtures/claw-import-process-reference-child.ts',
 );
 const supported = process.platform === 'darwin' || process.platform === 'linux';
 const READY_BARRIER_WAIT_BUDGET_MS = 30_000;
-const READY_BARRIER_POLL_INTERVAL_MS = 10;
 const FIXTURE_BUNDLE_RUNNER_TIMEOUT_MS = 60_000;
 
 type CapturedProcessRef = Extract<ProcessRefCapture, { kind: 'captured' }>;
@@ -190,7 +190,7 @@ async function waitForReady(handle: ChildHandle): Promise<{ pid: number; pauseAt
       throw new Error(`import child exited before ready\n${childDetail(handle)}`);
     }
     if (Date.now() >= deadline) throw new Error(`ready barrier timeout\n${childDetail(handle)}`);
-    await new Promise<void>(resolve => setTimeout(resolve, READY_BARRIER_POLL_INTERVAL_MS));
+    await new Promise<void>(resolve => setTimeout(resolve, WAIT_FOR_DEFAULT_POLL_MS));
   }
 }
 

@@ -9,11 +9,11 @@ import {
 } from '../../../src/core/llm-configuration/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
+import { WAIT_FOR_DEFAULT_POLL_MS } from '../../helpers/test-timeouts.js';
 
 const FIXTURE_SRC = path.resolve(process.cwd(), 'tests/fixtures/provider-replace-interruption.ts');
 const supported = process.platform === 'darwin' || process.platform === 'linux';
 const READY_TIMEOUT_MS = 10_000; // 仅限制 ready 文件握手；提交位置由 fixture 钩子确定。
-const READY_POLL_MS = 10;
 const FIXTURE_BUILD_TIMEOUT_MS = 60_000; // 仅限制 beforeAll 的 esbuild 编译。
 const EXPIRED_LOCK_AGE_MS = 60_000; // 超过生产 30s stale 窗口，避免为回收等待真实 30s。
 const deps = { fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }) };
@@ -148,7 +148,7 @@ async function waitForReady(handle: ChildHandle, mode: Mode): Promise<ReadyFact>
       throw new Error(`fixture exited before ready\n${childDetail(handle)}`);
     }
     if (Date.now() >= deadline) throw new Error(`ready barrier timeout\n${childDetail(handle)}`);
-    await new Promise<void>(resolve => setTimeout(resolve, READY_POLL_MS));
+    await new Promise<void>(resolve => setTimeout(resolve, WAIT_FOR_DEFAULT_POLL_MS));
   }
 }
 

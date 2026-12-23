@@ -1,4 +1,3 @@
-const CLI_ACCESS_PROCESS_TIMEOUT_MS = 10_000;
 const LAUNCHER_ACCESS_TEST_TIMEOUT_MS = 15_000;
 const LAUNCHER_ACCESS_HOOK_TIMEOUT_MS = 10_000;
 
@@ -12,6 +11,7 @@ import {
 import { existsSync } from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
+import { TEST_CLI_PROCESS_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 
 // This file is isolate:true; restore the pre-2215 fast-project budgets only here.
 vi.setConfig({
@@ -36,7 +36,7 @@ async function startLauncherAccess(
         CHESTNUT_AGENT_INVOCATION: undefined,
         CHESTNUT_SUBAGENT_TASK_ID: undefined,
       },
-      input: '{}\n', timeoutMs: CLI_ACCESS_PROCESS_TIMEOUT_MS, signal,
+      input: '{}\n', timeoutMs: TEST_CLI_PROCESS_TIMEOUT_MS, signal,
     });
     expect(result.error).toBeUndefined();
     expect(result.status).toBe(1);
@@ -63,7 +63,7 @@ function unconfirmedFailure(): ChildProcessLifecycleError {
     outputTruncated: true,
     outputTruncatedAt: null,
     reason: 'timeout',
-    timeoutMs: CLI_ACCESS_PROCESS_TIMEOUT_MS,
+    timeoutMs: TEST_CLI_PROCESS_TIMEOUT_MS,
     killGraceMs: 0,
     exitConfirmMs: 0,
     killSignals: [],

@@ -13,9 +13,10 @@ import type {
 import { estimateMessagesTokens } from '../../../src/foundation/llm-provider/token-estimator.js';
 import * as tokenEstimator from '../../../src/foundation/llm-provider/token-estimator.js';
 import type { Message } from '../../../src/foundation/dialog-store/index.js';
+import { CONTEXT_TRIM_RECENT_WINDOW_MS } from '../../../src/core/context_manager/constants.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-provider/defaults.js';
 
 const NOW = 1_700_000_000_000;
-const RECENT_WINDOW_MS = 86_400_000;
 const ASSIGNED_BLOCK_ID = 'phase2220-assigned-block';
 const descriptor: InputMeterDescriptor = {
   revision: 'phase2220-additive-failure', provider: 'test', model: 'test', api: 'test',
@@ -31,7 +32,7 @@ function makeMessages(): Message[] {
     {
       role: 'assistant',
       content: [{ type: 'text', text: `original ${'测'.repeat(400)}` }],
-      addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+      addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
     },
     { role: 'user', content: 'recent', addedAt: new Date(NOW).toISOString() },
   ];
@@ -73,7 +74,7 @@ function makeInputs(
     systemPrompt: 'sys',
     toolsForLLM: [],
     contextWindow: 200,
-    recentWindowMs: RECENT_WINDOW_MS,
+    recentWindowMs: CONTEXT_TRIM_RECENT_WINDOW_MS,
     previewBytes: 100,
     dialogStore: store.dialogStore,
     audit,
@@ -222,10 +223,9 @@ describe('additive measurement failure lifecycle', () => {
   });
 
   it('carries a real L1 additive failure through trimAndPersist without leaking the encoding exception', async () => {
-    const OFFLINE_TIMEOUT_MS = 1_000;
     const config: ProviderConfig = {
       name: 'offline', model: 'unknown-model', apiFormat: 'anthropic',
-      baseUrl: 'https://offline.invalid', apiKey: 'offline-only', temperature: 0, timeoutMs: OFFLINE_TIMEOUT_MS,
+      baseUrl: 'https://offline.invalid', apiKey: 'offline-only', temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     };
     const meter = await createLLMProvider(config).prepareInputMeter();
     if (meter.capability.kind !== 'message_additive') {

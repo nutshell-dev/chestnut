@@ -15,9 +15,9 @@ import { DialogStore as RealDialogStore } from '../../../src/foundation/dialog-s
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeAudit as makeRealAudit } from '../../helpers/audit.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { CONTEXT_TRIM_RECENT_WINDOW_MS } from '../../../src/core/context_manager/constants.js';
 
 const NOW = 1_700_000_000_000;
-const RECENT_WINDOW_MS = 86_400_000;
 
 function makeDialogStore(overrides?: {
   archive?: () => Promise<void>;
@@ -45,7 +45,7 @@ function baseInputs(overrides?: Partial<Parameters<typeof trimAndPersist>[0]>): 
     systemPrompt: 'sys',
     toolsForLLM: [],
     contextWindow: 2_000,
-    recentWindowMs: RECENT_WINDOW_MS,
+    recentWindowMs: CONTEXT_TRIM_RECENT_WINDOW_MS,
     previewBytes: 100,
     dialogStore: makeDialogStore(),
     audit: makeAudit(),
@@ -64,7 +64,7 @@ describe('trimAndPersist', () => {
       contextWindow: 1_000,
       policy: buildReactiveTrimPolicy({ contextWindow: 1_000, explicitMaxTokens: undefined }),
       messages: [
-        { role: 'user', origin: 'system', systemSubtype: 'task_result', content: '[system message] ' + '测'.repeat(500), addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString() },
+        { role: 'user', origin: 'system', systemSubtype: 'task_result', content: '[system message] ' + '测'.repeat(500), addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString() },
         { role: 'user', content: '最近一条', addedAt: new Date(NOW).toISOString() },
       ],
     });
@@ -102,7 +102,7 @@ describe('trimAndPersist', () => {
       contextWindow: 1_000,
       policy: buildReactiveTrimPolicy({ contextWindow: 1_000, explicitMaxTokens: undefined }),
       messages: [
-        { role: 'user', origin: 'system', systemSubtype: 'task_result', content: '[system message] ' + '测'.repeat(500), addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString() },
+        { role: 'user', origin: 'system', systemSubtype: 'task_result', content: '[system message] ' + '测'.repeat(500), addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString() },
         { role: 'user', content: '最近一条', addedAt: new Date(NOW).toISOString() },
       ],
     });
@@ -137,7 +137,7 @@ describe('trimAndPersist', () => {
       contextWindow: 1_000,
       policy: buildReactiveTrimPolicy({ contextWindow: 1_000, explicitMaxTokens: undefined }),
       messages: [
-        { role: 'user', origin: 'system', systemSubtype: 'task_result', content: '[system message] ' + '测'.repeat(500), addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString() },
+        { role: 'user', origin: 'system', systemSubtype: 'task_result', content: '[system message] ' + '测'.repeat(500), addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString() },
         { role: 'user', content: '最近一条', addedAt: new Date(NOW).toISOString() },
       ],
     });
@@ -165,7 +165,7 @@ describe('trimAndPersist', () => {
       contextWindow: 1_000,
       policy: buildReactiveTrimPolicy({ contextWindow: 1_000, explicitMaxTokens: undefined }),
       messages: [
-        { role: 'user', origin: 'system', systemSubtype: 'task_result', content: '[system message] ' + '测'.repeat(500), addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString() },
+        { role: 'user', origin: 'system', systemSubtype: 'task_result', content: '[system message] ' + '测'.repeat(500), addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString() },
         { role: 'user', content: '最近一条', addedAt: new Date(NOW).toISOString() },
       ],
     });
@@ -218,7 +218,7 @@ describe('trimAndPersist', () => {
       contextWindow: 1_000,
       policy: buildReactiveTrimPolicy({ contextWindow: 1_000, explicitMaxTokens: undefined }),
       messages: [
-        { role: 'user', origin: 'system', systemSubtype: 'task_result', content: '[system message] ' + '测'.repeat(500), addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString() },
+        { role: 'user', origin: 'system', systemSubtype: 'task_result', content: '[system message] ' + '测'.repeat(500), addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString() },
         { role: 'user', content: '最近一条', addedAt: new Date(NOW).toISOString() },
       ],
     });
@@ -236,7 +236,7 @@ describe('trimAndPersist', () => {
       contextWindow: 1_000,
       policy: buildProactiveTrimPolicy(1_000),
       messages: [
-        { role: 'user', origin: 'system', systemSubtype: 'task_result', content: '[system message] ' + '测'.repeat(500), addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString() },
+        { role: 'user', origin: 'system', systemSubtype: 'task_result', content: '[system message] ' + '测'.repeat(500), addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString() },
         { role: 'user', content: '最近一条', addedAt: new Date(NOW).toISOString() },
       ],
     });
@@ -267,7 +267,7 @@ describe('trimAndPersist', () => {
         origin: 'system' as const,
         systemSubtype: 'task_result',
         content: '[system message] ' + '原文'.repeat(600),
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
       };
       const recent = { role: 'user' as const, content: 'recent', addedAt: new Date(NOW).toISOString() };
       const injected = { role: 'user' as const, content: 'new injected', addedAt: new Date(NOW).toISOString() };
@@ -296,7 +296,7 @@ describe('trimAndPersist', () => {
           },
         },
         contextWindow: 1_000,
-        recentWindowMs: RECENT_WINDOW_MS,
+        recentWindowMs: CONTEXT_TRIM_RECENT_WINDOW_MS,
         previewBytes: 100,
         dialogStore: store,
         audit,
@@ -328,7 +328,7 @@ describe('trimAndPersist', () => {
       contextWindow: 1_000,
       policy: buildReactiveTrimPolicy({ contextWindow: 1_000, explicitMaxTokens: undefined }),
       messages: [
-        { role: 'user', origin: 'system', systemSubtype: 'task_result', content: '[system message] ' + '测'.repeat(500), addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString() },
+        { role: 'user', origin: 'system', systemSubtype: 'task_result', content: '[system message] ' + '测'.repeat(500), addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString() },
         { role: 'user', content: '最近一条', addedAt: new Date(NOW).toISOString() },
       ],
       now: NOW,
@@ -362,7 +362,7 @@ describe('trimAndPersist additive measurement lifecycle (phase 2138)', () => {
       {
         role: 'assistant',
         content: [{ type: 'text', text: `assistant ${'测'.repeat(400)}` }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
       },
       { role: 'user', content: 'recent', addedAt: new Date(NOW).toISOString() },
     ];
@@ -425,7 +425,7 @@ describe('Phase 2149 real DialogStore failure recovery', () => {
     const oldSystem: Message = {
       role: 'user', origin: 'system', systemSubtype: 'task_result',
       content: '[system message] ' + '原文'.repeat(600),
-      addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+      addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
     };
     const recent: Message = { role: 'user', content: 'recent', addedAt: new Date(NOW).toISOString() };
     const injected: Message = { role: 'user', content: 'not yet persisted', addedAt: new Date(NOW).toISOString() };
@@ -444,7 +444,7 @@ describe('Phase 2149 real DialogStore failure recovery', () => {
   it('same-parameter tool results keep distinct identities through archive and reload', async () => {
     const fixture = await makeFixture();
     try {
-      const old = (offset: number) => new Date(NOW - RECENT_WINDOW_MS - 10 + offset).toISOString();
+      const old = (offset: number) => new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 10 + offset).toISOString();
       const turn = (id: string, body: string, offset: number): Message[] => [
         { role: 'user', origin: 'user', content: `request ${id}`, addedAt: old(offset) },
         { role: 'assistant', content: [{ type: 'tool_use', id, name: 'read', input: { path: '/same' } }], addedAt: old(offset + 1) },

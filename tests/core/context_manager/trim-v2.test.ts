@@ -12,9 +12,9 @@ import { CONTEXT_TRIM_COMPLETED } from '../../../src/core/context_manager/audit-
 import { assertWellFormedUnicode } from '../../../src/foundation/node-utils/utf8.js';
 
 import type { Message } from '../../../src/foundation/dialog-store/index.js';
+import { CONTEXT_TRIM_RECENT_WINDOW_MS } from '../../../src/core/context_manager/constants.js';
 
 const NOW = 1_700_000_000_000; // 2023-11-14T22:13:20.000Z
-const RECENT_WINDOW_MS = 86_400_000;
 const PREVIEW_BYTES = 100;
 
 function makeTextMsg(text: string, opts?: Partial<Message>): Message {
@@ -39,7 +39,7 @@ function makeSystemMsg(text: string, subtype: string, addedAtMs: number): Messag
 
 function baseOpts(overrides?: Partial<TrimV2Options>): TrimV2Options {
   return {
-    recentWindowMs: RECENT_WINDOW_MS,
+    recentWindowMs: CONTEXT_TRIM_RECENT_WINDOW_MS,
     previewBytes: PREVIEW_BYTES,
     fixedTokens: 0,
     policy: buildProactiveTrimPolicy(10_000),
@@ -66,7 +66,7 @@ function withAnchor(messages: Message[]): Message[] {
 function makeMultiTurnTrimFixture(): Message[] {
   const messages: Message[] = [];
   for (let i = 0; i < 6; i++) {
-    const addedAt = new Date(NOW - RECENT_WINDOW_MS - 100 + i).toISOString();
+    const addedAt = new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 100 + i).toISOString();
     messages.push(makeTextMsg(`old request ${i}`, { addedAt }));
     messages.push({
       role: 'assistant',
@@ -108,8 +108,8 @@ describe('trimV2', () => {
 
   it('2. 全 system 消息 24h 外 → 折叠为预览 + P4 摘要', () => {
     const messages: Message[] = withAnchor([
-      makeSystemMsg('[system message] 未读 1 ' + '测'.repeat(500), 'claw_outbox_summary', NOW - RECENT_WINDOW_MS - 1),
-      makeSystemMsg('[system message] 未读 2 ' + '测'.repeat(500), 'claw_outbox_summary', NOW - RECENT_WINDOW_MS - 2),
+      makeSystemMsg('[system message] 未读 1 ' + '测'.repeat(500), 'claw_outbox_summary', NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1),
+      makeSystemMsg('[system message] 未读 2 ' + '测'.repeat(500), 'claw_outbox_summary', NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 2),
     ]);
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(1_000) }));
     // newMessages: [collapsed system 1, collapsed system 2, summary, anchor]
@@ -130,12 +130,12 @@ describe('trimV2', () => {
       {
         role: 'assistant',
         content: [{ type: 'tool_use', id: toolUseId, name: 'read', input: { path: '/x' } }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
       },
       {
         role: 'user',
         content: [{ type: 'tool_result', tool_use_id: toolUseId, content: longResult }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
       },
     ]);
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(500) }));
@@ -156,7 +156,7 @@ describe('trimV2', () => {
           name: 'write',
           input: { path: '/short', content: '测'.repeat(500) },
         }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
       },
     ]);
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(500) }));
@@ -177,22 +177,22 @@ describe('trimV2', () => {
       {
         role: 'assistant',
         content: [{ type: 'tool_use', id: id1, name: 'read', input: { path: '/same' } }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 100).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 100).toISOString(),
       },
       {
         role: 'user',
         content: [{ type: 'tool_result', tool_use_id: id1, content: 'old result ' + '测'.repeat(500), blockId: 'old-result-block' }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 99).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 99).toISOString(),
       },
       {
         role: 'assistant',
         content: [{ type: 'tool_use', id: id2, name: 'read', input: { path: '/same' } }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 50).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 50).toISOString(),
       },
       {
         role: 'user',
         content: [{ type: 'tool_result', tool_use_id: id2, content: 'new result ' + '测'.repeat(500), blockId: 'new-result-block' }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 49).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 49).toISOString(),
       },
     ]);
     const audit = { write: vi.fn() } satisfies AuditWriter;
@@ -221,7 +221,7 @@ describe('trimV2', () => {
       {
         role: 'user',
         content: [{ type: 'tool_result', tool_use_id: 'call_4', content: short }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
       },
     ];
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(500) }));
@@ -232,7 +232,7 @@ describe('trimV2', () => {
 
   it('7. trimmed 元数据累计', () => {
     const preTrimmed: Message = {
-      ...makeSystemMsg('[system message] ' + '测'.repeat(500), 'task_result', NOW - RECENT_WINDOW_MS - 1),
+      ...makeSystemMsg('[system message] ' + '测'.repeat(500), 'task_result', NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1),
       trimmed: {
         trimmedAt: new Date(NOW - 10).toISOString(),
         originalContentBytes: 100,
@@ -248,7 +248,7 @@ describe('trimV2', () => {
   });
 
   it('8. 24h 边界精确 (anchor = max(addedAt) = NOW; threshold = NOW - RW)', () => {
-    const threshold = NOW - RECENT_WINDOW_MS;
+    const threshold = NOW - CONTEXT_TRIM_RECENT_WINDOW_MS;
     const justOlder = makeSystemMsg('[system message] ' + '测'.repeat(500), 'task_result', threshold - 1);
     const justNewer = makeTextMsg('newer', { addedAt: new Date(threshold + 1).toISOString() });
     // 加 NOW anchor 让 latest_addedAt = NOW、threshold = NOW - RW 同测试预期
@@ -278,7 +278,7 @@ describe('trimV2', () => {
     const messageCount = 16;
     const messages: Message[] = [];
     for (let i = 0; i < messageCount; i++) {
-      messages.push(makeSystemMsg(`summary ${i} ${'x'.repeat(600)}`, 'claw_outbox_summary', NOW - RECENT_WINDOW_MS - i));
+      messages.push(makeSystemMsg(`summary ${i} ${'x'.repeat(600)}`, 'claw_outbox_summary', NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - i));
     }
     const result = trimV2(withAnchor(messages), baseOpts({ policy: buildProactiveTrimPolicy(50) }));
     expect(result.metrics.droppedSystemMessages).toBe(messageCount);
@@ -291,7 +291,7 @@ describe('trimV2', () => {
 
   it('11. systemSubtype 任意类型均折叠为预览（不再按 filterSubtypes 删除）', () => {
     const messages: Message[] = withAnchor([
-      makeSystemMsg('[system message] ' + '测'.repeat(500), 'task_result', NOW - RECENT_WINDOW_MS - 1),
+      makeSystemMsg('[system message] ' + '测'.repeat(500), 'task_result', NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1),
     ]);
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(500) }));
     expect(result.metrics.droppedSystemMessages).toBe(1);
@@ -308,7 +308,7 @@ describe('trimV2', () => {
       {
         role: 'user',
         content: [{ type: 'tool_result', tool_use_id: 'call_1', content: '测'.repeat(200) }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
       },
     ]);
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(10), audit }));
@@ -406,7 +406,7 @@ describe('trimV2', () => {
 
   it('18. phase 757: 频繁用户 (latest = now) 行为同现行', () => {
     // latest_addedAt = opts.now → threshold = opts.now - RW、跟 phase 757 之前行为一致
-    const old1 = NOW - RECENT_WINDOW_MS - 100;
+    const old1 = NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 100;
     const messages: Message[] = [
       makeSystemMsg('[system message] old ' + '测'.repeat(200), 'claw_outbox_summary', old1),       // olderIdx
       makeTextMsg('latest ' + '测'.repeat(100), { addedAt: new Date(NOW).toISOString() }),          // newerIdx (anchor)
@@ -422,8 +422,8 @@ describe('trimV2', () => {
 
   it('19. reactive: P1-P4 后已落在 ceiling 以内 → target_reached', () => {
     const messages: Message[] = [
-      makeSystemMsg('测'.repeat(200), 'claw_outbox_summary', NOW - RECENT_WINDOW_MS - 1),
-      makeTextMsg('a'.repeat(250), { addedAt: new Date(NOW - RECENT_WINDOW_MS + 1).toISOString() }),
+      makeSystemMsg('测'.repeat(200), 'claw_outbox_summary', NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1),
+      makeTextMsg('a'.repeat(250), { addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS + 1).toISOString() }),
       makeTextMsg('anchor'),
     ];
     const fixedTokens = 0;
@@ -434,17 +434,17 @@ describe('trimV2', () => {
   });
 
   it('20. reactive: P1-P4 后仍超 ceiling → P5 选择性丢弃最旧 turn', () => {
-    const userTurn1 = makeTextMsg('old'.repeat(50), { addedAt: new Date(NOW - RECENT_WINDOW_MS * 2 - 2).toISOString() });
+    const userTurn1 = makeTextMsg('old'.repeat(50), { addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS * 2 - 2).toISOString() });
     const assistantTurn1: Message = {
       role: 'assistant',
       content: [{ type: 'text', text: '测'.repeat(500) }],
-      addedAt: new Date(NOW - RECENT_WINDOW_MS * 2 - 1).toISOString(),
+      addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS * 2 - 1).toISOString(),
     };
-    const userTurn2 = makeTextMsg('recent', { addedAt: new Date(NOW - RECENT_WINDOW_MS + 1).toISOString() });
+    const userTurn2 = makeTextMsg('recent', { addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS + 1).toISOString() });
     const assistantTurn2: Message = {
       role: 'assistant',
       content: [{ type: 'text', text: '测'.repeat(500) }],
-      addedAt: new Date(NOW - RECENT_WINDOW_MS + 2).toISOString(),
+      addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS + 2).toISOString(),
     };
     const messages: Message[] = [userTurn1, assistantTurn1, userTurn2, assistantTurn2];
     const fixedTokens = 0;
@@ -475,7 +475,7 @@ describe('trimV2', () => {
     const oldSystem = makeSystemMsg(
       '[system message] ' + '测'.repeat(600),
       'task_result',
-      NOW - RECENT_WINDOW_MS - 1,
+      NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1,
     );
     const recent = makeTextMsg('recent ' + '保留'.repeat(80), {
       addedAt: new Date(NOW - 10).toISOString(),
@@ -514,7 +514,7 @@ describe('trimV2', () => {
       {
         role: 'assistant',
         content: [{ type: 'text', text: '测'.repeat(500), blockId: 'block-text-1' }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
       },
     ]);
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(500) }));
@@ -530,7 +530,7 @@ describe('trimV2', () => {
       {
         role: 'assistant',
         content: [{ type: 'thinking', thinking: '测'.repeat(500), blockId: 'block-think-1' }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
       },
     ]);
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(500) }));
@@ -547,7 +547,7 @@ describe('trimV2', () => {
       {
         role: 'assistant',
         content: [{ type: 'tool_use', id: 'call_send', name: 'send', input: { content: longContent } }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
       },
     ]);
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(500) }));
@@ -560,11 +560,11 @@ describe('trimV2', () => {
   it('27a. 用户消息即使在旧区也逐字节保留', () => {
     const userContent = '用户原文：' + '测'.repeat(500);
     const messages: Message[] = withAnchor([
-      makeTextMsg(userContent, { addedAt: new Date(NOW - RECENT_WINDOW_MS - 2).toISOString() }),
+      makeTextMsg(userContent, { addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 2).toISOString() }),
       {
         role: 'assistant',
         content: [{ type: 'text', text: 'assistant noise ' + '测'.repeat(500) }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
       },
     ]);
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(50) }));
@@ -574,14 +574,14 @@ describe('trimV2', () => {
 
   it('28. proactive 压缩不足 → 选择性丢弃旧 turn 但保留 user 消息与 send', () => {
     const messages: Message[] = withAnchor([
-      makeTextMsg('old user', { addedAt: new Date(NOW - RECENT_WINDOW_MS - 2).toISOString() }),
+      makeTextMsg('old user', { addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 2).toISOString() }),
       {
         role: 'assistant',
         content: [
           { type: 'text', text: '测'.repeat(500) },
           { type: 'tool_use', id: 'call_send', name: 'send', input: { content: 'hello' } },
         ],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
       },
     ]);
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(50) }));
@@ -597,17 +597,17 @@ describe('trimV2', () => {
   });
 
   it('29. reactive 压缩不足 → 选择性丢弃旧 turn', () => {
-    const userTurn1 = makeTextMsg('old'.repeat(50), { addedAt: new Date(NOW - RECENT_WINDOW_MS * 2).toISOString() });
+    const userTurn1 = makeTextMsg('old'.repeat(50), { addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS * 2).toISOString() });
     const assistantTurn1: Message = {
       role: 'assistant',
       content: [{ type: 'text', text: '测'.repeat(500) }],
-      addedAt: new Date(NOW - RECENT_WINDOW_MS * 2 + 1).toISOString(),
+      addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS * 2 + 1).toISOString(),
     };
-    const userTurn2 = makeTextMsg('recent', { addedAt: new Date(NOW - RECENT_WINDOW_MS + 1).toISOString() });
+    const userTurn2 = makeTextMsg('recent', { addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS + 1).toISOString() });
     const assistantTurn2: Message = {
       role: 'assistant',
       content: [{ type: 'text', text: '测'.repeat(500) }],
-      addedAt: new Date(NOW - RECENT_WINDOW_MS + 2).toISOString(),
+      addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS + 2).toISOString(),
     };
     const messages: Message[] = [userTurn1, assistantTurn1, userTurn2, assistantTurn2];
     const policy = buildReactiveTrimPolicy({ contextWindow: 120, explicitMaxTokens: 10 });
@@ -619,7 +619,7 @@ describe('trimV2', () => {
 
   it('30. 选择性 turn 丢弃保留 user + send，丢弃 text/thinking/其他 tool_use + tool_result', () => {
     const messages: Message[] = withAnchor([
-      makeTextMsg('old user', { addedAt: new Date(NOW - RECENT_WINDOW_MS - 3).toISOString() }),
+      makeTextMsg('old user', { addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 3).toISOString() }),
       {
         role: 'assistant',
         content: [
@@ -628,12 +628,12 @@ describe('trimV2', () => {
           { type: 'tool_use', id: 'call_other', name: 'read', input: { path: '/x' } },
           { type: 'tool_use', id: 'call_send', name: 'send', input: { content: 'keep me' } },
         ],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 2).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 2).toISOString(),
       },
       {
         role: 'user',
         content: [{ type: 'tool_result', tool_use_id: 'call_other', content: '测'.repeat(200) }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
       },
     ]);
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(50) }));
@@ -657,12 +657,12 @@ describe('trimV2', () => {
       {
         role: 'assistant',
         content: [{ type: 'tool_use', id: 'call_bind', name: 'read', input: { path: '/x' } }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 2).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 2).toISOString(),
       },
       {
         role: 'user',
         content: [{ type: 'tool_result', tool_use_id: 'call_bind', content: '测'.repeat(200) }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
       },
     ]);
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(10) }));
@@ -683,7 +683,7 @@ describe('trimV2', () => {
     const oldSystem = makeSystemMsg(
       '[system message] old ' + '测'.repeat(500),
       'task_result',
-      NOW - RECENT_WINDOW_MS - 1,
+      NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1,
     );
     const messages = withAnchor([recentMid, oldSystem]);
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(1_000) }));
@@ -698,7 +698,7 @@ describe('trimV2', () => {
 
   it('33. 跨 24h 边界的 turn 不参与选择性丢弃', () => {
     const messages: Message[] = withAnchor([
-      makeTextMsg('old turn', { addedAt: new Date(NOW - RECENT_WINDOW_MS - 100).toISOString() }),
+      makeTextMsg('old turn', { addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 100).toISOString() }),
       {
         role: 'assistant',
         content: [
@@ -706,7 +706,7 @@ describe('trimV2', () => {
           { type: 'text', text: '测'.repeat(200) },
           { type: 'tool_use', id: 'call_straddle', name: 'read', input: { path: '/x' } },
         ],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 99).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 99).toISOString(),
       },
       {
         role: 'user',
@@ -734,7 +734,7 @@ describe('trimV2', () => {
           { type: 'text', text: '测'.repeat(200) },
           { type: 'tool_use', id: 'call_boundary', name: 'read', input: { path: '/x' } },
         ],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
       },
       {
         role: 'user',
@@ -765,12 +765,12 @@ function makeToolResultDialog(content: string): Message[] {
     {
       role: 'assistant',
       content: [{ type: 'tool_use', id: 'call_utf8', name: 'read', input: { path: '/x' } }],
-      addedAt: new Date(NOW - RECENT_WINDOW_MS - 2).toISOString(),
+      addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 2).toISOString(),
     },
     {
       role: 'user',
       content: [{ type: 'tool_result', tool_use_id: 'call_utf8', content }],
-      addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+      addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
     },
   ]);
 }
@@ -797,7 +797,7 @@ describe('trimV2 UTF-8 preview safety', () => {
     // structural prefix "[system message]" consumes 16 bytes; restBody budget is 100 bytes.
     const restBodyBeforeEmoji = ' '.repeat(PREVIEW_BYTES - 1);
     const messages: Message[] = withAnchor([
-      makeSystemMsg('[system message]' + restBodyBeforeEmoji + '😀' + 'tail'.repeat(200), 'task_result', NOW - RECENT_WINDOW_MS - 1),
+      makeSystemMsg('[system message]' + restBodyBeforeEmoji + '😀' + 'tail'.repeat(200), 'task_result', NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1),
     ]);
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(500) }));
     const trimmed = result.outcome.newMessages[0].content as string;
@@ -809,7 +809,7 @@ describe('trimV2 UTF-8 preview safety', () => {
 
   it('system message 无 ] 前缀时在 100-byte 边界遇 emoji 不切 surrogate pair', () => {
     const messages: Message[] = withAnchor([
-      makeSystemMsg('a'.repeat(PREVIEW_BYTES) + '😀' + 'tail'.repeat(200), 'task_result', NOW - RECENT_WINDOW_MS - 1),
+      makeSystemMsg('a'.repeat(PREVIEW_BYTES) + '😀' + 'tail'.repeat(200), 'task_result', NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1),
     ]);
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(500) }));
     const trimmed = result.outcome.newMessages[0].content as string;
@@ -829,7 +829,7 @@ describe('trimV2 UTF-8 preview safety', () => {
           name: 'write',
           input: { path: '/x', content: `${'a'.repeat(PREVIEW_BYTES)}😀${'tail'.repeat(200)}` },
         }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
       },
     ]);
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(500) }));
@@ -847,7 +847,7 @@ describe('trimV2 UTF-8 preview safety', () => {
     // '测' = 3 bytes；100 bytes 最多 33 个字符
     const content = '测'.repeat(300);
     const messages: Message[] = withAnchor([
-      makeSystemMsg(content, 'task_result', NOW - RECENT_WINDOW_MS - 1),
+      makeSystemMsg(content, 'task_result', NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1),
     ]);
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(500) }));
     const trimmed = result.outcome.newMessages[0].content as string;
@@ -941,7 +941,7 @@ describe('trimV2 message token ledger (phase 2132)', () => {
     const assistant: Message = {
       role: 'assistant',
       content: [{ type: 'text', text: `before ${'测'.repeat(400)}` }],
-      addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+      addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
     };
     const messages = withAnchor([assistant]);
     const first = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(1_000) }));
@@ -1043,14 +1043,14 @@ describe('Phase 2149 result identity and protected message classification', () =
         { type: 'tool_use', id: 'same-turn-a', name: 'read', input: { path: '/same' } },
         { type: 'tool_use', id: 'same-turn-b', name: 'read', input: { path: '/same' } },
       ],
-      addedAt: new Date(NOW - RECENT_WINDOW_MS - 2).toISOString(),
+      addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 2).toISOString(),
     }, {
       role: 'user',
       content: [
         { type: 'tool_result', tool_use_id: 'same-turn-a', content: `result-a ${'甲'.repeat(400)}`, blockId: 'result-block-a' },
         { type: 'tool_result', tool_use_id: 'same-turn-b', content: `result-b ${'乙'.repeat(400)}`, blockId: 'result-block-b' },
       ],
-      addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+      addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
     }]);
 
     const result = trimV2(messages, baseOpts({ policy: buildProactiveTrimPolicy(1_500) }));
@@ -1078,7 +1078,7 @@ describe('Phase 2149 result identity and protected message classification', () =
         content: `用户原文 ${'测'.repeat(500)}`,
         blockId: 'user-owned-block',
       }],
-      addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+      addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
     };
     const messages = withAnchor([original]);
     const before = JSON.stringify(messages);
@@ -1093,14 +1093,14 @@ describe('Phase 2149 result identity and protected message classification', () =
 
   it('filters system-origin tool_result blocks by tool_use_id without orphaning a retained send pair', () => {
     const messages = withAnchor([
-      makeTextMsg('old request', { addedAt: new Date(NOW - RECENT_WINDOW_MS - 3).toISOString() }),
+      makeTextMsg('old request', { addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 3).toISOString() }),
       {
         role: 'assistant',
         content: [
           { type: 'tool_use', id: 'remove-read', name: 'read', input: { path: '/x' } },
           { type: 'tool_use', id: 'keep-send', name: 'send', input: { content: 'keep input' } },
         ],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 2).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 2).toISOString(),
       },
       {
         role: 'user',
@@ -1109,7 +1109,7 @@ describe('Phase 2149 result identity and protected message classification', () =
           { type: 'tool_result', tool_use_id: 'remove-read', content: 'remove result' },
           { type: 'tool_result', tool_use_id: 'keep-send', content: 'keep result' },
         ],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
       },
     ]);
 
@@ -1131,17 +1131,17 @@ describe('Phase 2149 result identity and protected message classification', () =
 describe('Phase 2149 bounded candidate stages and final summary measurement', () => {
   it('rejects a removal candidate that would create consecutive plain user messages', () => {
     const messages = withAnchor([
-      makeTextMsg('first user', { addedAt: new Date(NOW - RECENT_WINDOW_MS - 3).toISOString() }),
+      makeTextMsg('first user', { addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 3).toISOString() }),
       {
         role: 'assistant',
         content: [{ type: 'text', text: '测'.repeat(500) }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 2).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 2).toISOString(),
       },
-      makeTextMsg('second user', { addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString() }),
+      makeTextMsg('second user', { addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString() }),
       {
         role: 'assistant',
         content: [{ type: 'text', text: 'second response ' + '测'.repeat(500) }],
-        addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString(),
+        addedAt: new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1).toISOString(),
       },
     ]);
 
@@ -1155,8 +1155,8 @@ describe('Phase 2149 bounded candidate stages and final summary measurement', ()
   });
 
   it('continues at the shifted segment after a whole removal and stops before the next candidate once target is reached', () => {
-    const old = (offset: number) => new Date(NOW - RECENT_WINDOW_MS - 100 + offset).toISOString();
-    const system = makeSystemMsg(`[system message] ${'x'.repeat(500)}`, 'task_result', NOW - RECENT_WINDOW_MS - 101);
+    const old = (offset: number) => new Date(NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 100 + offset).toISOString();
+    const system = makeSystemMsg(`[system message] ${'x'.repeat(500)}`, 'task_result', NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 101);
     const turn = (name: string, offset: number): Message[] => [
       makeTextMsg(`u${name}`, { addedAt: old(offset) }),
       {
@@ -1213,7 +1213,7 @@ describe('Phase 2149 bounded candidate stages and final summary measurement', ()
     { summaryTokens: 70, expectedStatus: 'progress' as const },
   ])('uses the final summary candidate for status when summary tokens=$summaryTokens', ({ summaryTokens, expectedStatus }) => {
     const messages = withAnchor([
-      makeSystemMsg(`[system message] ${'测'.repeat(500)}`, 'task_result', NOW - RECENT_WINDOW_MS - 1),
+      makeSystemMsg(`[system message] ${'测'.repeat(500)}`, 'task_result', NOW - CONTEXT_TRIM_RECENT_WINDOW_MS - 1),
     ]);
     const measure = (candidate: readonly Message[]) => {
       const hasSummary = candidate.some(message => message.systemSubtype === 'context_trim_summary');
