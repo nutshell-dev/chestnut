@@ -33,9 +33,15 @@ import { ONBOARDING_CONTRACT_ID } from '../../src/core/contract/index.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../src/core/contract/audit-events.js';
 import { buildCreationIntent, serializeCreationIntent, CREATION_CLAIM_FILE } from '../../src/core/contract/creation.js';
 import { ensureOnboardingContract } from '../../src/cli/commands/start.js';
+import {
+  ONBOARDING_REREAD_ATTEMPTS,
+  ONBOARDING_REREAD_DELAY_MS,
+} from '../../src/cli/start-bootstrap.js';
 
 /** Vitest protection budget only; the tested I/O has its own owner. */
 const ONBOARDING_CONCURRENCY_RUNNER_TIMEOUT_MS = 15_000;
+/** Short reread cadence for deterministic recovery tests without changing production retry count. */
+const TEST_ONBOARDING_REREAD_DELAY_MS = 1;
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
@@ -91,6 +97,11 @@ describe('Phase 1910 Step C: onboarding singleton creation authority', () => {
     await cleanupTempDir(tempDir);
   });
 
+  it('生产默认重读常量保持单源值', () => {
+    expect(ONBOARDING_REREAD_ATTEMPTS).toBe(20);
+    expect(ONBOARDING_REREAD_DELAY_MS).toBe(100);
+  });
+
   it('并发双调用：恰好一个 winner created、一个 loser resume，同一稳定 id', async () => {
     const a = makeSystem();
     const b = makeSystem();
@@ -142,7 +153,13 @@ describe('Phase 1910 Step C: onboarding singleton creation authority', () => {
     );
     await fs.writeFile(path.join(contractRoot, CREATION_CLAIM_FILE), serializeCreationIntent(intent));
 
-    const result = await ensureOnboardingContract(deps, { system: makeSystem() }, motionDir, onboardingYaml());
+    const result = await ensureOnboardingContract(
+      deps,
+      { system: makeSystem() },
+      motionDir,
+      onboardingYaml(),
+      { rereadDelayMs: TEST_ONBOARDING_REREAD_DELAY_MS },
+    );
     expect(result.created).toBe(false);
     expect(result.contractId).toBe(ONBOARDING_CONTRACT_ID);
 
@@ -161,7 +178,13 @@ describe('Phase 1910 Step C: onboarding singleton creation authority', () => {
     await fs.writeFile(path.join(contractRoot, CREATION_CLAIM_FILE), 'not-json');
 
     await expect(
-      ensureOnboardingContract(deps, { system: makeSystem() }, motionDir, onboardingYaml()),
+      ensureOnboardingContract(
+        deps,
+        { system: makeSystem() },
+        motionDir,
+        onboardingYaml(),
+        { rereadDelayMs: TEST_ONBOARDING_REREAD_DELAY_MS },
+      ),
     ).rejects.toThrow(/indeterminate/);
 
     // 证据原样保留

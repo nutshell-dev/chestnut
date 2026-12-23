@@ -127,12 +127,20 @@ interface ContractSystemLike {
   recoverCreation(contractId: string): Promise<'absent' | 'published' | 'recovered' | 'failed'>;
 }
 
+export const ONBOARDING_REREAD_ATTEMPTS = 20;
+export const ONBOARDING_REREAD_DELAY_MS = 100;
+
+export interface EnsureOnboardingContractOptions {
+  readonly rereadDelayMs?: number;
+}
+
 /** Stable-id onboarding creation/recovery authority shared by both start entry points. */
 export async function ensureOnboardingContract(
   deps: StartBootstrapDeps,
   action: { system: Pick<ContractSystemLike, 'create' | 'recoverCreation'> },
   motionDir: string,
   contract: ContractYaml,
+  options?: EnsureOnboardingContractOptions,
 ): Promise<{ contractId: string; created: boolean }> {
   const verdict = resolveOnboardingIdentity(motionDir, deps);
   if (verdict.kind === 'conflict') throw onboardingIdentityConflictError(verdict);
@@ -147,13 +155,12 @@ export async function ensureOnboardingContract(
     }
   }
 
-  const ONBOARDING_REREAD_ATTEMPTS = 20;
-  const ONBOARDING_REREAD_DELAY_MS = 100;
+  const rereadDelayMs = options?.rereadDelayMs ?? ONBOARDING_REREAD_DELAY_MS;
   for (let attempt = 0; attempt < ONBOARDING_REREAD_ATTEMPTS; attempt++) {
     const reread = resolveOnboardingIdentity(motionDir, deps);
     if (reread.kind === 'unique') return { contractId: reread.contractId, created: false };
     if (reread.kind === 'conflict') throw onboardingIdentityConflictError(reread);
-    await new Promise<void>(resolve => setTimeout(resolve, ONBOARDING_REREAD_DELAY_MS));
+    await new Promise<void>(resolve => setTimeout(resolve, rereadDelayMs));
   }
 
   const recovered = await action.system.recoverCreation(ONBOARDING_CONTRACT_ID);
