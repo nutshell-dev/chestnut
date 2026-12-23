@@ -855,9 +855,36 @@ export async function runConfigRepairSession(
       recordError(`wrapper.${operation}`, error);
     }
   };
+  const wrapperCloseTimeoutMs = options.wrapperCloseTimeoutMs ?? WRAPPER_CLOSE_TIMEOUT_MS;
+  const cleanupDeadline = Date.now() + wrapperCloseTimeoutMs;
+  const waitTransientWrapperProbe = async (): Promise<void> => {
+    while (
+      wrapperObservation?.kind === 'unknown'
+      && wrapperObservation.reason === 'group_probe_failed'
+      && Date.now() < cleanupDeadline
+    ) {
+      const remaining = cleanupDeadline - Date.now();
+      if (remaining <= 0) break;
+      await new Promise<void>(resolve => setTimeout(resolve, Math.min(READY_POLL_MS, remaining)));
+      observeWrapper();
+    }
+  };
+
   const disposeWrapper = async (): Promise<void> => {
     if (wrapperClose.kind === 'closed') {
       observeWrapper();
+      await waitTransientWrapperProbe();
+      if (wrapperObservation?.kind === 'gone') return;
+      if (wrapperCapture?.kind === 'captured' && wrapperObservation?.kind === 'alive') {
+        try {
+          wrapperTermination = await terminateWrapper(wrapperCapture.target, 'caller_requested');
+          recordAttempt('wrapper', 'terminate', wrapperTermination);
+        } catch (error) {
+          recordError('wrapper.terminate', error);
+        }
+        observeWrapper();
+        await waitTransientWrapperProbe();
+      }
       return;
     }
     if (wrapperCapture?.kind === 'captured') {
@@ -871,6 +898,7 @@ export async function runConfigRepairSession(
         }
       }
       observeWrapper();
+      await waitTransientWrapperProbe();
       return;
     }
     observeWrapper();
@@ -884,9 +912,6 @@ export async function runConfigRepairSession(
       }
     }
   };
-
-  const wrapperCloseTimeoutMs = options.wrapperCloseTimeoutMs ?? WRAPPER_CLOSE_TIMEOUT_MS;
-  const cleanupDeadline = Date.now() + wrapperCloseTimeoutMs;
   let closeTimer: NodeJS.Timeout | undefined;
   const wrapperWait = Promise.race([
     closed.then(() => 'closed' as const),

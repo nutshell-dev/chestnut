@@ -1766,4 +1766,79 @@ describe('Phase 2250 F final execution observation regressions', () => {
         && (attempt.outcome as { kind?: string }).kind === 'gone')).toBe(true);
     });
   });
+
+  it('2384 B01 retries transient group_probe_failed after closed wrapper without signalling', async () => {
+    useIsolatedRunRoot();
+    const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
+    let injected = false;
+    const terminateWrapper = vi.fn(terminateExecutionTarget);
+    await finishConfigRepairCase(workspace, async () => {
+      const result = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
+        mode: 'finite', lifetimeMs: 50,
+        terminateWrapper,
+        observeWrapper: (target, operation) => {
+          const actual = observeExecutionTarget(target);
+          if (!injected && operation === 'observe') {
+            injected = true;
+            return { kind: 'unknown', reason: 'group_probe_failed', target, evidence: actual.evidence };
+          }
+          return actual;
+        },
+      });
+      expect(injected).toBe(true);
+      expect(terminateWrapper).toHaveBeenCalledTimes(0);
+      expect(result.status).toBe(0);
+      expect(result.wrapper.close.kind).toBe('closed');
+      expect(result.wrapper.observation?.kind).toBe('gone');
+      expect(result.attempts.some(attempt =>
+        attempt.resource === 'wrapper' && attempt.operation === 'observe'
+        && (attempt.outcome as { kind?: string; reason?: string }).reason === 'group_probe_failed')).toBe(true);
+      expect(result.attempts.some(attempt =>
+        attempt.resource === 'wrapper' && attempt.operation === 'final_observe'
+        && (attempt.outcome as { kind?: string }).kind === 'gone')).toBe(true);
+    });
+  });
+
+  it('2384 B02 fails honestly when group_probe_failed outlives wrapper close timeout', async () => {
+    useIsolatedRunRoot();
+    const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
+    const terminateWrapper = vi.fn(terminateExecutionTarget);
+    let result: ConfigRepairSessionResult | undefined;
+    let confirmed = false;
+    let original: unknown;
+    try {
+      const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
+        mode: 'finite', lifetimeMs: 50,
+        wrapperCloseTimeoutMs: DELIBERATE_CLOSE_TIMEOUT_MS,
+        terminateWrapper,
+        observeWrapper: (target) => {
+          const actual = observeExecutionTarget(target);
+          return { kind: 'unknown', reason: 'group_probe_failed', target, evidence: actual.evidence };
+        },
+      }).catch(error => error);
+      expect(failure).toBeInstanceOf(ConfigRepairSessionError);
+      result = (failure as ConfigRepairSessionError).result;
+      expect((failure as ConfigRepairSessionError).message).toContain('wrapper execution group is not confirmed gone');
+      expect(terminateWrapper).toHaveBeenCalledTimes(0);
+      expect(result.wrapper.close.kind).toBe('closed');
+      expect(result.wrapper.observation).toMatchObject({ kind: 'unknown', reason: 'group_probe_failed' });
+      expect(fs.existsSync(workspace.root)).toBe(true);
+      confirmed = true;
+    } catch (error) {
+      original = error;
+      throw error;
+    } finally {
+      if (result) {
+        try {
+          await reapControlledSession(workspace, result);
+          if (confirmed) discardControlledWorkspace(workspace);
+        } catch (cleanup) {
+          if (original !== undefined) {
+            throw new AggregateError([original, cleanup], 'B02 case and independent reaping failed', { cause: original });
+          }
+          throw cleanup;
+        }
+      }
+    }
+  });
 });
