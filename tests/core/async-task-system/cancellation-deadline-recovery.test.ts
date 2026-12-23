@@ -10,20 +10,18 @@ import { persistCancelIntent } from '../../../src/core/async-task-system/cancel-
 import { persistCancelTarget } from '../../../src/core/async-task-system/cancel-target.js';
 import {
   CANCELLATION_BACKOFF_BASE_MS,
+  CANCELLATION_RECHECK_CAP_MS,
   cancellationAttemptsDir,
+  nextBackoffMs,
   publishCancellationObservation,
   readLatestCancellationObservation,
 } from '../../../src/core/async-task-system/cancellation-recovery.js';
+import { SUBAGENT_TIMEOUT_MS } from '../../../src/core/subagent/constants.js';
 import { activateQueueProtocol } from '../../../src/core/async-task-system/queue-protocol.js';
 import { createHash } from 'node:crypto';
 import { makeFullTaskId, type FullTaskId, type TaskExecutionIdentity, type TaskExecutionPort, type TaskStopObservation } from '../../../src/core/async-task-system/types.js';
 
 const TASK_ID = '901ac804-e29b-41d4-a716-446655440004';
-const TASK_TIMEOUT_MS = 60_000; // Fixture task budget; deadline recovery assertions are call-count based.
-const LEGACY_V1_DEADLINE_OFFSET_MS = 500; // time-fixture: persisted v1 nextAt offset
-const FIXTURE_RETRY_DELAY_1_MS = 1_000; // time-fixture: persisted retryDelay round-trip, not a wait budget
-const FIXTURE_RETRY_DELAY_2_MS = 2_000; // time-fixture: persisted retryDelay round-trip, not a wait budget
-const FIXTURE_RETRY_DELAY_4_MS = 4_000; // time-fixture: persisted retryDelay round-trip, not a wait budget
 
 interface PortState {
   readonly identity: TaskExecutionIdentity;
@@ -123,7 +121,7 @@ async function withFixture<T>(tag: string, run: (f: {
 async function seedTask(owner: AsyncTaskSystem, fs: NoFsyncFileSystem, identity: TaskExecutionIdentity) {
   const short = await owner.schedule('subagent', {
     kind: 'subagent', intent: 'deadline recovery', parentClawId: 'motion',
-    timeoutMs: TASK_TIMEOUT_MS,
+    timeoutMs: SUBAGENT_TIMEOUT_MS,
     executionInput: { schema_version: 1, input: { kind: 'fixture' } },
   });
   const id = owner.resolveFullTaskId(short) as FullTaskId;
@@ -194,8 +192,8 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
 
       const directory = cancellationAttemptsDir(id);
       const base = { schema_version: 2 as const, kind: 'ats_cancellation_observation' as const, taskId: id,
-        requestId: 'req-f01', attemptId: identity.attemptId, observedAtMs: Date.now(), nextAtMs: Date.now() + 60_000,
-        retryOrdinal: 1, retryDelayMs: FIXTURE_RETRY_DELAY_1_MS, stage: 'requested' };
+        requestId: 'req-f01', attemptId: identity.attemptId, observedAtMs: Date.now(), nextAtMs: Date.now() + CANCELLATION_RECHECK_CAP_MS,
+        retryOrdinal: 1, retryDelayMs: nextBackoffMs(0), stage: 'requested' };
       await f.fs.writeAtomic(`${directory}/00000001-a.json`, JSON.stringify({ ...base, sequence: 1, state: 'requested' }));
       await f.fs.writeAtomic(`${directory}/00000001-b.json`, JSON.stringify({ ...base, sequence: 1, state: 'applied' }));
       expect(await readLatestCancellationObservation(f.fs, id)).toMatchObject({ kind: 'unknown' });
@@ -243,8 +241,8 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
       const record = {
         schema_version: 2 as const, kind: 'ats_cancellation_observation' as const, taskId: TASK_ID,
         requestId: 'req-s3', attemptId: 'attempt-s3', state: 'requested' as const,
-        observedAtMs: Date.now(), nextAtMs: Date.now() + 60_000,
-        sequence: 1, retryOrdinal: 0, retryDelayMs: FIXTURE_RETRY_DELAY_1_MS, stage: 'requesting',
+        observedAtMs: Date.now(), nextAtMs: Date.now() + CANCELLATION_RECHECK_CAP_MS,
+        sequence: 1, retryOrdinal: 0, retryDelayMs: nextBackoffMs(0), stage: 'requesting',
       };
       const held = await publishCancellationObservation(fs, record);
       expect(held.kind).toBe('held');
@@ -266,8 +264,8 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
       const base = {
         schema_version: 2 as const, kind: 'ats_cancellation_observation' as const, taskId: TASK_ID,
         requestId: 'req-t3', attemptId: 'attempt-t3', state: 'unknown' as const,
-        observedAtMs: Date.now(), nextAtMs: Date.now() + 60_000,
-        retryOrdinal: 0, retryDelayMs: FIXTURE_RETRY_DELAY_1_MS,
+        observedAtMs: Date.now(), nextAtMs: Date.now() + CANCELLATION_RECHECK_CAP_MS,
+        retryOrdinal: 0, retryDelayMs: nextBackoffMs(0),
       };
       const requesting = { ...base, sequence: 1, stage: 'requesting', reason: 'stop_request_inflight' };
       const result = { ...base, sequence: 2, stage: 'result', state: 'requested' as const, retryOrdinal: 1 };
@@ -302,8 +300,8 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
       const record = {
         schema_version: 2 as const, kind: 'ats_cancellation_observation' as const, taskId: TASK_ID,
         requestId: 'req-f02', attemptId: 'attempt-f02', state: 'requested' as const,
-        observedAtMs: Date.now(), nextAtMs: Date.now() + 60_000,
-        sequence: 1, retryOrdinal: 0, retryDelayMs: FIXTURE_RETRY_DELAY_1_MS, stage: 'requested',
+        observedAtMs: Date.now(), nextAtMs: Date.now() + CANCELLATION_RECHECK_CAP_MS,
+        sequence: 1, retryOrdinal: 0, retryDelayMs: nextBackoffMs(0), stage: 'requested',
       };
       const first = await publishCancellationObservation(fs, record);
       expect(first.kind).toBe('held');
@@ -322,23 +320,24 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
   it('F04: v1 readings are conservative and a later v2 record keeps the basis paths', async () => {
     await withFixture('f04', async f => {
       const directory = cancellationAttemptsDir(TASK_ID);
+      const now = Date.now();
       const base = { schema_version: 1 as const, kind: 'ats_cancellation_observation' as const, taskId: TASK_ID,
-        requestId: 'req-f04', attemptId: 'attempt-f04', state: 'requested' as const, observedAtMs: Date.now() };
+        requestId: 'req-f04', attemptId: 'attempt-f04', state: 'requested' as const, observedAtMs: now };
       const paths = [`${directory}/v1-a.json`, `${directory}/v1-b.json`, `${directory}/v1-c.json`];
-      await f.fs.writeAtomic(paths[0], JSON.stringify({ ...base, nextAtMs: Date.now() + 100 }));
-      await f.fs.writeAtomic(paths[1], JSON.stringify({ ...base, nextAtMs: Date.now() + 500 }));
-      await f.fs.writeAtomic(paths[2], JSON.stringify({ ...base, nextAtMs: Date.now() + 200 }));
+      await f.fs.writeAtomic(paths[0], JSON.stringify({ ...base, nextAtMs: now + nextBackoffMs(0) }));
+      await f.fs.writeAtomic(paths[1], JSON.stringify({ ...base, nextAtMs: now + nextBackoffMs(2) }));
+      await f.fs.writeAtomic(paths[2], JSON.stringify({ ...base, nextAtMs: now + nextBackoffMs(1) }));
       const before = await Promise.all(paths.map(file => f.fs.read(file)));
       const v1 = await readLatestCancellationObservation(f.fs, TASK_ID);
       expect(v1.kind).toBe('ok');
       if (v1.kind !== 'ok') throw new Error('expected ok');
-      expect(v1.record.nextAtMs).toBeGreaterThan(Date.now() + 300);
+      expect(v1.record.nextAtMs).toBe(now + nextBackoffMs(2));
 
       await f.fs.writeAtomic(`${directory}/00000005-v2.json`, JSON.stringify({
         schema_version: 2, kind: 'ats_cancellation_observation', taskId: TASK_ID,
         requestId: 'req-f04', attemptId: 'attempt-f04', state: 'requested',
-        observedAtMs: Date.now(), nextAtMs: Date.now() + 1_000,
-        sequence: 5, retryOrdinal: 2, retryDelayMs: FIXTURE_RETRY_DELAY_4_MS, stage: 'requested',
+        observedAtMs: now, nextAtMs: now + CANCELLATION_BACKOFF_BASE_MS,
+        sequence: 5, retryOrdinal: 2, retryDelayMs: nextBackoffMs(2), stage: 'requested',
       }));
       const v2 = await readLatestCancellationObservation(f.fs, TASK_ID);
       expect(v2).toMatchObject({ kind: 'ok' });
@@ -358,9 +357,9 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
         observedAtMs: Date.now(), stage: 'result',
       };
       for (const entry of [
-        { sequence: 1, retryOrdinal: 1, retryDelayMs: FIXTURE_RETRY_DELAY_1_MS },
-        { sequence: 2, retryOrdinal: 2, retryDelayMs: FIXTURE_RETRY_DELAY_2_MS },
-        { sequence: 3, retryOrdinal: 3, retryDelayMs: FIXTURE_RETRY_DELAY_4_MS },
+        { sequence: 1, retryOrdinal: 1, retryDelayMs: nextBackoffMs(0) },
+        { sequence: 2, retryOrdinal: 2, retryDelayMs: nextBackoffMs(1) },
+        { sequence: 3, retryOrdinal: 3, retryDelayMs: nextBackoffMs(2) },
       ]) {
         await f.fs.writeAtomic(`${directory}/0000000${entry.sequence}-r.json`, JSON.stringify({
           ...base, nextAtMs: Date.now() + entry.retryDelayMs, ...entry,
@@ -369,7 +368,7 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
       const read = await readLatestCancellationObservation(f.fs, TASK_ID);
       expect(read).toMatchObject({ kind: 'ok' });
       if (read.kind !== 'ok') throw new Error('expected ok');
-      expect(read.record).toMatchObject({ sequence: 3, retryOrdinal: 3, retryDelayMs: FIXTURE_RETRY_DELAY_4_MS });
+      expect(read.record).toMatchObject({ sequence: 3, retryOrdinal: 3, retryDelayMs: nextBackoffMs(2) });
     });
   });
 
@@ -378,8 +377,8 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
       const directory = cancellationAttemptsDir(TASK_ID);
       const base = {
         schema_version: 2 as const, kind: 'ats_cancellation_observation' as const, taskId: TASK_ID,
-        observedAtMs: Date.now(), sequence: 1, retryOrdinal: 0, retryDelayMs: FIXTURE_RETRY_DELAY_1_MS,
-        nextAtMs: Date.now() + 60_000, state: 'requested' as const, requestId: 'req-r3', attemptId: 'attempt-r3',
+        observedAtMs: Date.now(), sequence: 1, retryOrdinal: 0, retryDelayMs: nextBackoffMs(0),
+        nextAtMs: Date.now() + CANCELLATION_RECHECK_CAP_MS, state: 'requested' as const, requestId: 'req-r3', attemptId: 'attempt-r3',
       };
       await f.fs.writeAtomic(`${directory}/00000001-bad-stage.json`, JSON.stringify({ ...base, stage: 'bogus' }));
       expect(await readLatestCancellationObservation(f.fs, TASK_ID)).toMatchObject({ kind: 'unknown' });
@@ -394,21 +393,21 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
     await withFixture('f06', async f => {
       const directory = cancellationAttemptsDir(TASK_ID);
       for (const entry of [
-        { sequence: 1, retryOrdinal: 0, retryDelayMs: FIXTURE_RETRY_DELAY_1_MS },
-        { sequence: 2, retryOrdinal: 1, retryDelayMs: FIXTURE_RETRY_DELAY_2_MS },
-        { sequence: 4, retryOrdinal: 2, retryDelayMs: FIXTURE_RETRY_DELAY_4_MS },
+        { sequence: 1, retryOrdinal: 0, retryDelayMs: nextBackoffMs(0) },
+        { sequence: 2, retryOrdinal: 1, retryDelayMs: nextBackoffMs(1) },
+        { sequence: 4, retryOrdinal: 2, retryDelayMs: nextBackoffMs(2) },
       ]) {
         await f.fs.writeAtomic(`${directory}/0000000${entry.sequence}-x.json`, JSON.stringify({
           schema_version: 2, kind: 'ats_cancellation_observation', taskId: TASK_ID,
           requestId: 'req-f06', attemptId: 'attempt-f06', state: 'requested',
-          observedAtMs: Date.now(), nextAtMs: Date.now() + 60_000,
+          observedAtMs: Date.now(), nextAtMs: Date.now() + CANCELLATION_RECHECK_CAP_MS,
           ...entry, stage: 'requested',
         }));
       }
       const read = await readLatestCancellationObservation(f.fs, TASK_ID);
       expect(read).toMatchObject({ kind: 'ok' });
       if (read.kind !== 'ok') throw new Error('expected ok');
-      expect(read.record).toMatchObject({ sequence: 4, retryOrdinal: 2, retryDelayMs: FIXTURE_RETRY_DELAY_4_MS });
+      expect(read.record).toMatchObject({ sequence: 4, retryOrdinal: 2, retryDelayMs: nextBackoffMs(2) });
     });
   });
 
@@ -425,10 +424,12 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
         identity, reason: 'caller_requested', boundAt: new Date().toISOString(),
       });
       const legacyPath = `tasks/queues/results/${id}/cancellation-attempts/legacy-v1.json`;
+      const now = Date.now();
       const legacy = JSON.stringify({
         schema_version: 1, kind: 'ats_cancellation_observation', taskId: id,
         requestId, attemptId: identity.attemptId, state: 'requested',
-        observedAtMs: Date.now() - 1_000, nextAtMs: Date.now() + LEGACY_V1_DEADLINE_OFFSET_MS,
+        observedAtMs: now - CANCELLATION_BACKOFF_BASE_MS,
+        nextAtMs: now + CANCELLATION_BACKOFF_BASE_MS,
       }, null, 2);
       await f.fs.writeAtomic(legacyPath, legacy);
       const before = await f.fs.read(legacyPath);
@@ -436,7 +437,7 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
 
       const restarted = f.makeOwner(portFor(state));
       await restarted.initialize();
-      await advanceAndDrain(restarted, LEGACY_V1_DEADLINE_OFFSET_MS - 1);
+      await advanceAndDrain(restarted, CANCELLATION_BACKOFF_BASE_MS - 1);
       expect(state.stopCalls).toHaveLength(0);
       await advanceAndDrain(restarted, 1);
       expect(state.stopCalls).toHaveLength(1);

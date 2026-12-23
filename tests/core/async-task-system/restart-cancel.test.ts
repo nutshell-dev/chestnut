@@ -22,8 +22,7 @@ import {
 } from '../../../src/core/async-task-system/cancellation-recovery.js';
 import { persistCancelIntent } from '../../../src/core/async-task-system/cancel-intent.js';
 import { persistLLMWait } from '../../../src/core/async-task-system/llm-wait-state.js';
-const RESTART_TASK_TIMEOUT_MS = 30_000; // Fixture task budget; cancellation timing is driven by barriers/rechecks, not this value.
-
+import { SUBAGENT_TIMEOUT_MS } from '../../../src/core/subagent/constants.js';
 import { makeFullTaskId, type FullTaskId, type SubAgentTask, type TaskExecutionIdentity, type TaskExecutionPort, type TaskExecutionRef, type TaskSourceOutcome, type TaskStopObservation } from '../../../src/core/async-task-system/types.js';
 
 function identityFor(taskId: string, attemptId = 'attempt-original'): TaskExecutionIdentity {
@@ -155,7 +154,7 @@ function payload(overrides: Partial<SubAgentTask> = {}): Omit<SubAgentTask, 'id'
     kind: 'subagent',
     intent: 'restart cancel fixture',
     parentClawId: 'motion',
-    timeoutMs: RESTART_TASK_TIMEOUT_MS,
+    timeoutMs: SUBAGENT_TIMEOUT_MS,
     executionInput: { schema_version: 1, input: { kind: 'fixture' } },
     ...overrides,
   } as Omit<SubAgentTask, 'id' | 'shortId' | 'createdAt'>;
@@ -184,7 +183,7 @@ async function seed(owner: AsyncTaskSystem, fs: NoFsyncFileSystem, options: {
   if (options.wait === true) {
     await persistLLMWait(fs, `tasks/queues/results/${id}`, {
       orchestratorInstance: 'fixture', recordedAt: Date.now(), nextProbeAt: Date.now(),
-      expiresAt: Date.now() + 60_000, reason: 'waiting',
+      expiresAt: Date.now() + SUBAGENT_TIMEOUT_MS, reason: 'waiting',
     });
   }
   if (options.cancel !== false) await persistCancelIntent(fs, id, 'running');
