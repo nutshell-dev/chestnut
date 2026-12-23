@@ -397,8 +397,7 @@ describe('config-store: withYamlConfigLock (Phase 1910 Step D)', () => {
 
 describe('config-store: withYamlConfigLock liveness (Phase 1911 Step C)', () => {
   const LIVENESS_LOCK_TEST_OPTIONS = { acquireTimeoutMs: 400, staleMs: 100, pollMs: 10 } as const; // liveness 测试用 100ms stale 窗口触发活性探测。
-  const LIVENESS_LOCK_AGE_MS = 120_000; // 120s lock 年龄确保超过 100ms stale 窗口。
-  const OLD = new Date(Date.now() - LIVENESS_LOCK_AGE_MS).toISOString();
+  const OLD = new Date(Date.now() - CONFIG_LOCK_STALE_MS * 4).toISOString();
 
   it('活 holder 超过 stale 窗口仍不被夺锁（时间只触发探测）', async () => {
     writeYamlConfig({ fsFactory }, configPath, { name: 'base' });

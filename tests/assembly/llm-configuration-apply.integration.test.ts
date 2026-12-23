@@ -51,6 +51,7 @@ import {
 import { readAll, STREAM_FILE } from '../../src/foundation/stream/index.js';
 import { writeInboxAsync } from '../../src/foundation/messaging/index.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
+import { SUBAGENT_SHORT_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 
 const fsFactory = (baseDir: string) => new NodeFileSystem({ baseDir });
 const CLAW_ID = 'phase2267-step-d';
@@ -59,7 +60,6 @@ const INITIAL_SECRET = 'phase2267-secret-one';
 const ROTATED_SECRET = 'phase2267-secret-two';
 const INITIAL_TEMPERATURE = 0.125;
 const CHANGED_TEMPERATURE = 0.375;
-const PROVIDER_TIMEOUT_MS = 1_000; // time-fixture: provider payload default, not a test wait budget.
 
 type ProviderInput = llmProviderCall.ProviderInput;
 type ProviderDescriptor = llmProviderCall.ProviderDescriptor;
@@ -263,7 +263,7 @@ function provider(label: string): NonNullable<SharedLLMInput['primary']> {
     label,
     base_url: 'https://phase2267.example.test/v1',
     temperature: INITIAL_TEMPERATURE,
-    timeout_ms: PROVIDER_TIMEOUT_MS,
+    timeout_ms: SUBAGENT_SHORT_TIMEOUT_MS,
   };
 }
 

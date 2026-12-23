@@ -8,8 +8,8 @@ import { TASKS_SYNC_SPAWN_DIR } from '../../src/core/spawn-system/constants.js';
 import { TASKS_SYNC_SHADOW_DIR } from '../../src/core/shadow-system/constants.js';
 import { TASKS_SYNC_SUBAGENT_DIR } from '../../src/core/subagent/constants.js';
 import { TASKS_QUEUES_DONE_DIR, TASKS_QUEUES_RESULTS_DIR } from '../../src/core/async-task-system/dirs.js';
+import { SUBAGENT_SHORT_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 
-const TASK_TIMEOUT_MS = 1_000;
 
 describe('subagent-helpers SubagentKind', () => {
   let tmpDir: string;
@@ -90,7 +90,7 @@ describe('subagent-helpers SubagentKind', () => {
       systemPrompt: 'work',
       parentClawId: 'alice',
       createdAt: '2026-12-02T00:00:00.000Z',
-      timeoutMs: TASK_TIMEOUT_MS,
+      timeoutMs: SUBAGENT_SHORT_TIMEOUT_MS,
       completionProtocol: 2,
       deliveryMode: 'inbox',
     } as unknown as Record<string, unknown>;

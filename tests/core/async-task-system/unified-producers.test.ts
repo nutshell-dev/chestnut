@@ -29,6 +29,7 @@ import {
   type UnifiedCompletionPort,
 } from '../../../src/core/async-task-system/unified-producer.js';
 import { makePreparedInputStore, makeTaskExecutionStub } from '../../helpers/task-system.js';
+import { SUBAGENT_LONG_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import type { PostProcessor } from '../../../src/core/async-task-system/post-processors/types.js';
 
 function makeAudit(): AuditLog {
@@ -62,7 +63,6 @@ function toolTask(overrides: Partial<ToolTask> = {}): ToolTask {
   };
 }
 
-const PRODUCER_TIMEOUT_MS = 10_000;
 
 function subagentTask(overrides: Partial<SubAgentTask> = {}): SubAgentTask {
   return {
@@ -70,7 +70,7 @@ function subagentTask(overrides: Partial<SubAgentTask> = {}): SubAgentTask {
     id: makeFullTaskId(SUB_ID),
     shortId: makeShortTaskId(SUB_ID.slice(0, 8)),
     intent: 'producer test',
-    timeoutMs: PRODUCER_TIMEOUT_MS,
+    timeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     parentClawId: 'parent-claw',
     createdAt: '2026-12-02T00:00:00.000Z',
     postProcessor: 'gate',

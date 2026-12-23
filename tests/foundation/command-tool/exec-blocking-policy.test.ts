@@ -7,13 +7,12 @@ import {
 } from '../../../src/foundation/command-tool/blocking-policy.js';
 import { COMMAND_TOOL_AUDIT_EVENTS } from '../../../src/foundation/command-tool/audit-events.js';
 import { createExecTool } from '../../../src/foundation/command-tool/exec.js';
+import { PROCESS_EXEC_TIMEOUT_MIN_MS, PROCESS_EXEC_TIMEOUT_MAX_MS } from '../../../src/foundation/process-exec/constants.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { makeExecContext } from '../../helpers/exec-context.js';
 import { EMPTY_OUTPUT_COMMAND, IS_WINDOWS } from './platform-commands.js';
 
 const LONG_SYNC_TIMEOUT_MS = EXEC_TURN_SYNC_LIMIT_MS + 1;
-const BOUNDED_SYNC_TIMEOUT_MS = 1000; // Matches the minimum bounded sync budget used by real exec tests.
-const EXPLICIT_LONG_TIMEOUT_MS = 10 * 60_000; // Ten minutes is deliberately beyond the sync limit.
 
 describe('phase 2135 long-blocking exec structural classification', () => {
   it.each([
@@ -58,7 +57,7 @@ describe('phase 2135 long-blocking exec structural classification', () => {
 
   it('allows bounded execution and auto-migrating calls without an explicit sync timeout', () => {
     expect(evaluateLongBlockingExec('sleep 540', EXEC_TURN_SYNC_LIMIT_MS)).toBeNull();
-    expect(evaluateLongBlockingExec('sleep 540', BOUNDED_SYNC_TIMEOUT_MS)).toBeNull();
+    expect(evaluateLongBlockingExec('sleep 540', PROCESS_EXEC_TIMEOUT_MIN_MS)).toBeNull();
     expect(evaluateLongBlockingExec('sleep 540', undefined)).toBeNull();
     expect(evaluateLongBlockingExec('while true; do sleep 5; done', EXEC_TURN_SYNC_LIMIT_MS)).toBeNull();
     expect(evaluateLongBlockingExec('watch -n 5 chestnut status', EXEC_TURN_SYNC_LIMIT_MS)).toBeNull();
@@ -66,7 +65,7 @@ describe('phase 2135 long-blocking exec structural classification', () => {
 
   it('does not confuse a quoted sentence containing shell syntax with a command', () => {
     const command = 'echo "sleep 540; while true; do sleep 5; done; watch -n 1 status"';
-    expect(evaluateLongBlockingExec(command, EXPLICIT_LONG_TIMEOUT_MS)).toBeNull();
+    expect(evaluateLongBlockingExec(command, PROCESS_EXEC_TIMEOUT_MAX_MS)).toBeNull();
   });
 });
 
@@ -76,7 +75,7 @@ describe('phase 2135 typed rejection and audit', () => {
     const ctx = makeExecContext({ auditWriter: audit, workspaceDir: process.cwd() });
     const command = 'sleep 540';
 
-    const result = await createExecTool().execute({ command, timeoutMs: EXPLICIT_LONG_TIMEOUT_MS }, ctx);
+    const result = await createExecTool().execute({ command, timeoutMs: PROCESS_EXEC_TIMEOUT_MAX_MS }, ctx);
 
     expect(result).toMatchObject({
       success: false,
@@ -99,7 +98,7 @@ describe('phase 2135 typed rejection and audit', () => {
       'rule_id=exec_long_sleep',
       'disposition=rejected',
       'command_summary=sleep 540',
-      `timeout_ms=${EXPLICIT_LONG_TIMEOUT_MS}`,
+      `timeout_ms=${PROCESS_EXEC_TIMEOUT_MAX_MS}`,
       'observed_sleep_ms=540000',
       'async_capability=async_exec_task_result',
     );
@@ -109,7 +108,7 @@ describe('phase 2135 typed rejection and audit', () => {
     const controller = new AbortController();
     controller.abort();
     const result = await createExecTool().execute(
-      { command: 'sleep 540', timeoutMs: EXPLICIT_LONG_TIMEOUT_MS },
+      { command: 'sleep 540', timeoutMs: PROCESS_EXEC_TIMEOUT_MAX_MS },
       makeExecContext({ workspaceDir: process.cwd(), signal: controller.signal }),
     );
 
@@ -120,7 +119,7 @@ describe('phase 2135 typed rejection and audit', () => {
 
   it.skipIf(IS_WINDOWS)('still executes a legal short sleep with a larger timeout', async () => {
     const result = await createExecTool().execute(
-      { command: 'sleep 0.01', timeoutMs: EXPLICIT_LONG_TIMEOUT_MS },
+      { command: 'sleep 0.01', timeoutMs: PROCESS_EXEC_TIMEOUT_MAX_MS },
       makeExecContext({ workspaceDir: process.cwd() }),
     );
     expect(result.success).toBe(true);
@@ -129,7 +128,7 @@ describe('phase 2135 typed rejection and audit', () => {
   it('keeps ordinary exec behavior unchanged even with a larger explicit timeout', async () => {
     const audit = makeMockAudit();
     const result = await createExecTool().execute(
-      { command: EMPTY_OUTPUT_COMMAND, timeoutMs: EXPLICIT_LONG_TIMEOUT_MS },
+      { command: EMPTY_OUTPUT_COMMAND, timeoutMs: PROCESS_EXEC_TIMEOUT_MAX_MS },
       makeExecContext({ auditWriter: audit, workspaceDir: process.cwd() }),
     );
 

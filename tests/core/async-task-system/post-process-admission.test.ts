@@ -11,10 +11,10 @@ import { POST_PROCESS_INPUT_FILE } from '../../../src/core/async-task-system/dir
 import { makeFullTaskId, makeShortTaskId, type SubAgentTask, type TaskExecutionOutcome } from '../../../src/core/async-task-system/types.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
+import { TEST_LLM_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 
 const TASK_ID = '901ac803-e29b-41d4-a716-446655440003';
 const OPTIONS = { terminal: 'done', disposition: 'returned', delivery: 'inbox' } as const;
-const ADMISSION_TASK_TIMEOUT_MS = 30_000; // Fixture task budget; admission is event-driven.
 const OUTCOME: TaskExecutionOutcome = { content: 'raw-output', sourceIsError: false, sourceKind: 'completed' };
 
 class ProcessingFaultFs extends NoFsyncFileSystem {
@@ -111,7 +111,7 @@ afterEach(async () => {
 function taskFor(id = TASK_ID, postProcessor = 'p'): SubAgentTask {
   return {
     kind: 'subagent', id: makeFullTaskId(id), shortId: makeShortTaskId(id.slice(0, 8)),
-    intent: 'post-process admission', timeoutMs: ADMISSION_TASK_TIMEOUT_MS, parentClawId: 'motion',
+    intent: 'post-process admission', timeoutMs: TEST_LLM_TIMEOUT_MS, parentClawId: 'motion',
     createdAt: new Date().toISOString(), completionProtocol: 2, deliveryMode: 'inbox', postProcessor,
   };
 }

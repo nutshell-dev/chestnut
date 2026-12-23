@@ -15,9 +15,9 @@ import { createTempDir, cleanupTempDir } from '../utils/temp.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../src/core/contract/audit-events.js';
 import { createToolRegistry } from '../../src/foundation/tools/index.js';
 import { completeSubtask } from '../helpers/contract-subtask.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
-const VERIFICATION_DRAIN_BUDGET_MS = 3_000; // afterEach 的有界审计 drain，非业务 timeout。
 
 async function createContract(
   tempDir: string,
@@ -98,7 +98,7 @@ describe('Contract System', () => {
         const timer = setTimeout(() => {
           auditEmitter.off('write', handler);
           reject(new Error(`timeout waiting for ${needed} verification_done events`));
-        }, VERIFICATION_DRAIN_BUDGET_MS);
+        }, WAIT_FOR_DEFAULT_BUDGET_MS);
         const handler = (ev: string) => {
           if (ev === CONTRACT_AUDIT_EVENTS.VERIFICATION_BACKGROUND_DONE) {
             received++;

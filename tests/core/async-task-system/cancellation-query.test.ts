@@ -13,6 +13,7 @@ import { CANCELLATION_BACKOFF_BASE_MS, CANCELLATION_RECHECK_CAP_MS, persistCance
 import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
 import { makeFullTaskId, makeShortTaskId } from '../../../src/core/async-task-system/types.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
+import { TEST_LLM_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import { activateQueueProtocol } from '../../../src/core/async-task-system/queue-protocol.js';
 
 const roots: string[] = [];
@@ -21,7 +22,6 @@ afterEach(async () => {
   while (roots.length > 0) await cleanupTempDir(roots.pop()!);
 });
 
-const QUERY_TASK_TIMEOUT_MS = 30_000; // Fixture task budget; assertions do not depend on elapsed wait time.
 
 function idFor(n: number): string {
   return `${n.toString(16).padStart(8, '0')}-e302-41d4-a716-${n.toString(16).padStart(12, '0')}`;
@@ -43,7 +43,7 @@ async function fixture(tag: string) {
     id: makeFullTaskId(id),
     shortId: makeShortTaskId(id.slice(0, 8)),
     intent: 'cancellation projection fixture',
-    timeoutMs: QUERY_TASK_TIMEOUT_MS,
+    timeoutMs: TEST_LLM_TIMEOUT_MS,
     parentClawId: 'motion',
     createdAt: '2026-12-02T00:00:00.000Z',
     completionProtocol: 2 as const,

@@ -28,7 +28,6 @@ import { readLifecycleIntentsForContract } from '../../../src/core/contract/life
 import { WAIT_FOR_DEFAULT_BUDGET_MS, WAIT_FOR_DEFAULT_POLL_MS } from '../../helpers/test-timeouts.js';
 
 /** Shorter bounded observation for the synchronous lifecycle guard's audit. */
-const LIFECYCLE_GUARD_AUDIT_BUDGET_MS = 2000;
 
 // ───── source: lifecycle.test.ts ─────
 /**
@@ -392,7 +391,7 @@ describe('ContractSystem lifecycle race (phase 791 / P0.16 + P0.18)', () => {
 
     await vi.waitUntil(
       () => auditCalls.slice(beforeAudit).some(isPipelineGuard),
-      { timeout: LIFECYCLE_GUARD_AUDIT_BUDGET_MS, interval: WAIT_FOR_DEFAULT_POLL_MS },
+      { timeout: WAIT_FOR_DEFAULT_BUDGET_MS, interval: WAIT_FOR_DEFAULT_POLL_MS },
     );
     const guardAudits = auditCalls.slice(beforeAudit).filter(isPipelineGuard);
     expect(guardAudits.length).toBeGreaterThanOrEqual(1);

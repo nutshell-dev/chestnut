@@ -26,9 +26,9 @@ import { makeAudit, waitForAuditEvent, makeMockAudit } from '../../helpers/audit
 import { runVerificationInBackground } from '../../../src/core/contract/verification.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../../src/core/contract/audit-events.js';
 import { completeSubtask } from '../../helpers/contract-subtask.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
 
 /** Allows the background reset to settle after the injected audit failure. */
-const BACKGROUND_RESET_OBSERVE_BUDGET_MS = 10_000;
 
 /**
  * @module tests/core/contract/verification-force-accept-inbox
@@ -883,7 +883,7 @@ describe('Phase 961 verification invariants', () => {
     await vi.waitFor(async () => {
       const p = await manager.getProgress(contractId);
       expect(p?.subtasks.t1.status).toBe('todo');
-    }, { timeout: BACKGROUND_RESET_OBSERVE_BUDGET_MS });
+    }, { timeout: WAIT_FOR_DEFAULT_BUDGET_MS * 2 });
 
     const progress = await manager.getProgress(contractId);
     // Phase 1934 Step E（F-09）：执行异常退回不消耗业务拒绝预算——audit 故障

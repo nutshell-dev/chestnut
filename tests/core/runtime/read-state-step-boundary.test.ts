@@ -18,7 +18,7 @@ import { Runtime } from '../../../src/core/runtime/index.js';
 import { makeRuntimeDeps, TEST_LLM_RETRY_DELAY_MS } from '../../helpers/runtime-deps.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { testProviderConnection } from '../../helpers/llm-provider.js';
-import { TEST_LLM_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
+import { TEST_LLM_TIMEOUT_MS, WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
 import * as loopModule from '../../../src/core/agent-executor/loop.js';
 import * as persistModule from '../../../src/foundation/file-tool/file-state-persist.js';
 import { READ_STATE_FILE } from '../../../src/foundation/file-tool/file-state-persist.js';
@@ -29,7 +29,6 @@ import type { InboxMessage, InboxHandle } from '../../../src/foundation/messagin
 import type { PreparedInboxBatch, FormattedInboxBatch } from '../../../src/core/runtime/index.js';
 import { createTestEventLoop } from '../../helpers/test-event-loop.js';
 
-const TEST_READ_STATE_WAIT_TIMEOUT_MS = 1000; // 1s 轮询上限，只等待 step 回调注册。
 
 
 function createMockLLMConfig() {
@@ -206,7 +205,7 @@ describe('Runtime read-state step boundary (Phase 1229 Step A)', () => {
     seedOneMessage(runtime);
     const batchPromise = driveLoop(runtime);
 
-    await vi.waitUntil(() => capturedOnStepComplete !== undefined, { timeout: TEST_READ_STATE_WAIT_TIMEOUT_MS });
+    await vi.waitUntil(() => capturedOnStepComplete !== undefined, { timeout: WAIT_FOR_DEFAULT_BUDGET_MS });
     const stepPromise = capturedOnStepComplete!(1);
 
     // Persist must not run until dialog save settles.

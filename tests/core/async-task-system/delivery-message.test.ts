@@ -25,6 +25,7 @@ import {
   DeliveryReferenceError,
 } from '../../../src/core/async-task-system/delivery-message.js';
 import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
+import { SUBAGENT_SHORT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 
 const ID = '550e8401-e29b-41d4-a716-446655440301';
 
@@ -47,7 +48,6 @@ function toolTask(overrides: Partial<ToolTask> = {}): ToolTask {
   };
 }
 
-const MEASURED_EXEC_TIMEOUT_MS = 1_000;
 
 function subagentTask(overrides: Partial<SubAgentTask> = {}): SubAgentTask {
   return {
@@ -55,7 +55,7 @@ function subagentTask(overrides: Partial<SubAgentTask> = {}): SubAgentTask {
     id: makeFullTaskId(ID),
     shortId: makeShortTaskId(ID.slice(0, 8)),
     intent: 'test',
-    timeoutMs: MEASURED_EXEC_TIMEOUT_MS,
+    timeoutMs: SUBAGENT_SHORT_TIMEOUT_MS,
     parentClawId: 'parent-claw',
     createdAt: '2026-12-02T00:00:00.000Z',
     completionProtocol: 2,

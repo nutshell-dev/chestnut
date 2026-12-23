@@ -1,5 +1,4 @@
 // Fixture execution guard only; explicit barriers and terminal observations control ordering.
-const FIXTURE_EXECUTION_BUDGET_MS = 1000;
 /**
  * Phase 2296 Step R1: real production lifecycle.
  *
@@ -23,6 +22,7 @@ import { readTaskCompletionRecord } from '../../../src/core/async-task-system/pr
 import { queryTaskCompletion } from '../../../src/core/async-task-system/task-query.js';
 import { TASKS_QUEUES_DONE_DIR, TASKS_QUEUES_RESULTS_DIR } from '../../../src/core/async-task-system/dirs.js';
 import { barrier } from '../../helpers/ats-lifecycle-fixture.js';
+import { SUBAGENT_SHORT_TIMEOUT_MS, SUBAGENT_WAIT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import { makeExecContext } from '../../helpers/exec-context.js';
 import { readQueueProtocol } from '../../../src/core/async-task-system/queue-protocol.js';
 
@@ -56,7 +56,6 @@ describe('Phase 2296 Step R1: production completion lifecycle', () => {
     await cleanupTempDir(tmpDir);
   });
 
-  const LIFECYCLE_TASK_TIMEOUT_MS = 2_000; // fixture budget: task must complete in-process, not a delivery wait.
 
 function makeSystem(): AsyncTaskSystem {
     const system = new AsyncTaskSystem(clawDir, nodeFs, {
@@ -81,7 +80,7 @@ function makeSystem(): AsyncTaskSystem {
   async function schedule(system: AsyncTaskSystem): Promise<string> {
     const shortId = await system.schedule('subagent', {
       kind: 'subagent',
-      timeoutMs: LIFECYCLE_TASK_TIMEOUT_MS,
+      timeoutMs: SUBAGENT_WAIT_TIMEOUT_MS,
       parentClawId: 'parent-claw',
       intent: 'test intent',
       postProcessor: 'test-processor',
@@ -103,7 +102,7 @@ function makeSystem(): AsyncTaskSystem {
     const checkRejected = async () => {
       await expect(schedule(system)).rejects.toThrow('initialization is not complete');
       await expect(system.schedulePrepared('subagent', { id: '550e8401-e29b-41d4-a716-446655440999' as never,
-        createdAt: new Date().toISOString(), payload: { kind: 'subagent', intent: 'blocked', parentClawId: 'motion', timeoutMs: FIXTURE_EXECUTION_BUDGET_MS } }))
+        createdAt: new Date().toISOString(), payload: { kind: 'subagent', intent: 'blocked', parentClawId: 'motion', timeoutMs: SUBAGENT_SHORT_TIMEOUT_MS } }))
         .rejects.toThrow('initialization is not complete');
       await expect(system.startDispatch()).rejects.toThrow('initialization is not complete');
       await expect(wrapper.execute({ command: 'must not run' }, makeExecContext({ fs: nodeFs, clawDir })))

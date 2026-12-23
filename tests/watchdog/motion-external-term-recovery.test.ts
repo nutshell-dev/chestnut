@@ -6,9 +6,9 @@ import {
   type MotionSupervisionObservation,
 } from '../../src/watchdog/motion-restart-state.js';
 import type { MotionRestartState } from '../../src/watchdog/watchdog-context.js';
+import { WATCHDOG_INTERVAL_MS } from '../../src/watchdog/constants.js';
 import type { LifecycleObservation } from '../../src/foundation/process-manager/index.js';
 
-const INTERVAL_MS = 30_000;
 const MAX_ATTEMPTS = 5;
 
 function lifecycle(input: {
@@ -73,27 +73,27 @@ describe('phase 2280 C04: supervision recovers from intent + structured facts', 
     // External SIGTERM: the process is dead, but the durable intent stays running.
     const eligible = decideMotionRestart(state, {
       kind: 'eligible', evidenceId: 'admission:4',
-    } satisfies MotionSupervisionObservation, 1_000, MAX_ATTEMPTS, INTERVAL_MS);
+    } satisfies MotionSupervisionObservation, 1_000, MAX_ATTEMPTS, WATCHDOG_INTERVAL_MS);
     expect(eligible.action).toBe('attempt');
 
     state = reduceMotionRestartOutcome(
       eligible.state,
       { kind: 'spawned', pid: 5252 },
       1_000,
-      INTERVAL_MS,
-      INTERVAL_MS * 8,
+      WATCHDOG_INTERVAL_MS,
+      WATCHDOG_INTERVAL_MS * 8,
     );
     expect(state).toMatchObject({ status: 'retrying', awaitingStability: true });
 
     // The new process is starting: wait, never spawn a second one.
     const waiting = decideMotionRestart(state, {
       kind: 'waiting', evidenceId: 'intent:4:running',
-    }, 2_000, MAX_ATTEMPTS, INTERVAL_MS);
+    }, 2_000, MAX_ATTEMPTS, WATCHDOG_INTERVAL_MS);
     expect(waiting.action).toBe('defer');
     expect(waiting.state).toEqual(state);
 
     // Ready confirms stability and closes the restart circuit.
-    const healthy = decideMotionRestart(state, { kind: 'healthy' }, 3_000, MAX_ATTEMPTS, INTERVAL_MS);
+    const healthy = decideMotionRestart(state, { kind: 'healthy' }, 3_000, MAX_ATTEMPTS, WATCHDOG_INTERVAL_MS);
     expect(healthy.action).toBe('healthy');
     expect(healthy.state).toMatchObject({ status: 'closed' });
   });
@@ -110,7 +110,7 @@ describe('phase 2280 C04: supervision recovers from intent + structured facts', 
       { kind: 'unknown', evidenceId: 'probe_unavailable' },
       { kind: 'waiting', evidenceId: 'intent:4:running' },
     ] satisfies MotionSupervisionObservation[]) {
-      const decision = decideMotionRestart(retrying, observation, 10_000, MAX_ATTEMPTS, INTERVAL_MS);
+      const decision = decideMotionRestart(retrying, observation, 10_000, MAX_ATTEMPTS, WATCHDOG_INTERVAL_MS);
       expect(decision.action).toBe('defer');
       expect(decision.state).toEqual(retrying);
     }

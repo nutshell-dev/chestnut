@@ -3,7 +3,7 @@ import * as fsAsync from 'node:fs/promises';
 import * as path from 'node:path';
 import { createInboxReader, InboxReader } from '../../../src/foundation/messaging/inbox-reader.js';
 import { createOutboxReader, type OutboxReader } from '../../../src/foundation/messaging/outbox-reader.js';
-import { ClaimObservationPersistenceError, type ClaimRecord } from '../../../src/foundation/messaging/claim-observation-store.js';
+import { ClaimObservationPersistenceError, CLAIM_STALE_THRESHOLD_MS, type ClaimRecord } from '../../../src/foundation/messaging/claim-observation-store.js';
 import { ClaimRecordUnavailableError } from '../../../src/foundation/messaging/claim-record.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
@@ -15,8 +15,7 @@ type Channel = typeof CHANNELS[number];
 type Captured = Extract<ProcessRefCapture, { kind: 'captured' }>;
 
 const NOW = 1_700_000_000_000;
-const STALE_THRESHOLD_MS = 300_000;
-const STALE_MS = STALE_THRESHOLD_MS + 1_000;
+const STALE_MS = CLAIM_STALE_THRESHOLD_MS + 1_000;
 const CLAIM_ID = '123e4567-e89b-42d3-a456-426614174000';
 const OTHER_CLAIM_ID = '223e4567-e89b-42d3-a456-426614174000';
 const noopAudit = { write: () => { /* reader audit is not under test */ } };
@@ -304,7 +303,7 @@ describe('mclaim_ process-reference recovery with real NodeFS', () => {
       expect(records[1].lease).toBeUndefined();
     } else {
       expect(records[1].lease).toEqual({
-        thresholdMs: STALE_THRESHOLD_MS,
+        thresholdMs: CLAIM_STALE_THRESHOLD_MS,
         observedAtMs: NOW,
         valueMs: stale ? NOW - STALE_MS : NOW,
       });
@@ -327,7 +326,7 @@ describe('mclaim_ process-reference recovery with real NodeFS', () => {
       expect(records[0].claim).toEqual({ recordPath: claim.recordPath, raw: claim.raw });
       expect(records[1].process).toBeUndefined();
       expect(records[1].lease).toEqual({
-        thresholdMs: STALE_THRESHOLD_MS,
+        thresholdMs: CLAIM_STALE_THRESHOLD_MS,
         observedAtMs: NOW,
         valueMs: stale ? NOW - STALE_MS : NOW,
       });
