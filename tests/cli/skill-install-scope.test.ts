@@ -16,7 +16,6 @@ import { interceptVersionStoreExecUnderRoot } from '../helpers/version-store-exe
 import { wrapNoFsyncGitExec } from '../utils/no-fsync-git-exec.js';
 import { createBufferedCliOutput } from '../helpers/cli-output.js';
 
-const INSTALL_SCOPE_RUNNER_TIMEOUT_MS = 120_000;
 const skillMd = (name: string, desc: string, body: string): string =>
   `---\nname: ${name}\ndescription: ${desc}\n---\n${body}`;
 
@@ -77,7 +76,7 @@ describe('skill install create-only CLI scope', () => {
     const logs = logSpy.mock.calls.flat().join('\n');
     expect(logs).toContain('.chestnut/motion/skills/myskill');
     expect(logs).toContain('dispatch pool');
-  }, INSTALL_SCOPE_RUNNER_TIMEOUT_MS);
+  });
 
   it('创建报告已安装/已发布；已存在目标再次安装为 target_exists 且不输出成功日志', async () => {
     await skillInstallUserCommand(deps, makeSkillSource('a', 'origin v1', 'v1'));
@@ -92,7 +91,7 @@ describe('skill install create-only CLI scope', () => {
     expect((failure as CliError).cause).toBeInstanceOf(SkillInstallationError);
     expect(((failure as CliError).cause as SkillInstallationError).kind).toBe('target_exists');
     expect(logSpy).not.toHaveBeenCalled();
-  }, INSTALL_SCOPE_RUNNER_TIMEOUT_MS);
+  });
 
   it('池发布失败保留已安装的 Motion 副本且不输出成功日志', async () => {
     await makePool().createSkill({
@@ -108,7 +107,7 @@ describe('skill install create-only CLI scope', () => {
     expect((failure as Error).message).toContain('was installed, but dispatch pool publication failed');
     expect(fs.readFileSync(path.join(motionSkillDir(), 'SKILL.md'), 'utf8')).toContain('# myskill v1');
     expect(logSpy).not.toHaveBeenCalled();
-  }, INSTALL_SCOPE_RUNNER_TIMEOUT_MS);
+  });
 
   it('池→Motion 安装（默认目标）：落 Motion 自有 skills，无 claws/motion', async () => {
     await skillInstallUserCommand(deps, makeSkillSource('a', 'origin', 'v1'));
@@ -116,5 +115,5 @@ describe('skill install create-only CLI scope', () => {
     await skillInstallClawCommand(deps, 'motion', 'myskill');
     expect(fs.existsSync(motionSkillDir())).toBe(true);
     expect(fs.existsSync(path.join(tmpDir, '.chestnut', 'claws', 'motion'))).toBe(false);
-  }, INSTALL_SCOPE_RUNNER_TIMEOUT_MS);
+  });
 });

@@ -1179,8 +1179,6 @@ describe('phase2291 — real assembly callback → observer durable delivery', (
 
   const CLAW_A = 'claw-a';
   const CLAW_B = 'claw-b';
-  // 本相位真实装配链自带临时磁盘/Observer 多实例，使用文件内命名预算而非裸数字。
-  const PHASE2291_CHAIN_TEST_TIMEOUT_MS = 60_000;
 
   interface AuditEvent extends Array<unknown> {
     0: string;
@@ -1469,7 +1467,7 @@ describe('phase2291 — real assembly callback → observer durable delivery', (
       ensureSpy?.mockRestore();
       await cleanupTempDir(chain.root);
     }
-  }, PHASE2291_CHAIN_TEST_TIMEOUT_MS);
+  });
 
   it('C02 keeps per-claw continuous prefix, isolates other claws and retries only unreceived items', async () => {
     const chain = await createChain([CLAW_A, CLAW_B]);
@@ -1541,7 +1539,7 @@ describe('phase2291 — real assembly callback → observer durable delivery', (
       writeSpy?.mockRestore();
       await cleanupTempDir(chain.root);
     }
-  }, PHASE2291_CHAIN_TEST_TIMEOUT_MS);
+  });
 
   it('C02 all-retro-failure tick rejects without overwriting the prior state bytes', async () => {
     const chain = await createChain();
@@ -1570,7 +1568,7 @@ describe('phase2291 — real assembly callback → observer durable delivery', (
       ensureSpy?.mockRestore();
       await cleanupTempDir(chain.root);
     }
-  }, PHASE2291_CHAIN_TEST_TIMEOUT_MS);
+  });
 
   it('C03 accepted dispatch failure advances watermarks, next contract continues, archived row retires once', async () => {
     const chain = await createChain();
@@ -1650,7 +1648,7 @@ describe('phase2291 — real assembly callback → observer durable delivery', (
     } finally {
       await cleanupTempDir(chain.root);
     }
-  }, PHASE2291_CHAIN_TEST_TIMEOUT_MS);
+  });
 
   it('C04 v6 migration does not replay archived history through the real callback', async () => {
     const chain = await createChain();
@@ -1684,7 +1682,7 @@ describe('phase2291 — real assembly callback → observer durable delivery', (
     } finally {
       await cleanupTempDir(chain.root);
     }
-  }, PHASE2291_CHAIN_TEST_TIMEOUT_MS);
+  });
 
   it('C04 no retrospective consumer keeps the existing observer watermark semantics', async () => {
     const chain = await createChain();
@@ -1707,7 +1705,7 @@ describe('phase2291 — real assembly callback → observer durable delivery', (
     } finally {
       await cleanupTempDir(chain.root);
     }
-  }, PHASE2291_CHAIN_TEST_TIMEOUT_MS);
+  });
 });
 
 

@@ -9,7 +9,6 @@ import { createSkillPool } from '../../src/core/evolution-system/skill-pool.js';
 import { makeAudit } from '../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
-const WORKFLOW_TEST_TIMEOUT_MS = 60_000;
 const fsFactory = (baseDir: string): FileSystem => new NodeFileSystem({ baseDir });
 const deps = { fsFactory };
 const skillMd = (version: string): string =>
@@ -72,5 +71,5 @@ describe('Phase 2340 Step D CLI: pinned source version', () => {
 
     await expect(skillInstallClawCommand(deps, 'bob', 'myskill', { audit })).rejects.toThrow();
     expect(fs.existsSync(exportParent) ? fs.readdirSync(exportParent) : []).toEqual([]);
-  }, WORKFLOW_TEST_TIMEOUT_MS);
+  });
 });

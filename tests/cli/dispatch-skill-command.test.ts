@@ -24,8 +24,6 @@ import * as fsSync from 'fs';
 import * as path from 'path';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 
-/** Vitest protection budget only; the tested I/O has its own owner. */
-const CLI_DISPATCH_RUNNER_TIMEOUT_MS = 120_000;
 const CLI_DISPATCH_CASE_EXECUTION_BUDGET_MS = 12_000; // 15s test budget minus termination and assertions.
 
 const CLI_ENTRY = path.resolve(process.cwd(), 'dist/cli.js');
@@ -245,7 +243,7 @@ describe('dispatch-skill 命令族 CLI（phase 1929 Step B）', () => {
     const audit = fsSync.readFileSync(auditFile, 'utf-8');
     expect(audit).not.toContain('skill_version_edit_began');
     expect(audit).not.toContain('skill_version_edit_published');
-  }, CLI_DISPATCH_RUNNER_TIMEOUT_MS);
+  });
 });
 
 

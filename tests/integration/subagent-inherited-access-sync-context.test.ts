@@ -19,12 +19,10 @@ import {
 import { SUBAGENT_LONG_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 
 // Split from subagent-inherited-access.test.ts in Phase 2373 Step B.
-/** A single real inherited-access chain gets 60s of runner/cleanup slack, including fast-pool hooks. */
-const INHERITED_ACCESS_RUNNER_TIMEOUT_MS = 60_000;
 
 afterEach(() => {
   vi.restoreAllMocks();
-}, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
+});
 
 function shadowCompatibilityContext(root: RootHandle) {
   return cloneExecContext(root.ctx, { currentToolUseId: 'toolu_phase2284_shadow_compat' });
@@ -70,11 +68,11 @@ describe('V21-V24 sync execution context boundaries', () => {
   beforeAll(async () => {
     v21Fixture = await InheritedAccessFixture.create({ motion: false, lifecycle: 'suite' });
     alpha = await v21Fixture.root('alpha');
-  }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
+  });
 
   afterAll(async () => {
     await v21Fixture?.disposeAndFinalize();
-  }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
+  });
 
   it('V21/E: accepted SubAgent M02 reaches sync Spawn runner and compatibility content verbatim', async () => {
     onTestFailed(() => v21Fixture.markFailed());
@@ -151,7 +149,7 @@ describe('V21-V24 sync execution context boundaries', () => {
     expect(compatResult.content).toBe(compatOwner.outcome.content);
     expect(createAttempt).not.toHaveBeenCalled();
     expect(fixture.network.callCount(`${tag}-compat`)).toBe(0);
-  }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
+  });
 
   it('V22/E: an existing real-resume M03 ref is delivered verbatim by sync Spawn', async () => {
     onTestFailed(() => v21Fixture.markFailed());
@@ -204,7 +202,7 @@ describe('V21-V24 sync execution context boundaries', () => {
       executionRecovery: 'execution_context',
     });
     expect(fixture.network.callCount(tag)).toBe(0);
-  }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
+  });
 
   it('V23/F: accepted SubAgent M02 reaches sync Shadow runner and compatibility content verbatim', async () => {
     onTestFailed(() => v21Fixture.markFailed());
@@ -272,7 +270,7 @@ describe('V21-V24 sync execution context boundaries', () => {
     expect(compatResult.content).toBe(SUBAGENT_EXECUTION_CONTEXT_MESSAGE);
     expect(createAttempt).not.toHaveBeenCalled();
     expect(fixture.network.callCount(`${tag}-compat`)).toBe(0);
-  }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
+  });
 
   it('V24/F: an existing real-resume M03 ref is delivered verbatim by sync Shadow', async () => {
     onTestFailed(() => v21Fixture.markFailed());
@@ -318,5 +316,5 @@ describe('V21-V24 sync execution context boundaries', () => {
       executionRecovery: 'execution_context',
     });
     expect(fixture.network.callCount(tag)).toBe(0);
-  }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
+  });
 });

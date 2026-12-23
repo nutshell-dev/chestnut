@@ -10,7 +10,6 @@ import { newUuid } from '../../src/foundation/node-utils/index.js';
 import { userCliEnv } from '../helpers/user-cli-env.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
-const INSTANCE_ROOT_RUNNER_TIMEOUT_MS = 120_000;
 const CLI_ENTRY = path.resolve(process.cwd(), 'dist/cli.js');
 const SKILL_MD = (name: string, desc: string, body: string): string =>
   `---\nname: ${name}\ndescription: ${desc}\n---\n${body}`;
@@ -67,7 +66,7 @@ describe('skill install create-only instance root', () => {
     const res = await runCli(['skill', 'install', makeSkillSource()]);
     expect(res.exitCode, res.stderr).toBe(0);
     expect(fs.existsSync(parentSkillsDir())).toBe(false);
-  }, INSTANCE_ROOT_RUNNER_TIMEOUT_MS);
+  });
 
   it('父目录已有用户文件：安装后原字节保留、无事务工件混入', async () => {
     fs.mkdirSync(parentSkillsDir(), { recursive: true });
@@ -79,5 +78,5 @@ describe('skill install create-only instance root', () => {
     expect(fs.readFileSync(userFile, 'utf8')).toBe(userBytes);
     expect(fs.readdirSync(parentSkillsDir())).toEqual(['user-owned.txt']);
     expect(fs.existsSync(motionSkillDir())).toBe(true);
-  }, INSTANCE_ROOT_RUNNER_TIMEOUT_MS);
+  });
 });

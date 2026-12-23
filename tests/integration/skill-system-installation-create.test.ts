@@ -7,7 +7,6 @@ import { createSkillInstallations } from '../../src/foundation/skill-system/inde
 import { makeAudit } from '../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
-const TIMEOUT_MS = 60_000;
 const fsFactory = (baseDir: string): FileSystem => new NodeFileSystem({ baseDir });
 
 describe('Phase 2340 Step D integration: create-only directory installation', () => {
@@ -31,7 +30,7 @@ describe('Phase 2340 Step D integration: create-only directory installation', ()
       snapshotDirectory: path.join(root, 'snapshots'),
     });
     await installations.installFromDirectory({ sourceDirectory: sourceDir });
-  }, TIMEOUT_MS);
+  });
 
   afterAll(async () => {
     await cleanupTempDir(root);
@@ -40,5 +39,5 @@ describe('Phase 2340 Step D integration: create-only directory installation', ()
   it('local install creates the user copy with the exact source bytes', () => {
     expect(fs.readFileSync(path.join(userTarget, 'SKILL.md'), 'utf8')).toBe(sourceBytes);
     expect(fs.readFileSync(path.join(userTarget, 'asset.txt'), 'utf8')).toBe('exact asset bytes\n');
-  }, TIMEOUT_MS);
+  });
 });
