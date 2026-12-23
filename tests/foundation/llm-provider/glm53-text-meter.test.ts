@@ -18,15 +18,14 @@ import { createPiAiCredentialStore } from '../../../src/foundation/llm-provider/
 import { resolvePiAiModel } from '../../../src/foundation/llm-provider/pi-ai-model.js';
 import { loadPiAiRuntime } from '../../../src/foundation/llm-provider/pi-ai-runtime.js';
 import type { ProviderConfig } from '../../../src/foundation/llm-provider/types.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-provider/defaults.js';
 
-/** Offline asset fixture only needs a short, positive provider timeout. */
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
 const TEST_CACHE_BYTES = 128 * 1024;
 const referenceEncoder = new Tokenizer({ ...glmTokenizerSpec, added_tokens: [] }, {});
 const config: ProviderConfig = {
   name: 'zai', model: 'glm-5.3', apiFormat: 'anthropic',
   baseUrl: 'https://api.z.ai/api/anthropic', catalogProvider: 'zai',
-  catalogModel: 'glm-5.3', apiKey: 'offline-only', timeoutMs: TEST_PROVIDER_TIMEOUT_MS,
+  catalogModel: 'glm-5.3', apiKey: 'offline-only', timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
 };
 
 let meter: ModelInputMeter;

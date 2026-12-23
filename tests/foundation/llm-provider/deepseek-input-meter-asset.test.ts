@@ -22,18 +22,17 @@ vi.mock('../../../src/foundation/llm-provider/tokenizer-resource.js', async impo
 });
 
 import { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
+const { DEFAULT_LLM_TIMEOUT_MS } = llmProviderCall;
 import { createLLMProvider } from '../../../src/foundation/llm-provider/provider-factory.js';
 import { createDeepseekV41Meter } from '../../../src/foundation/llm-provider/deepseek-v41-meter.js';
 import { loadHuggingfaceTokenizer } from '../../../src/foundation/llm-provider/tokenizer-resource.js';
 import type { ProviderConfig } from '../../../src/foundation/llm-provider/types.js';
 
-/** Offline asset fixture only needs a short, positive provider timeout. */
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
 
 const config: ProviderConfig = {
   name: 'deepseek', model: 'deepseek-flash[1m]', apiFormat: 'anthropic',
   baseUrl: 'https://api.deepseek.com/anthropic', catalogProvider: 'deepseek',
-  catalogModel: 'deepseek-flash', apiKey: 'offline-only', temperature: 0, timeoutMs: TEST_PROVIDER_TIMEOUT_MS,
+  catalogModel: 'deepseek-flash', apiKey: 'offline-only', temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
 };
 
 beforeEach(() => {

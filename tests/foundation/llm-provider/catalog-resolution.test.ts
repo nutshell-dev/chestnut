@@ -10,9 +10,8 @@ const {
   resolveLegacyCatalogProviderAlias,
 } = llmProviderCatalog;
 import type { ProviderConfig } from '../../../src/foundation/llm-provider/types.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-provider/defaults.js';
 
-/** Offline custom-provider fixture only needs a short, positive timeout. */
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
 
 function parseProvider(input: Record<string, unknown>): ProviderConfig {
   return toProviderConfig(llmProviderConfigSchema.parse(input));
@@ -82,7 +81,7 @@ describe('catalog identity facade', () => {
   it('keeps explicit custom and unresolved duplicate fallback observable', () => {
     const config: ProviderConfig = {
       name: 'custom', model: 'gpt-5', apiFormat: 'openai', baseUrl: 'https://example.test/v1',
-      temperature: 0, timeoutMs: TEST_PROVIDER_TIMEOUT_MS,
+      temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     };
     const resolution = resolveCatalogIdentity(config);
     expect(resolution).toMatchObject({

@@ -12,6 +12,7 @@ import type {
   ModelInputMeter,
 } from '../../../src/foundation/llm-provider/input-meter-types.js';
 import type { ProviderConfig } from '../../../src/foundation/llm-provider/types.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-provider/defaults.js';
 
 const FAMILIES = ['deepseek', 'qwen', 'glm', 'kimi', 'unknown'] as const;
 type Family = typeof FAMILIES[number];
@@ -29,8 +30,6 @@ const TOKENIZER_RUNTIMES = [
   { id: 'tiktoken', suffix: '/node_modules/js-tiktoken/dist/lite.cjs' },
 ] as const;
 const INPUT: CompleteInput = { messages: [{ role: 'user', content: 'hello from tokenizer demand fixture' }] };
-/** Offline asset fixture only needs a short, positive provider timeout. */
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
 const requireModule = createRequire(typeof __filename === 'string' ? __filename : import.meta.url);
 
 const model = {
@@ -58,7 +57,7 @@ function configuredModel(family: Family): string {
 function configFor(family: Family): ProviderConfig {
   return {
     name: 'fixture', model: configuredModel(family), apiFormat: 'openai',
-    apiKey: 'offline-only', timeoutMs: TEST_PROVIDER_TIMEOUT_MS,
+    apiKey: 'offline-only', timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
   };
 }
 

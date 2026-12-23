@@ -18,15 +18,14 @@ import { createPiAiCredentialStore } from '../../../src/foundation/llm-provider/
 import { resolvePiAiModel } from '../../../src/foundation/llm-provider/pi-ai-model.js';
 import { loadPiAiRuntime } from '../../../src/foundation/llm-provider/pi-ai-runtime.js';
 import type { ProviderConfig } from '../../../src/foundation/llm-provider/types.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-provider/defaults.js';
 
-/** Offline asset fixture only needs a short, positive provider timeout. */
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
 const TEST_CACHE_BYTES = 128 * 1024;
 const referenceEncoder = new Tokenizer({ ...qwenTokenizerSpec, added_tokens: [] }, {});
 const config: ProviderConfig = {
   name: 'qwen', model: 'qwen3.8-max', apiFormat: 'openai',
   baseUrl: 'https://coding.dashscope.aliyuncs.com/v1', catalogProvider: 'qwen-token-plan',
-  catalogModel: 'qwen3.8-max', apiKey: 'offline-only', timeoutMs: TEST_PROVIDER_TIMEOUT_MS,
+  catalogModel: 'qwen3.8-max', apiKey: 'offline-only', timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
 };
 
 let meter: ModelInputMeter;

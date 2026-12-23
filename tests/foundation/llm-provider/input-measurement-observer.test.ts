@@ -2,14 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
 import { createLLMProvider } from '../../../src/foundation/llm-provider/provider-factory.js';
 import { llmProviderModelMeasurement } from '../../../src/foundation/llm-provider/index.js';
+const { DEFAULT_LLM_TIMEOUT_MS } = llmProviderCall;
 const { emitInputMeasurement, inputProjectionHash } = llmProviderModelMeasurement;
 type InputArtifactOwner = llmProviderModelMeasurement.InputArtifactOwner;
 type InputMeasurementObservation = llmProviderModelMeasurement.InputMeasurementObservation;
 type InputMeterDescriptor = llmProviderModelMeasurement.InputMeterDescriptor;
 import { normalizeProviderUsageForMeasurement } from '../../../src/foundation/llm-provider/pi-ai-adapter.js';
 
-/** Five seconds leaves ample room for the mocked SDK request to finish. */
-const INPUT_OBSERVER_TIMEOUT_MS = 5_000;
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -53,7 +52,7 @@ describe('input measurement observer', () => {
     const observations: InputMeasurementObservation[] = [];
     const adapter = createLLMProvider({
       name: 'observer-test', apiKey: 'k', baseUrl: 'https://observer.invalid/v1', model: 'gpt-test',
-      apiFormat: 'openai', temperature: 0, timeoutMs: INPUT_OBSERVER_TIMEOUT_MS,
+      apiFormat: 'openai', temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     });
     await adapter.call({ messages: [{ role: 'user', content: 'hello' }], onInputMeasurement: fact => observations.push(fact) });
     expect(observations.map(fact => fact.kind)).toEqual(['prepared', 'completed']);
@@ -116,7 +115,7 @@ describe('input measurement observer', () => {
     const inputArtifactOwner: InputArtifactOwner = { capture };
     const adapter = createLLMProvider({
       name: `observer-artifact-${status}`, apiKey: 'k', baseUrl: 'https://observer.invalid/v1', model: 'gpt-test',
-      apiFormat: 'openai', temperature: 0, timeoutMs: INPUT_OBSERVER_TIMEOUT_MS,
+      apiFormat: 'openai', temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     }, { inputArtifactOwner });
 
     await adapter.call({
@@ -142,7 +141,7 @@ describe('input measurement observer', () => {
     const inputArtifactOwner: InputArtifactOwner = { capture: () => { throw new Error('secret capture failure'); } };
     const adapter = createLLMProvider({
       name: 'observer-artifact-failure', apiKey: 'k', baseUrl: 'https://observer.invalid/v1', model: 'gpt-test',
-      apiFormat: 'openai', temperature: 0, timeoutMs: INPUT_OBSERVER_TIMEOUT_MS,
+      apiFormat: 'openai', temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     }, { inputArtifactOwner });
 
     await expect(adapter.call({
@@ -171,7 +170,7 @@ describe('input measurement observer', () => {
     const observations: InputMeasurementObservation[] = [];
     const adapter = createLLMProvider({
       name: 'observer-duplicate-done', apiKey: 'k', baseUrl: 'https://observer.invalid/v1', model: 'gpt-test',
-      apiFormat: 'openai', temperature: 0, timeoutMs: INPUT_OBSERVER_TIMEOUT_MS,
+      apiFormat: 'openai', temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     });
 
     await adapter.call({
@@ -198,7 +197,7 @@ describe('input measurement observer', () => {
     const observations: InputMeasurementObservation[] = [];
     const adapter = createLLMProvider({
       name: 'observer-retry', apiKey: 'k', baseUrl: 'https://observer.invalid/v1', model: 'gpt-test',
-      apiFormat: 'openai', temperature: 0, timeoutMs: INPUT_OBSERVER_TIMEOUT_MS,
+      apiFormat: 'openai', temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     });
 
     await adapter.call({
@@ -237,7 +236,7 @@ describe('input measurement observer', () => {
     const observations: InputMeasurementObservation[] = [];
     const adapter = createLLMProvider({
       name: 'observer-error', apiKey: 'k', baseUrl: 'https://observer.invalid/v1', model: 'gpt-test',
-      apiFormat: 'openai', temperature: 0, timeoutMs: INPUT_OBSERVER_TIMEOUT_MS,
+      apiFormat: 'openai', temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     });
 
     await expect(adapter.call({
@@ -269,7 +268,7 @@ describe('input measurement observer', () => {
     const observations: InputMeasurementObservation[] = [];
     const adapter = createLLMProvider({
       name: 'observer-meter-error', apiKey: 'k', baseUrl: 'https://observer.invalid/v1', model: 'gpt-test',
-      apiFormat: 'openai', temperature: 0, timeoutMs: INPUT_OBSERVER_TIMEOUT_MS,
+      apiFormat: 'openai', temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     });
     vi.spyOn(adapter, 'prepareInputMeter').mockRejectedValue(new Error('meter setup unavailable'));
 
@@ -294,7 +293,7 @@ describe('input measurement observer', () => {
     const observations: InputMeasurementObservation[] = [];
     const adapter = createLLMProvider({
       name: 'observer-measure-unavailable', apiKey: 'k', baseUrl: 'https://observer.invalid/v1', model: 'gpt-test',
-      apiFormat: 'openai', temperature: 0, timeoutMs: INPUT_OBSERVER_TIMEOUT_MS,
+      apiFormat: 'openai', temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     });
     const meter = await adapter.prepareInputMeter();
     vi.spyOn(meter, 'measure').mockReturnValue({ kind: 'unavailable', reason: 'test measurement unavailable' });
@@ -340,7 +339,7 @@ describe('input measurement observer', () => {
     const observations: InputMeasurementObservation[] = [];
     const adapter = createLLMProvider({
       name: 'observer-cache', apiKey: 'k', baseUrl: 'https://observer.invalid', model: 'claude-test',
-      apiFormat: 'anthropic', temperature: 0, timeoutMs: INPUT_OBSERVER_TIMEOUT_MS,
+      apiFormat: 'anthropic', temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     });
 
     await adapter.call({

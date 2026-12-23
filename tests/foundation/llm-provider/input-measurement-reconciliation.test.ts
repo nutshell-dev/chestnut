@@ -4,6 +4,7 @@ import {
   llmProviderCredentialRuntime,
   llmProviderModelMeasurement,
 } from '../../../src/foundation/llm-provider/index.js';
+const { DEFAULT_LLM_TIMEOUT_MS } = llmProviderCall;
 import { createLLMProvider } from '../../../src/foundation/llm-provider/provider-factory.js';
 import type { InputMeasurement } from '../../../src/foundation/llm-provider/input-meter-types.js';
 
@@ -14,7 +15,6 @@ type LLMResponse = llmProviderCall.LLMResponse;
 type ProviderStreamChunk = llmProviderCall.ProviderStreamChunk;
 type ProviderUsage = llmProviderCall.ProviderUsage;
 
-const INPUT_MEASUREMENT_TIMEOUT_MS = 5_000;
 type Mode = 'call' | 'stream';
 type ApiFormat = 'openai' | 'anthropic';
 
@@ -205,7 +205,7 @@ async function runCase(testCase: ReconciliationCase, mode: Mode): Promise<{
     model: anthropic ? 'claude-test' : 'gpt-test',
     apiFormat: testCase.apiFormat,
     temperature: 0,
-    timeoutMs: INPUT_MEASUREMENT_TIMEOUT_MS,
+    timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
   });
   const meter = await adapter.prepareInputMeter();
   const measure = vi.fn(() => structuredClone(testCase.measurement));

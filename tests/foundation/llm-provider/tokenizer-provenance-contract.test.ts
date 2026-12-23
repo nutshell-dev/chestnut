@@ -24,12 +24,12 @@ import { loadPiAiRuntime } from '../../../src/foundation/llm-provider/pi-ai-runt
 import type { CatalogResolution } from '../../../src/foundation/llm-provider/catalog-strategy.js';
 import type { CompleteInput } from '../../../src/foundation/llm-provider/input-meter-types.js';
 import type { ProviderConfig } from '../../../src/foundation/llm-provider/types.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-provider/defaults.js';
 
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
 const config: ProviderConfig = {
   name: 'gateway', model: 'deepseek-flash[1m]', apiFormat: 'anthropic',
   baseUrl: 'https://gateway.invalid/anthropic', catalogProvider: 'deepseek',
-  catalogModel: 'deepseek-flash', apiKey: 'offline-only', timeoutMs: TEST_PROVIDER_TIMEOUT_MS,
+  catalogModel: 'deepseek-flash', apiKey: 'offline-only', timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
 };
 
 const FAMILIES = [

@@ -18,6 +18,7 @@ import { createLLMProvider } from '../../../src/foundation/llm-provider/provider
 import { buildPiAiContext } from '../../../src/foundation/llm-provider/pi-ai-wire.js';
 import { loadPiAiRuntime, resolvePiAiModel } from '../../../src/foundation/llm-provider/pi-ai-support.js';
 import type { PiAiCredentialStore } from '../../../src/foundation/llm-provider/pi-ai-credentials.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-provider/defaults.js';
 import type {
   ContentBlock,
   LLMCallOptions,
@@ -28,8 +29,6 @@ import type {
   ToolDefinition,
 } from '../../../src/foundation/llm-provider/types.js';
 
-/** Offline requests must finish promptly; this is a per-request cap, not a runner budget. */
-const REQUEST_TIMEOUT_MS = 5_000;
 const BASE_URL = 'https://phase2288.invalid/v1';
 const SYSTEM_PROMPT = 'policy top';
 const API_FORMATS = ['anthropic', 'openai', 'openai-responses'] as const;
@@ -137,7 +136,7 @@ function staleContextConfig(): ProviderConfig {
     apiFormat: 'openai',
     baseUrl: BASE_URL,
     apiKey: 'synthetic-only',
-    timeoutMs: REQUEST_TIMEOUT_MS,
+    timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     thinking: false,
   };
 }
@@ -188,7 +187,7 @@ function providerConfig(apiFormat: ApiFormat): ProviderConfig {
     apiFormat,
     baseUrl: BASE_URL,
     apiKey: 'synthetic-only',
-    timeoutMs: REQUEST_TIMEOUT_MS,
+    timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     thinking: false,
   };
 }

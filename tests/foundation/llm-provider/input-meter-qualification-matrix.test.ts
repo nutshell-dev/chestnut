@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
+const { DEFAULT_LLM_TIMEOUT_MS } = llmProviderCall;
 import { createLLMProvider } from '../../../src/foundation/llm-provider/provider-factory.js';
 import type { ProviderConfig } from '../../../src/foundation/llm-provider/types.js';
 import type { CatalogResolution } from '../../../src/foundation/llm-provider/catalog-strategy.js';
@@ -29,11 +30,10 @@ import { resolvePiAiModel } from '../../../src/foundation/llm-provider/pi-ai-mod
 import { loadPiAiRuntime } from '../../../src/foundation/llm-provider/pi-ai-runtime.js';
 import type { CompleteInput } from '../../../src/foundation/llm-provider/input-meter-types.js';
 
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
 const config: ProviderConfig = {
   name: 'gateway', model: 'deepseek-flash[1m]', apiFormat: 'anthropic',
   baseUrl: 'https://gateway.invalid/anthropic', catalogProvider: 'deepseek',
-  catalogModel: 'deepseek-flash', apiKey: 'offline-only', temperature: 0, timeoutMs: TEST_PROVIDER_TIMEOUT_MS,
+  catalogModel: 'deepseek-flash', apiKey: 'offline-only', temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
 };
 
 let model: ReturnType<typeof resolvePiAiModel>['model'];

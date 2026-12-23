@@ -43,6 +43,7 @@ import { createInputMeter, qualifyMeter } from '../../../src/foundation/llm-prov
 import { createKimiK3TextMeter } from '../../../src/foundation/llm-provider/kimi-k3-text-meter.js';
 import { createQwenTextMeter } from '../../../src/foundation/llm-provider/qwen-text-meter.js';
 import type { CatalogResolution } from '../../../src/foundation/llm-provider/catalog-strategy.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-provider/defaults.js';
 import type { InputMeterDescriptor } from '../../../src/foundation/llm-provider/input-meter-types.js';
 import type { ProviderConfig } from '../../../src/foundation/llm-provider/types.js';
 
@@ -88,8 +89,6 @@ const resolution: CatalogResolution = {
   },
 };
 const INPUT = { messages: [{ role: 'user' as const, content: 'hello' }] };
-/** Offline asset fixture only needs a short, positive provider timeout. */
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
 const loaderCallsAtImport = loaderCalls();
 
 function loaderCalls(): Record<LoaderName, number> {
@@ -101,7 +100,7 @@ function loaderCalls(): Record<LoaderName, number> {
 function configFor(family: Family): ProviderConfig {
   return {
     name: 'fixture', model: family.configuredModel, apiFormat: 'openai',
-    apiKey: 'offline-only', timeoutMs: TEST_PROVIDER_TIMEOUT_MS,
+    apiKey: 'offline-only', timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
   };
 }
 

@@ -19,16 +19,15 @@ import { createPiAiCredentialStore } from '../../../src/foundation/llm-provider/
 import { resolvePiAiModel } from '../../../src/foundation/llm-provider/pi-ai-model.js';
 import { loadPiAiRuntime } from '../../../src/foundation/llm-provider/pi-ai-runtime.js';
 import type { ProviderConfig } from '../../../src/foundation/llm-provider/types.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-provider/defaults.js';
 
 const CONTROLS = ['<|open|>', '<|close|>', '<|sep|>', '<|end_of_msg|>'] as const;
-/** Offline asset fixture only needs a short, positive provider timeout. */
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
 const TEST_CACHE_BYTES = 128 * 1024;
 const referenceEncoder = new Tiktoken(kimiK3Bpe);
 const config: ProviderConfig = {
   name: 'moonshot', model: 'kimi-k3', apiFormat: 'openai',
   baseUrl: 'https://api.moonshot.cn/v1', catalogProvider: 'moonshotai-cn',
-  catalogModel: 'kimi-k3', apiKey: 'offline-only', timeoutMs: TEST_PROVIDER_TIMEOUT_MS,
+  catalogModel: 'kimi-k3', apiKey: 'offline-only', timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
 };
 
 let meter: ModelInputMeter;

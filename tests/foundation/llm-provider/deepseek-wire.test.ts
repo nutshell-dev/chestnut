@@ -2,14 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createLLMProvider, createProviderFromInput } from '../../../src/foundation/llm-provider/provider-factory.js';
 import { createPiAiCredentialStore } from '../../../src/foundation/llm-provider/pi-ai-credentials.js';
 import { buildEffectiveCallOptions } from '../../../src/foundation/llm-provider/pi-ai-call-options.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-provider/defaults.js';
 import type {
   LLMCallOptions,
   ProviderConfig,
   ProviderStreamChunk,
 } from '../../../src/foundation/llm-provider/types.js';
 
-/** Offline requests must finish promptly without contacting the real service. */
-const TEST_PROVIDER_TIMEOUT_MS = 5_000;
 const CONFIG_MAX_TOKENS = 4_096;
 const CALL_MAX_TOKENS = 2_048;
 const THINKING_BUDGET_TOKENS = 1_024;
@@ -125,7 +124,7 @@ function createConfig(overrides: Partial<ProviderConfig>): ProviderConfig {
     apiKey: 'synthetic-only',
     temperature: 0.6,
     maxTokens: CONFIG_MAX_TOKENS,
-    timeoutMs: TEST_PROVIDER_TIMEOUT_MS,
+    timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     thinking: false,
     ...overrides,
   };

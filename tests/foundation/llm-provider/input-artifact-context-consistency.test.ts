@@ -17,8 +17,8 @@ import type {
   LLMResponse,
   ProviderStreamChunk,
 } from '../../../src/foundation/llm-provider/types.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
 
-const CAPTURE_GATE_TIMEOUT_MS = 5_000;
 const REDACTED_BYTES = 'redacted-by-owner';
 const REDACTION_POLICY = 'probe-policy';
 const BUDGET_ERROR_MESSAGE = 'maximum context length is 8192 tokens. requested 9000 tokens (8000 in the messages, 1000 in the completion)';
@@ -643,7 +643,7 @@ describe('awaited input artifact capture', () => {
       const result = consume(provider, mode, options);
       void result.catch(() => { /* silent: the original promise remains asserted below. */ });
       try {
-        await vi.waitFor(() => expect(captureEntered).toBe(true), { timeout: CAPTURE_GATE_TIMEOUT_MS });
+        await vi.waitFor(() => expect(captureEntered).toBe(true), { timeout: WAIT_FOR_DEFAULT_BUDGET_MS });
         expect(observations).toHaveLength(0);
         expect(sdkSnapshots).toHaveLength(0);
         expect(requests).toHaveLength(0);

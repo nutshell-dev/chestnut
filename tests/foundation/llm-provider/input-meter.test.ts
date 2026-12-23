@@ -5,15 +5,14 @@ import { llmProviderModelMeasurement } from '../../../src/foundation/llm-provide
 const { estimateMessagesTokens, estimateTextTokens, estimateToolsTokens } = llmProviderModelMeasurement;
 import type { ProviderConfig } from '../../../src/foundation/llm-provider/types.js';
 import { llmProviderCatalog } from '../../../src/foundation/llm-provider/index.js';
+const { DEFAULT_LLM_TIMEOUT_MS } = llmProviderCall;
 const { CATALOG_REVISION } = llmProviderCatalog;
 
-/** Offline meter fixture only needs a short, positive provider timeout. */
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
 
 const config: ProviderConfig = {
   name: 'deepseek', model: 'deepseek-flash[1m]', apiFormat: 'anthropic',
   baseUrl: 'https://api.deepseek.com/anthropic', catalogProvider: 'deepseek',
-  catalogModel: 'deepseek-flash', apiKey: 'offline-only', temperature: 0, timeoutMs: TEST_PROVIDER_TIMEOUT_MS,
+  catalogModel: 'deepseek-flash', apiKey: 'offline-only', temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
 };
 afterEach(() => vi.unstubAllGlobals());
 
