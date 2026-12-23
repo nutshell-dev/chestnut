@@ -16,8 +16,6 @@ import {
 } from '../../../src/foundation/process-exec/termination-state.js';
 
 const TIMING: TerminationTiming = { graceMs: 5000, confirmMs: 500, pollIntervalMs: 100 };
-// Window that would expose any accidental background timer between persisted steps.
-const PAUSED_CALLER_WINDOW_MS = 20;
 const MAX_TIME_MS = 8_640_000_000_000_000;
 const UNREPRESENTABLE_GRACE_MS = MAX_TIME_MS;
 const UNREPRESENTABLE_CONFIRM_MS = MAX_TIME_MS;
@@ -661,11 +659,17 @@ describe('stepwise termination recover', () => {
   });
 
   it('does not send while the owner pauses between persisted steps', async () => {
-    const prepared = await preparedTerm();
-    expect(prepared.length).toBeGreaterThan(0);
-    expect(signals).toEqual([]);
-    await new Promise(resolve => setTimeout(resolve, PAUSED_CALLER_WINDOW_MS));
-    expect(signals).toEqual([]);
+    vi.useFakeTimers();
+    try {
+      const prepared = await preparedTerm();
+      expect(prepared.length).toBeGreaterThan(0);
+      expect(signals).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(TIMING.graceMs + TIMING.confirmMs);
+      expect(signals).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('returns one poll wait per call under a frozen clock without an internal loop', async () => {

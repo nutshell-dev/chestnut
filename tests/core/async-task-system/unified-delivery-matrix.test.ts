@@ -91,12 +91,11 @@ import {
   queryTaskCompletion,
 } from '../../../src/core/async-task-system/task-query.js';
 import { waitForTaskResult } from '../../../src/core/memory/random-dream.js';
+import { SUBAGENT_TIMEOUT_MS } from '../../../src/core/subagent/constants.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { waitFor } from '../../helpers/wait-for.js';
 
 const PARENT = 'parent-claw';
-const TASK_TIMEOUT_MS = 1_000; // fixture task timeout, not a product retry budget
-const SHUTDOWN_PROBE_MS = 50; // bounded "still active" probe, not a product timeout
 const A22_BUDGET_BYTES = 1_024;
 const A22_LARGE_BYTES = 4_096;
 
@@ -133,7 +132,7 @@ function subagentTask(id: string, overrides: Partial<SubAgentTask> = {}): SubAge
     id: makeFullTaskId(id),
     shortId: makeShortTaskId(id.slice(0, 8)),
     intent: 'matrix task',
-    timeoutMs: TASK_TIMEOUT_MS,
+    timeoutMs: SUBAGENT_TIMEOUT_MS,
     parentClawId: PARENT,
     createdAt: '2026-12-02T00:00:00.000Z',
     completionProtocol: 2,
@@ -845,16 +844,24 @@ describe('Phase 2296 Step L: unified delivery matrix A01–A25', () => {
       terminal: 'done', disposition: 'returned', delivery: 'inbox',
     });
     await prepare([id]);
-    const driver = makeDriver({ send: () => new Promise<void>(() => { /* never settles */ }) });
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(resolve => { releaseSend = resolve; });
+    const driver = makeDriver({ send: () => sendGate });
     await driver.initialize();
     await settle();
     driver.requestStop();
-    const winner = await Promise.race([
-      driver.whenIdle().then(() => 'idle' as const),
-      new Promise<'timeout'>(resolve => setTimeout(() => resolve('timeout'), SHUTDOWN_PROBE_MS)),
-    ]);
-    expect(winner).toBe('timeout');
-    expect(driver.observe()).toMatchObject({ active: 1, stopped: true });
+    let idleSettled = false;
+    const idle = driver.whenIdle().then(() => { idleSettled = true; });
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(idleSettled).toBe(false);
+      expect(driver.observe()).toMatchObject({ active: 1, stopped: true });
+    } finally {
+      releaseSend();
+    }
+    await idle;
+    expect(idleSettled).toBe(true);
+    expect(driver.observe()).toMatchObject({ active: 0, stopped: true });
   });
 
   it('A15/A17: exec exit0/exit7/stderr/timeout/cancel preserve command facts and disposition', async () => {
