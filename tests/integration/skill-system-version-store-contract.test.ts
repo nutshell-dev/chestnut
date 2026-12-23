@@ -72,7 +72,7 @@ const subjects = [
   { name: 'double', make: () => makeSubject('double') },
 ] as const;
 
-describe.each(subjects)('VersionStore contract used by EvolutionSystem: $name', ({ make }) => {
+describe.concurrent.each(subjects)('VersionStore contract used by EvolutionSystem: $name', ({ make }) => {
   it('observes absence, creates a stable identity, and rejects an existing open of an absent repository', async () => {
     const s = await make();
     const inspect = () => s.access.inspectRepository({
