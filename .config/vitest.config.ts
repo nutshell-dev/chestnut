@@ -479,9 +479,8 @@ const INTEGRATION_IO_FILES = [
   'tests/foundation/file-watcher/**/*.test.ts',
   'tests/foundation/fs/exdev-fallback.test.ts',
   'tests/foundation/fs/node-fs-symlink*.test.ts',
-  // Phase 2374 Step E: skill-system-version-store-contract and skill-system-installation-create
-  // have no watcher/socket/vi.mock/stdout capture and now run in fast (aligned with
-  // tests/foundation/version-store/suite/* and tests/integration/evolution-system-skill-pool*.test.ts);
+  // Phase 2374 Step E: skill-system-installation-create has no watcher/socket/vi.mock/stdout
+  // capture and now runs in fast (aligned with tests/foundation/version-store/suite/*);
   // two dead legacy skill-system-skill-pool*.test.ts paths removed.
   // Phase 2394 Step C: VersionStore physical integration suites (durability: 'real',
   // real AuditLog, no-fsync disabled) per design/modules/verification/l2_version_store.md
@@ -491,6 +490,10 @@ const INTEGRATION_IO_FILES = [
   'tests/foundation/version-store/suite/retained-resources.test.ts',
   'tests/foundation/version-store/suite/backend-writes.test.ts',
   'tests/foundation/version-store/suite/backend-boundary.test.ts',
+  // Phase 2397 Step C: EvolutionSystem physical integration suites (real NodeFileSystem,
+  // real fsync VersionStore, real AuditLog) per design/modules/verification/l4_evolution_system.md.
+  'tests/integration/evolution-system-skill-pool.test.ts',
+  'tests/integration/evolution-system-skill-pool-edit.test.ts',
 ];
 
 /**

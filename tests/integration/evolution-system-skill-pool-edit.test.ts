@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import {
   createSkillPoolEdit,
@@ -12,20 +12,25 @@ import {
   type SkillPool,
 } from '../../src/core/evolution-system/skill-pool.js';
 import { REAL_VERSION_STORE_ACCESS } from '../../src/core/evolution-system/version-store-access.js';
-import { makeAudit } from '../helpers/audit.js';
+import { createRealAudit } from '../core/evolution-system/helpers/skill-pool-fixture.js';
 import { createTrackedTempDir } from '../utils/temp.js';
 
-const TIMEOUT_MS = 60_000;
+describe('EvolutionSystem integration: skill pool edit with real VersionStore', () => {
+  const disposers: Array<() => void> = [];
 
-describe('Phase 2340 integration: skill pool edit with real VersionStore', () => {
-  function subject(root: string): { pool: SkillPool; editor: SkillPoolEdit } {
-    const { audit } = makeAudit();
+  afterEach(() => {
+    for (const dispose of disposers.splice(0)) dispose();
+  });
+
+  function subject(root: string, auditFileName = 'audit.tsv'): { pool: SkillPool; editor: SkillPoolEdit } {
+    const harness = createRealAudit(root, 'real', auditFileName);
+    disposers.push(() => harness.dispose());
     const options = {
       poolDir: path.join(root, 'pool'),
       versionStoreRoot: root,
       rosterPath: path.join(root, 'clawspace', 'evolution', 'dispatch-skills.json'),
       fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
-      audit,
+      audit: harness.audit,
     };
     const pool = createSkillPool({ ...options, versionStore: REAL_VERSION_STORE_ACCESS });
     return { pool, editor: createSkillPoolEdit({ ...options, pool }) };
@@ -51,7 +56,7 @@ describe('Phase 2340 integration: skill pool edit with real VersionStore', () =>
 
   it('edit lifecycle survives a restart', async () => {
     const root = await createTrackedTempDir('skill-pool-edit-restart-');
-    const initial = subject(root);
+    const initial = subject(root, 'audit-initial.tsv');
     await createSkill(initial.pool, root, 'alpha');
     const handle = await initial.editor.beginEdit({ skillName: 'alpha' });
     await change(handle, 'alpha', '# survives restart\n');
@@ -59,12 +64,12 @@ describe('Phase 2340 integration: skill pool edit with real VersionStore', () =>
     expect(submitted.kind).toBe('published');
     if (submitted.kind !== 'published') throw new Error('expected published result');
 
-    const restarted = subject(root);
+    const restarted = subject(root, 'audit-restarted.tsv');
     await expect(restarted.editor.editStatus(handle.editId)).resolves.toMatchObject({
       editId: handle.editId, skillName: 'alpha', status: 'published', version: submitted.version,
     });
     await expect(restarted.pool.loadPublished('alpha')).resolves.toContain('# survives restart');
-  }, TIMEOUT_MS);
+  });
 
   it('a real conflict keeps the retained candidate readable', async () => {
     const root = await createTrackedTempDir('skill-pool-edit-conflict-');
@@ -85,7 +90,7 @@ describe('Phase 2340 integration: skill pool edit with real VersionStore', () =>
     await pool.exportPublished({ name: 'alpha', version: conflict.candidate, destination });
     expect(await fs.readFile(path.join(destination, 'SKILL.md'), 'utf8')).toContain('# retained real candidate');
     await expect(pool.loadPublished('alpha')).resolves.toContain('# real winner');
-  }, TIMEOUT_MS);
+  });
 
   it('history returns the note stored in the real operation record', async () => {
     const root = await createTrackedTempDir('skill-pool-edit-history-');
@@ -108,6 +113,6 @@ describe('Phase 2340 integration: skill pool edit with real VersionStore', () =>
       kind: 'root_publish', status: 'completed', metadata: 'real operation note',
     });
     expect(await lib.store.history(SKILL_CONTENT_PREFIX)).toHaveLength(2);
-  }, TIMEOUT_MS);
+  });
 
 });
