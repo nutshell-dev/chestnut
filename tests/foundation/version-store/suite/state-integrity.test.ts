@@ -12,7 +12,6 @@ import {
   treeFact,
   type RepositoryFixture,
 } from './helpers/repository-fixture.js';
-import { VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 import { beginEdit, writeFiles } from './helpers/workspace-fixture.js';
 import { git, gitNoFsync, GIT_ENV } from './helpers/git-trace.js';
 import { readOperationFact, replaceOperationFact } from '../operation-test-helper.js';
@@ -54,7 +53,7 @@ async function withRepository(
   }
 }
 
-describe('Phase2333 A4 STATE-INTEGRITY', { timeout: VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS }, () => {
+describe('VS-STATE-INTEGRITY', () => {
   it('uses production saveRecordStage derivation for claimed/captured/candidate/completed', () => {
     const base: SaveRecord = {
       schema: 1, kind: 'save', operationId: 'stage-fixture', workspaceId: 'ws-stage-fixture',

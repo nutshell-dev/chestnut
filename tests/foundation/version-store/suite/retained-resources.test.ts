@@ -4,14 +4,13 @@ import {
   createRepositoryFixture,
   type RepositoryFixture,
 } from './helpers/repository-fixture.js';
-import { VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 import {
   beginEdit,
   publishCandidate,
   publishFiles,
   writeFiles,
 } from './helpers/workspace-fixture.js';
-import { git, gitNoFsync } from './helpers/git-trace.js';
+import { git } from './helpers/git-trace.js';
 import { readOperationFact } from '../operation-test-helper.js';
 
 const REAL_EXEC = realExec;
@@ -38,7 +37,7 @@ function injectDiagnostic(candidate: string, warning: string): {
 // not invent a reclamation entry point. The test-only Git GC below is an adversarial
 // reachability check, not a business operation.
 
-describe('Phase2333 A4 RETAINED-RESOURCES', { timeout: VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS }, () => {
+describe('VS-RETAINED-RESOURCES', () => {
   let fixture: RepositoryFixture | undefined;
   afterEach(async () => {
     await fixture?.cleanup();
@@ -46,7 +45,7 @@ describe('Phase2333 A4 RETAINED-RESOURCES', { timeout: VERSION_SUITE_LONG_RUNNER
   });
 
   it('retains a conflict candidate, its operation diagnosis and referenced versions after GC', async () => {
-    fixture = await createRepositoryFixture({ prefix: 'phase2333-retained-conflict-' });
+    fixture = await createRepositoryFixture({ prefix: 'retained-conflict-', durability: 'real' });
     const { store, repositoryDir } = fixture;
     const seed = await publishFiles(store, 'retained-seed', 'skills/a', {
       'skills/a/SKILL.md': 'seed\n',
@@ -85,7 +84,7 @@ describe('Phase2333 A4 RETAINED-RESOURCES', { timeout: VERSION_SUITE_LONG_RUNNER
       kind: 'publish', data: { status: 'completed', result: conflict },
     });
 
-    gitNoFsync(repositoryDir, 'gc', '--prune=now');
+    git(repositoryDir, 'gc', '--prune=now');
     expect(git(repositoryDir, 'show', `${loser.candidate}:skills/a/SKILL.md`)).toBe('loser retained');
     expect(git(repositoryDir, 'cat-file', '-t', loser.candidate)).toBe('commit');
     expect(git(repositoryDir, 'cat-file', '-t', base)).toBe('commit');

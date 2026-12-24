@@ -9,7 +9,6 @@ import {
   publishedRef,
   type RepositoryFixture,
 } from './helpers/repository-fixture.js';
-import { VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 import { beginEdit, writeFiles } from './helpers/workspace-fixture.js';
 import { git } from './helpers/git-trace.js';
 import {
@@ -98,7 +97,7 @@ async function withRepository(
   }
 }
 
-describe('Phase2333 A4 OPERATION-JOURNAL', { timeout: VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS }, () => {
+describe('VS-OPERATION-JOURNAL', () => {
   it('persists the exact publish input, real attempts and selected result with public traceability', async () => {
     await withRepository('phase2333-journal-facts-', async fixture => {
       const { store, repositoryDir } = fixture;

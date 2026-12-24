@@ -75,7 +75,7 @@ async function withRepository(
 }
 
 /** WORKSPACE-IDENTITY: exact authority lookup, reopen, and distinguishable failures. */
-describe('Phase2333 A2 WORKSPACE-IDENTITY', () => {
+describe('VS-WORKSPACE-IDENTITY', () => {
   it('reopens the original authority from only the target operation ID', async () => {
     await withRepository('phase2333-workspace-identity-', async fixture => {
       const input = { operationId: 'identity-target', base: fixture.published };

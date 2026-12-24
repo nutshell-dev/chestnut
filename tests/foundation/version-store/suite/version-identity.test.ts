@@ -5,7 +5,6 @@ import {
   type RepositoryFixture,
 } from './helpers/repository-fixture.js';
 import { createVersionLineage } from './helpers/workspace-fixture.js';
-import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
 async function withRepository(
   prefix: string,
@@ -19,7 +18,7 @@ async function withRepository(
   }
 }
 
-describe('VERSION-IDENTITY', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('VERSION-IDENTITY', () => {
   it('keeps opaque values byte-for-byte stable across persistence, reopen and old revisions', async () => {
     await withRepository('version-identity-stable-', async fixture => {
       const lineage = await createVersionLineage(fixture.store);

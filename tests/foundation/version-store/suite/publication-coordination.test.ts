@@ -11,7 +11,6 @@ import {
   type VersionId,
 } from '../../../../src/foundation/version-store/index.js';
 import { createBarrier } from './helpers/barrier.js';
-import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 import { decodeRefCommands, injectGitFault } from './helpers/fault-injection.js';
 import { git } from './helpers/git-trace.js';
 import {
@@ -62,7 +61,7 @@ function operationUpdate(args: readonly string[], stdin?: string): boolean {
     command.kind === 'update' && command.ref.startsWith(OPERATIONS));
 }
 
-describe('VS-PUBLICATION-COORDINATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('VS-PUBLICATION-COORDINATION', () => {
   it('uses real old-value publication and terminal guards without a self-lock', async () => {
     await withRepository('coordination-old-value-', async f => {
       const base = f.published;

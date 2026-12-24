@@ -8,11 +8,11 @@ import type {
   VersionStore,
 } from '../../../../src/foundation/version-store/index.js';
 import { createBarrier } from './helpers/barrier.js';
-import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 import { decodeRefCommands, injectGitFault } from './helpers/fault-injection.js';
 import { git, gitNoFsync } from './helpers/git-trace.js';
 import {
   createRepositoryFixture,
+  createSeededRepositoryFixture,
   publishedRef,
   type RepositoryFixture,
 } from './helpers/repository-fixture.js';
@@ -32,6 +32,24 @@ async function withRepository(
   run: (fixture: RepositoryFixture) => Promise<void>,
 ): Promise<void> {
   const fixture = await createRepositoryFixture({ prefix });
+  try {
+    await run(fixture);
+  } finally {
+    await fixture.cleanup();
+  }
+}
+
+const seedSkillsAV1 = async (f: RepositoryFixture): Promise<void> => {
+  await publishFiles(f.store, 'seed', PREFIX, { [FILE]: 'v1\n' }, null);
+};
+
+async function withSeededRepository(
+  prefix: string,
+  templateKey: string,
+  seed: (fixture: RepositoryFixture) => Promise<void>,
+  run: (fixture: RepositoryFixture) => Promise<void>,
+): Promise<void> {
+  const fixture = await createSeededRepositoryFixture(templateKey, seed, { prefix });
   try {
     await run(fixture);
   } finally {
@@ -75,7 +93,7 @@ function isPublishedCas(args: readonly string[], stdin?: string): boolean {
     command.kind === 'update' && command.ref === 'refs/version/published');
 }
 
-describe('VS-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('VS-PUBLICATION', () => {
   it('publishes the real tree with the old published parent and operation id', async () => {
     await withRepository('publication-success-', async f => {
       const base = f.published;
@@ -97,9 +115,8 @@ describe('VS-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   });
 
   it('replays identical input without advancing and rejects input drift', async () => {
-    await withRepository('publication-idempotency-', async f => {
-      const seeded = await publishFiles(f.store, 'seed', PREFIX, { [FILE]: 'v1\n' }, null);
-      const base = seeded.version;
+    await withSeededRepository('publication-idempotency-', 'pub-skills-a-v1', seedSkillsAV1, async f => {
+      const base = f.published;
       const revision = await requiredRevision(f.store, base);
       const { candidate } = await beginEdit(f.store, base, 'replay', root => {
         writeFiles(root, { [FILE]: 'v2\n' });
@@ -125,9 +142,8 @@ describe('VS-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   });
 
   it('loses a barrier-controlled same-path CAS with current published identity and GC-reachable candidate', async () => {
-    await withRepository('publication-stale-race-', async f => {
-      const seeded = await publishFiles(f.store, 'seed', PREFIX, { [FILE]: 'v1\n' }, null);
-      const base = seeded.version;
+    await withSeededRepository('publication-stale-race-', 'pub-skills-a-v1', seedSkillsAV1, async f => {
+      const base = f.published;
       const revision = await requiredRevision(f.store, base);
       const { candidate: candidateA } = await beginEdit(f.store, base, 'winner', root => {
         writeFiles(root, { [FILE]: 'winner\n' });
@@ -269,9 +285,8 @@ describe('VS-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   });
 
   it('exhausts a real published lock as busy with the original id, then continues prepared work', async () => {
-    await withRepository('publication-busy-', async f => {
-      const seeded = await publishFiles(f.store, 'seed', PREFIX, { [FILE]: 'v1\n' }, null);
-      const base = seeded.version;
+    await withSeededRepository('publication-busy-', 'pub-skills-a-v1', seedSkillsAV1, async f => {
+      const base = f.published;
       const revision = await requiredRevision(f.store, base);
       const { candidate } = await beginEdit(f.store, base, 'busy', root => {
         writeFiles(root, { [FILE]: 'v2\n' });
@@ -318,17 +333,17 @@ describe('VS-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   });
 
   it('does not let a null expected revision overwrite existing path history', async () => {
-    await withRepository('publication-null-', async f => {
-      const seeded = await publishFiles(f.store, 'seed', PREFIX, { [FILE]: 'v1\n' }, null);
-      const { candidate } = await beginEdit(f.store, seeded.version, 'null', root => {
+    await withSeededRepository('publication-null-', 'pub-skills-a-v1', seedSkillsAV1, async f => {
+      const base = f.published;
+      const { candidate } = await beginEdit(f.store, base, 'null', root => {
         writeFiles(root, { [FILE]: 'v2\n' });
       });
       const result = await f.store.publish(input('null-publish', candidate, null));
       expect(result).toEqual({
-        kind: 'conflict', current: seeded.version, retainedCandidate: candidate,
+        kind: 'conflict', current: base, retainedCandidate: candidate,
       });
-      expect(await f.store.readPublished()).toBe(seeded.version);
-      expect(git(f.repositoryDir, 'show', `${seeded.version}:${FILE}`)).toBe('v1');
+      expect(await f.store.readPublished()).toBe(base);
+      expect(git(f.repositoryDir, 'show', `${base}:${FILE}`)).toBe('v1');
       expect(git(f.repositoryDir, 'show', `${candidate}:${FILE}`)).toBe('v2');
     });
   });

@@ -14,7 +14,6 @@ import {
 } from './helpers/repository-fixture.js';
 import { injectAuditFault } from './helpers/fault-injection.js';
 import { createBarrier, type TestBarrier } from './helpers/barrier.js';
-import { VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
 // T-layer gap registered in G0: no compile/dependency-exclusion gate was found that
 // proves query results cannot expose write/confirmation capabilities. Runtime G/Q
@@ -67,7 +66,7 @@ function observedFileSystem(target: NodeFileSystem): {
   return { fs, counts };
 }
 
-describe('Phase2333 A4 READ-ISOLATION', { timeout: VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS }, () => {
+describe('VS-READ-ISOLATION', () => {
   let layout: RepositoryLayout | undefined;
   afterEach(async () => {
     await layout?.cleanup();

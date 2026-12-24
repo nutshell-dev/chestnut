@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { TEST_LLM_TIMEOUT_MS } from '../../../helpers/test-timeouts.js';
 import { createHash } from 'node:crypto';
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
@@ -17,7 +18,6 @@ import {
 } from '../operation-test-helper.js';
 import { decodeRefCommands, failOperationRecordExec } from './helpers/fault-injection.js';
 import { deleteRefsBatch, GIT_ENV, git, gitNoFsync } from './helpers/git-trace.js';
-import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 import {
   cloneEmptyTemplateRepository,
   createRepositoryLayout,
@@ -155,7 +155,7 @@ function forceFormat2(repositoryDir: string): unknown {
 async function withLayout(
   run: (layout: RepositoryLayout) => Promise<void>,
 ): Promise<void> {
-  const layout = await createRepositoryLayout('version-suite-format-');
+  const layout = await createRepositoryLayout('version-suite-format-', { durability: 'real' });
   try {
     await run(layout);
   } finally {
@@ -418,7 +418,7 @@ describe('suite FORMAT: real legacy history, migration interruption and in-fligh
         expect(git(layout.repositoryDir, 'rev-parse', locator)).toBe(revisions.get(record.operationId));
       }
     });
-  }, VERSION_SUITE_RUNNER_TIMEOUT_MS);
+  }, TEST_LLM_TIMEOUT_MS);
 
   it('an applied candidate with a missing receipt returns its original version after upgrade', async () => {
     await withLayout(async layout => {

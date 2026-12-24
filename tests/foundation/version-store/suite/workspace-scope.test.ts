@@ -6,7 +6,6 @@ import * as path from 'node:path';
 import { exec as realExec } from '../../../../src/foundation/process-exec/index.js';
 import { createRepositoryFixture, treeFact, type RepositoryFixture } from './helpers/repository-fixture.js';
 import { GIT_ENV, git, gitNoFsync } from './helpers/git-trace.js';
-import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
 const REAL_EXEC = realExec;
 
@@ -71,7 +70,7 @@ async function withRepository(
 }
 
 /** WORKSPACE-SCOPE: exact target reads, no journal scan, fresh observations, loud failures. */
-describe('Phase2333 A2 WORKSPACE-SCOPE', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('VS-WORKSPACE-SCOPE', () => {
   it('touches only the target while unrelated history grows and contains corruption', async () => {
     await withRepository('phase2333-workspace-scope-', async fixture => {
       const operationId = 'scoped-target';

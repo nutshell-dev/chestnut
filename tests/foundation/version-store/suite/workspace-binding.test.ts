@@ -41,7 +41,7 @@ function isLocatorUpdate(args: readonly string[], stdin: string | undefined, loc
 }
 
 /** WORKSPACE-BINDING: confirmation precedes the private locator and all binding checks. */
-describe('Phase2333 A2 WORKSPACE-BINDING', () => {
+describe('VS-WORKSPACE-BINDING', () => {
   let fixture: Awaited<ReturnType<typeof createRepositoryFixture>>;
 
   beforeEach(async () => {

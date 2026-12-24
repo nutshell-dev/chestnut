@@ -11,7 +11,6 @@ import {
 import { failOperationRecordExec, injectGitFault } from './helpers/fault-injection.js';
 import { git } from './helpers/git-trace.js';
 import { beginEdit, writeFiles } from './helpers/workspace-fixture.js';
-import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
 const REAL_EXEC = processExec.exec;
 
@@ -26,7 +25,7 @@ async function withRepository(
   }
 }
 
-describe('A4 OPERATION-OBSERVATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('A4 OPERATION-OBSERVATION', () => {
   it('exposes only the original begin/save/publish facts, including verbatim metadata', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;

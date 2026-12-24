@@ -10,7 +10,6 @@ import {
 } from './helpers/archive-fixture.js';
 import { createNoFsyncFileSystem } from '../../../utils/no-fsync-fs.js';
 import { openRepository, treeFact } from './helpers/repository-fixture.js';
-import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
 const DESCRIPTOR = '.version-store-repository.json';
 
@@ -57,7 +56,7 @@ async function expectReadExportUpgrade(fixture: ArchiveFixture): Promise<void> {
   expect(await readArchiveFacts(ordinary, fixture)).toEqual(facts);
 }
 
-describe('VERSION-STORE-ARCHIVE', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('VERSION-STORE-ARCHIVE', () => {
   describe('format-1 preserved paths', () => {
     let fixture: ArchiveFixture;
     let originalRepositoryDir: string;

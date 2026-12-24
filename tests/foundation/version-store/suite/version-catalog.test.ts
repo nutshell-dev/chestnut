@@ -12,7 +12,6 @@ import {
   writeFiles,
 } from './helpers/workspace-fixture.js';
 import { git, gitNoFsync, traceGit } from './helpers/git-trace.js';
-import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
 async function withRepository(
   run: (fixture: RepositoryFixture) => Promise<void>,
@@ -25,7 +24,7 @@ async function withRepository(
   }
 }
 
-describe('VERSION-CATALOG', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('VERSION-CATALOG', () => {
   it('separates fixed path revisions from the advancing published catalog, including ABA bytes', async () => {
     await withRepository(async fixture => {
       const prefix = 'skills/a';

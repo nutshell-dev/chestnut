@@ -7,7 +7,7 @@ import { writeFiles } from './helpers/workspace-fixture.js';
 import { git } from './helpers/git-trace.js';
 
 /** WORKSPACE: public workspace identity and real worktree isolation. */
-describe('Phase2333 A2 WORKSPACE', () => {
+describe('VS-WORKSPACE', () => {
   let fixture: Awaited<ReturnType<typeof createRepositoryFixture>>;
 
   beforeEach(async () => {

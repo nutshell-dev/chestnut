@@ -14,7 +14,6 @@ import {
   type RepositoryLayout,
 } from './helpers/repository-fixture.js';
 import { publishFiles, writeFiles } from './helpers/workspace-fixture.js';
-import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -43,7 +42,7 @@ function expectChestnutIdentities(repositoryDir: string): void {
   }
 }
 
-describe('VS-BACKEND-WRITES: real Git execution policy', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('VS-BACKEND-WRITES: real Git execution policy', () => {
   it('G: host/local identity and durability preferences cannot pollute commits or write argv', async () => {
     const f = await layout('version-suite-write-policy-');
     const home = path.join(f.root, 'home');

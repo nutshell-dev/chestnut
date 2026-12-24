@@ -29,7 +29,6 @@ function checkoutInterruptionExec(cause: Error): { execute: typeof REAL_EXEC; fa
   return { execute, faultHit: () => hits === 1 };
 }
 import { git, gitNoFsync } from './helpers/git-trace.js';
-import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
 async function withRepository(
   run: (fixture: RepositoryFixture) => Promise<void>,
@@ -42,7 +41,7 @@ async function withRepository(
   }
 }
 
-describe('VERSION-EXPORT', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('VERSION-EXPORT', () => {
   it('exports fixed bytes, modes and directories after publication advances without touching repository state', async () => {
     await withRepository(async fixture => {
       const prefix = 'skills/a';

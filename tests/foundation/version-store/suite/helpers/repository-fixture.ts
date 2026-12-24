@@ -244,6 +244,83 @@ export async function createRepositoryFixture(options: {
   };
 }
 
+const seededTemplatePromises = new Map<string, Promise<string>>();
+
+async function getSeededTemplateRepositoryDir(
+  templateKey: string,
+  seed: (fixture: RepositoryFixture) => Promise<void>,
+): Promise<string> {
+  let promise = seededTemplatePromises.get(templateKey);
+  if (promise === undefined) {
+    promise = (async () => {
+      const parent = getRunRoot() ?? getHostTmpDir();
+      const templateRoot = fsSync.mkdtempSync(path.join(parent, `vs-template-${templateKey}-`));
+      process.once('exit', () => {
+        try { fsSync.rmSync(templateRoot, { recursive: true, force: true }); } catch { /* best-effort exit cleanup */ }
+      });
+      const address = libraryAt(templateRoot, 'library', { durability: 'no-fsync' });
+      fsSync.mkdirSync(address.repositoryDir, { recursive: true });
+      await cloneEmptyTemplateRepository(address.repositoryDir);
+      const disposers: Array<() => void> = [];
+      const templateLayout: RepositoryLayout = {
+        ...address,
+        root: templateRoot,
+        fs: address.fsFactory(address.repositoryDir),
+        createAudit: (fileName = 'audit.tsv') => {
+          const harness = createRealAudit(templateRoot, 'no-fsync', fileName);
+          disposers.push(harness.dispose);
+          return harness;
+        },
+        cleanup: async () => {
+          for (const dispose of disposers.splice(0)) dispose();
+        },
+      };
+      const opened = await openRepository(templateLayout, { openMode: 'existing' });
+      const published = await opened.store.readPublished();
+      const templateFixture: RepositoryFixture = {
+        ...templateLayout,
+        ...opened,
+        published,
+        reopen: reopenOptions => openRepository(templateLayout, reopenOptions).then(r => r.store),
+      };
+      try {
+        await seed(templateFixture);
+      } finally {
+        await templateLayout.cleanup();
+      }
+      return address.repositoryDir;
+    })().catch(error => {
+      seededTemplatePromises.delete(templateKey);
+      throw error;
+    });
+    seededTemplatePromises.set(templateKey, promise);
+  }
+  return promise;
+}
+
+export async function createSeededRepositoryFixture(
+  templateKey: string,
+  seed: (fixture: RepositoryFixture) => Promise<void>,
+  options: { prefix?: string; exec?: typeof processExec.exec } = {},
+): Promise<RepositoryFixture> {
+  const layout = await createRepositoryLayout(options.prefix, { durability: 'no-fsync' });
+  const templateRepoDir = await getSeededTemplateRepositoryDir(templateKey, seed);
+  fsSync.mkdirSync(layout.repositoryDir, { recursive: true });
+  fsSync.cpSync(templateRepoDir, layout.repositoryDir, { recursive: true, force: true });
+  const descriptorPath = path.join(layout.repositoryDir, '.version-store-repository.json');
+  const descriptor = JSON.parse(fsSync.readFileSync(descriptorPath, 'utf8')) as Record<string, unknown>;
+  descriptor.repositoryId = randomUUID();
+  fsSync.writeFileSync(descriptorPath, JSON.stringify(descriptor, null, 2));
+  const opened = await openRepository(layout, { exec: options.exec, openMode: 'existing' });
+  const published = await opened.store.readPublished();
+  return {
+    ...layout,
+    ...opened,
+    published,
+    reopen: reopenOptions => openRepository(layout, reopenOptions).then(r => r.store),
+  };
+}
+
 /** Bytes, listing and mtime: neutral reads must not even take optional Git locks. */
 export function treeFact(root: string): string {
   if (!fsSync.existsSync(root)) return '<absent>';

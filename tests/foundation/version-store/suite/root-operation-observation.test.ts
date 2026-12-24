@@ -13,7 +13,6 @@ import {
 import { readOperationFact } from '../operation-test-helper.js';
 import { decodeRefCommands, failOperationRecordExec } from './helpers/fault-injection.js';
 import { createRepositoryFixture, type RepositoryFixture } from './helpers/repository-fixture.js';
-import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 import { beginEdit, writeFiles } from './helpers/workspace-fixture.js';
 
 const REAL_EXEC = processExec.exec;
@@ -40,7 +39,7 @@ async function withRepository(
   }
 }
 
-describe('VS-ROOT-OPERATION-OBSERVATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('VS-ROOT-OPERATION-OBSERVATION', () => {
   it('persists and exposes the root kind, exact input, attempt and verbatim metadata', async () => {
     await withRepository('version-suite-root-observation-', async fixture => {
       const base = fixture.published;

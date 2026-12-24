@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest';
 import { createRepositoryFixture, type RepositoryFixture } from './helpers/repository-fixture.js';
 import { gitNoFsync, traceGit } from './helpers/git-trace.js';
 import { writeFiles } from './helpers/workspace-fixture.js';
-import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
 const MAX_OPEN_EXISTING_GIT_SPAWNS = 3;
 const MAX_BEGIN_GIT_SPAWNS = 15;
@@ -23,7 +22,7 @@ async function withRepository(
   }
 }
 
-describe('VS-SPAWN-EFFICIENCY', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('VS-SPAWN-EFFICIENCY', () => {
   it('keeps core operation git spawn counts within their optimized upper bounds', async () => {
     await withRepository('spawn-efficiency-', async f => {
       const trace = traceGit();

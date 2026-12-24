@@ -16,7 +16,6 @@ import {
   type VersionStore,
 } from '../../../../src/foundation/version-store/index.js';
 import { createBarrier } from './helpers/barrier.js';
-import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 import { git } from './helpers/git-trace.js';
 import {
   createRepositoryLayout,
@@ -182,7 +181,7 @@ describe('suite INITIALIZATION-COORDINATION: real overlapping openers', () => {
       if (leaderWindow.reached()) leaderWindow.release();
       await Promise.allSettled([leader, ...(follower === undefined ? [] : [follower])]);
     }
-  }, VERSION_SUITE_RUNNER_TIMEOUT_MS);
+  });
 
   it('Q: a lock holder before its descriptor makes the follower wait read-only without taking the lock', async () => {
     const leaderWindow = createBarrier();
@@ -232,5 +231,5 @@ describe('suite INITIALIZATION-COORDINATION: real overlapping openers', () => {
       if (leaderWindow.reached()) leaderWindow.release();
       await Promise.allSettled([leader, ...(follower === undefined ? [] : [follower])]);
     }
-  }, VERSION_SUITE_RUNNER_TIMEOUT_MS);
+  });
 });

@@ -19,7 +19,6 @@ import {
   treeFact,
   type LibraryAddress,
 } from './helpers/repository-fixture.js';
-import { VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 import { publishFiles } from './helpers/workspace-fixture.js';
 
 async function withLayout(
@@ -76,7 +75,7 @@ function residueDir(address: LibraryAddress): string {
   return path.join(address.ownerRoot, 'version-store', '.deleting', address.libraryId);
 }
 
-describe('Phase2345 C LIBRARY-DELETE', { timeout: VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS }, () => {
+describe('VS-LIBRARY-DELETE', () => {
   it('deletes a ready library and makes it absent', async () => {
     await withLayout('phase2345-delete-ready-', 'library', async lib => {
       await open(lib);

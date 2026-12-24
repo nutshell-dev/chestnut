@@ -1,5 +1,5 @@
 import { expect } from 'vitest';
-import { VERSION_SUITE_BARRIER_TIMEOUT_MS } from './time-budgets.js';
+import { TEST_CLI_PROCESS_TIMEOUT_MS } from '../../../../helpers/test-timeouts.js';
 
 /** A deterministic rendezvous: tests must observe arrival before releasing the operation. */
 export interface TestBarrier {
@@ -13,7 +13,7 @@ export interface TestBarrier {
   assertReached: () => void;
 }
 
-export function createBarrier(expectedParties = 1, timeoutMs = VERSION_SUITE_BARRIER_TIMEOUT_MS): TestBarrier {
+export function createBarrier(expectedParties = 1, timeoutMs = TEST_CLI_PROCESS_TIMEOUT_MS): TestBarrier {
   if (!Number.isInteger(expectedParties) || expectedParties < 1) {
     throw new Error('expectedParties must be a positive integer');
   }

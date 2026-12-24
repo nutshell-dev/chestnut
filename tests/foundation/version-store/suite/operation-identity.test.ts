@@ -10,7 +10,6 @@ import {
 } from './helpers/repository-fixture.js';
 import { traceGit } from './helpers/git-trace.js';
 import { beginEdit, writeFiles } from './helpers/workspace-fixture.js';
-import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
 const REAL_EXEC = processExec.exec;
 
@@ -25,7 +24,7 @@ async function withRepository(
   }
 }
 
-describe('A4 OPERATION-IDENTITY', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('A4 OPERATION-IDENTITY', () => {
   it('replays identical begin/save/publish inputs in a new instance without new business writes', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;

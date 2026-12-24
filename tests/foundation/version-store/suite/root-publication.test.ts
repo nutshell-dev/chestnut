@@ -19,10 +19,10 @@ import {
 import { git, gitNoFsync } from './helpers/git-trace.js';
 import {
   createRepositoryFixture,
+  createSeededRepositoryFixture,
   treeFact,
   type RepositoryFixture,
 } from './helpers/repository-fixture.js';
-import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 import { readOperationFact } from '../operation-test-helper.js';
 import { beginEdit, writeFiles } from './helpers/workspace-fixture.js';
 
@@ -43,6 +43,36 @@ async function withRepository(
   }
 }
 
+async function withSeededRepository(
+  prefix: string,
+  templateKey: string,
+  seed: (fixture: RepositoryFixture) => Promise<void>,
+  run: (fixture: RepositoryFixture) => Promise<void>,
+): Promise<void> {
+  const fixture = await createSeededRepositoryFixture(templateKey, seed, { prefix });
+  try {
+    await run(fixture);
+  } finally {
+    await fixture.cleanup();
+  }
+}
+
+const seedRootAbaV3 = async (f: RepositoryFixture): Promise<void> => {
+  const initial = f.published;
+  const { candidate: a } = await beginEdit(f.store, initial, 'root-aba-a', root => {
+    writeFiles(root, { [FILE]: 'X\n' });
+  });
+  const versionA = await publishedVersion(f.store, input('root-aba-a-publish', a, initial));
+  const { candidate: b } = await beginEdit(f.store, versionA, 'root-aba-b', root => {
+    writeFiles(root, { [FILE]: 'Y\n' });
+  });
+  const versionB = await publishedVersion(f.store, input('root-aba-b-publish', b, versionA));
+  const { candidate: c } = await beginEdit(f.store, versionB, 'root-aba-c', root => {
+    writeFiles(root, { [FILE]: 'X\n' });
+  });
+  await publishedVersion(f.store, input('root-aba-c-publish', c, versionB));
+};
+
 function input(operationId: string, candidate: VersionId, expected: VersionId): RootPublishInput {
   return { operationId, candidate, expected, metadata: `metadata:${operationId}` };
 }
@@ -58,7 +88,7 @@ function isPublishedCas(args: readonly string[], stdin?: string): boolean {
     command.kind === 'update' && command.ref === PUBLISHED);
 }
 
-describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('VS-ROOT-PUBLICATION', () => {
   it('publishes a root commit whose parent is expected and whose tree equals the candidate tree', async () => {
     await withRepository('root-publication-success-', async f => {
       const base = f.published;
@@ -254,23 +284,13 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
   });
 
   it('rejects an old expected generation after ABA even when the trees match again', async () => {
-    await withRepository('root-publication-aba-', async f => {
-      const initial = f.published;
-      const { candidate: a } = await beginEdit(f.store, initial, 'root-aba-a', root => {
-        writeFiles(root, { [FILE]: 'X\n' });
-      });
-      const versionA = await publishedVersion(f.store, input('root-aba-a-publish', a, initial));
+    await withSeededRepository('root-publication-aba-', 'root-pub-aba-v3', seedRootAbaV3, async f => {
+      const versionC = f.published;
+      const versionB = git(f.repositoryDir, 'rev-parse', `${versionC}^`) as VersionId;
+      const versionA = git(f.repositoryDir, 'rev-parse', `${versionB}^`) as VersionId;
       const { candidate: stale } = await beginEdit(f.store, versionA, 'root-aba-stale', root => {
         writeFiles(root, { [FILE]: 'stale\n' });
       });
-      const { candidate: b } = await beginEdit(f.store, versionA, 'root-aba-b', root => {
-        writeFiles(root, { [FILE]: 'Y\n' });
-      });
-      const versionB = await publishedVersion(f.store, input('root-aba-b-publish', b, versionA));
-      const { candidate: c } = await beginEdit(f.store, versionB, 'root-aba-c', root => {
-        writeFiles(root, { [FILE]: 'X\n' });
-      });
-      const versionC = await publishedVersion(f.store, input('root-aba-c-publish', c, versionB));
       expect(git(f.repositoryDir, 'rev-parse', `${versionA}^{tree}`))
         .toBe(git(f.repositoryDir, 'rev-parse', `${versionC}^{tree}`));
 

@@ -8,7 +8,6 @@ import {
 } from '../../../../src/foundation/version-store/index.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../../utils/temp.js';
 import { createRealAudit, libraryAt, type LibraryAddress } from './helpers/repository-fixture.js';
-import { VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 import { publishFiles } from './helpers/workspace-fixture.js';
 
 async function withLayout(
@@ -41,7 +40,7 @@ function inspect(address: LibraryAddress) {
   });
 }
 
-describe('Phase2345 C LIBRARY-LAYOUT', { timeout: VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS }, () => {
+describe('VS-LIBRARY-LAYOUT', () => {
   it('places a library under <owner>/version-store/<id>/repository with a sibling workspaces directory', async () => {
     await withLayout('phase2345-layout-', async lib => {
       const store = await open(lib);
