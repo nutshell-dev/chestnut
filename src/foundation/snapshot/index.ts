@@ -7,6 +7,8 @@ export { Snapshot } from './snapshot.js';
 export type {
   SnapshotCommitter,
   SnapshotCommitResult,
+  SnapshotEngineProvider,
+  SnapshotFailure,
   SnapshotIgnoreMigration,
   SnapshotIgnoreRefreshResult,
 } from './snapshot.js';

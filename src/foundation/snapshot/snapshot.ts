@@ -1,20 +1,18 @@
 /**
- * Snapshot - Git-based version control for agent directories
- *
- * Each agent directory has its own git repo:
- * - init: Idempotent git init with .gitignore
- * - commit: Auto-commit working tree changes
- *
- * Git failures are classified:
- * - Expected failures → Result.err (degraded, audit, don't block business logic)
- * - Unexpected failures → throw (bubble up for alerting)
+ * L2a Snapshot implemented exclusively on the L1 VersionEngine contract.
+ * Repository storage, ignore rules and degraded state live under snapshot/.
  */
-
 import * as path from 'path';
-import { formatErr } from "../node-utils/index.js";
-import { exec as defaultExec } from '../process-exec/index.js';
+import { formatErr } from '../node-utils/index.js';
 import { isFileNotFound, type FileSystem } from '../fs/index.js';
 import type { AuditLog } from '../audit/index.js';
+import {
+  inspectVersionStore,
+  openReadonlyVersionEngine,
+  openVersionEngine,
+  VersionEngineError,
+  type VersionEngine,
+} from '../version-engine/index.js';
 import {
   emitSnapshotCommitFailed,
   emitSnapshotCommitted,
@@ -22,28 +20,32 @@ import {
   emitSnapshotInitCleanupFailed,
   emitSnapshotInitFailed,
   emitSnapshotLegacySchemaMigrated,
-  emitSnapshotIgnoreMigrated,
   emitSnapshotIgnoreRefreshed,
   emitSnapshotIgnoreRefreshFailed,
-  emitSnapshotIgnoreRefreshSkipped,
   emitSnapshotPersistFailed,
   emitSnapshotRealpathFailed,
   emitSnapshotStateCorrupt,
   emitSnapshotSyncCleanFailed,
   emitSnapshotSyncRestoreFailed,
   emitSnapshotTryClearFailed,
+  observeSnapshotEngineDiagnostic,
 } from './audit-emit.js';
-import { observeGitStderr } from './git-diagnostics.js';
 import { assertSnapshotStateShape } from './invariants.js';
 import { auditSnapshotStateCrossSource } from './state-cross-source-audit.js';
-type Result<T, E> =
-  | { ok: true; value: T }
-  | { ok: false; error: E };
-import { classifyGitError, type ExpectedGitFailure, type GitExecError } from './git-errors.js';
 import { runSnapshotMaintenance } from './maintenance.js';
 import type { SnapshotMaintenanceOptions, SnapshotMaintenanceResult } from './maintenance-types.js';
 
-export type SnapshotCommitResult = Result<void, ExpectedGitFailure>;
+type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };
+
+/** Kept structurally compatible with the former public commit failure union. */
+export type SnapshotFailure =
+  | { kind: 'not_a_repo'; output: string; persistFailed?: boolean }
+  | { kind: 'nothing_to_commit'; output: string; persistFailed?: boolean }
+  | { kind: 'no_commits_yet'; output: string; persistFailed?: boolean }
+  | { kind: 'no_repo_handle'; output: string; persistFailed?: boolean }
+  | { kind: 'uncategorized'; exitCode: number; output: string; persistFailed?: boolean };
+
+export type SnapshotCommitResult = Result<void, SnapshotFailure>;
 
 export interface SnapshotIgnoreMigration {
   path: string;
@@ -53,72 +55,60 @@ export interface SnapshotIgnoreMigration {
 export type SnapshotIgnoreRefreshResult = Result<
   | { kind: 'updated' | 'unchanged'; addedPatterns: number; migratedFiles: SnapshotIgnoreMigration[] }
   | { kind: 'skipped'; reason: 'staged_changes'; stagedPaths: string[] },
-  ExpectedGitFailure
+  SnapshotFailure
 >;
 
 export interface SnapshotCommitter {
   commit(message: string): Promise<SnapshotCommitResult>;
 }
 
+export interface SnapshotEngineProvider {
+  readonly inspectVersionStore: typeof inspectVersionStore;
+  readonly openVersionEngine: typeof openVersionEngine;
+  readonly openReadonlyVersionEngine: typeof openReadonlyVersionEngine;
+}
 
-// Node.js child_process / exec 抛错时未声明的 dynamic property
-// 显式 Error & Partial<GitExecError> intersection 替 `(e as any)`、编译期可检 Partial 字段
-type NodeExecError = Error & Partial<GitExecError>;
-
+const DEFAULT_ENGINE_PROVIDER: SnapshotEngineProvider = Object.freeze({
+  inspectVersionStore,
+  openVersionEngine,
+  openReadonlyVersionEngine,
+});
 const DEFAULT_IGNORES = ['logs/', '*.tmp'];
+const SNAPSHOT_DIR = 'snapshot';
+const SNAPSHOT_STORE_DIR = path.join(SNAPSHOT_DIR, 'store');
+const SNAPSHOT_IGNORE_FILE = path.join(SNAPSHOT_DIR, 'ignore-patterns.json');
+const SNAPSHOT_STATE_FILE = path.join(SNAPSHOT_DIR, 'state.json');
+const SNAPSHOT_SELF_EXCLUDES = ['snapshot/', 'snapshot/**'] as const;
 
-/** Minimum interval between git commits (ms). Commits within this window are skipped. */
+/** Minimum interval between commits (ms). Commits within this window are skipped. */
 export const COMMIT_THROTTLE_MS = 30_000;
 
-type SnapshotState =
-  | { kind: 'ok' }
-  | { kind: 'degraded'; failures: number; degradedAt: number };
-
+type SnapshotState = { kind: 'ok' } | { kind: 'degraded'; failures: number; degradedAt: number };
 const INITIAL_STATE: SnapshotState = { kind: 'ok' };
 
-const STATE_FILE_REL = path.join('.git', '.snapshot-state.json');
-
 function onCommitFailure(state: SnapshotState, now: number): SnapshotState {
-  if (state.kind === 'ok') {
-    return { kind: 'degraded', failures: 1, degradedAt: now };
-  }
+  if (state.kind === 'ok') return { kind: 'degraded', failures: 1, degradedAt: now };
   return { ...state, failures: state.failures + 1 };
 }
 
-function onCommitSuccess(): SnapshotState {
-  return { kind: 'ok' };
-}
-
-// phase 699: 加 dir param、forensic dir col 显式传递、与同模块其他 emit 形态对齐
 function parseSnapshotState(raw: unknown, audit: AuditLog, dir: string): SnapshotState | undefined {
   if (typeof raw !== 'object' || raw === null) {
     emitSnapshotStateCorrupt(audit, { dir, reason: 'state_schema_invalid' });
     return undefined;
   }
-
-  // new tagged-union schema
   if ('kind' in raw) {
     const parsed = raw as { kind?: unknown; failures?: unknown; degradedAt?: unknown };
-    if (parsed.kind === 'ok') {
-      return { kind: 'ok' };
-    }
+    if (parsed.kind === 'ok') return { kind: 'ok' };
     if (parsed.kind === 'degraded') {
       const failures = Number(parsed.failures);
       const degradedAt = Number(parsed.degradedAt);
-      if (
-        Number.isFinite(failures) &&
-        Number.isInteger(failures) &&
-        failures >= 0 &&
-        Number.isFinite(degradedAt)
-      ) {
+      if (Number.isFinite(failures) && Number.isInteger(failures) && failures >= 0 && Number.isFinite(degradedAt)) {
         return { kind: 'degraded', failures, degradedAt };
       }
     }
     emitSnapshotStateCorrupt(audit, { dir, reason: 'state_schema_invalid' });
     return undefined;
   }
-
-  // legacy schema { consecutiveFailures: number; degradedAt?: number }
   if ('consecutiveFailures' in raw) {
     const legacy = raw as { consecutiveFailures?: unknown; degradedAt?: unknown };
     const failures = Number(legacy.consecutiveFailures);
@@ -132,136 +122,113 @@ function parseSnapshotState(raw: unknown, audit: AuditLog, dir: string): Snapsho
       degradedAt: Number.isFinite(degradedAt) ? degradedAt : undefined,
     });
     if (failures > 0) {
-      return {
-        kind: 'degraded',
-        failures,
-        degradedAt: Number.isFinite(degradedAt) ? degradedAt! : Date.now(),
-      };
+      return { kind: 'degraded', failures, degradedAt: Number.isFinite(degradedAt) ? degradedAt! : Date.now() };
     }
     return { kind: 'ok' };
   }
-
   emitSnapshotStateCorrupt(audit, { dir, reason: 'state_schema_invalid' });
   return undefined;
 }
 
 async function persistState(fs: FileSystem, dir: string, state: SnapshotState, audit?: AuditLog): Promise<boolean> {
   if (audit) {
-    // phase 275 Step A: shape invariant
     assertSnapshotStateShape(state, audit, dir);
-    // phase 275 Step B: state-internal cross-source (sync、不阻 path、不 throw)
     auditSnapshotStateCrossSource(state, audit, Date.now(), dir);
   }
-
   try {
-    await fs.writeAtomic(STATE_FILE_REL, JSON.stringify(state));
-    return true;
-  } catch (err) {
-    // phase 724: catch(err) 绑 err、emit reason=formatErr(err) 保留 err message forensic
-    // phase 851: 返回 false 让调用方感知持久化失败、避免状态被伪装为已可靠记录
+    const written = await fs.writeAtomic(SNAPSHOT_STATE_FILE, JSON.stringify(state));
+    if (written.kind === 'durable') return true;
     if (audit) {
-      emitSnapshotPersistFailed(audit, { dir, reason: formatErr(err) });
+      emitSnapshotPersistFailed(audit, { dir, reason: `${written.kind}: ${formatErr(written.error)}` });
     }
+    return false;
+  } catch (err) {
+    if (audit) emitSnapshotPersistFailed(audit, { dir, reason: formatErr(err) });
     return false;
   }
 }
 
 async function tryClearPersist(fs: FileSystem, dir: string, audit?: AuditLog): Promise<void> {
   try {
-    await fs.delete(STATE_FILE_REL);
-  } catch (e) {
-    // phase 1154 r+ derive: 双码 narrow via foundation helper (FileSystem 抽象层抛 FS_NOT_FOUND)
-    if (!isFileNotFound(e) && audit) {
-      // phase 725: 改 formatErr(e) 保 stack forensic、与同模块 L292/L408 形态对齐
-      emitSnapshotTryClearFailed(audit, { dir, reason: formatErr(e) });
-    }
-    // ENOENT expected; other errors don't affect function
-    // (next init will load + overwrite anyway)
+    await fs.delete(SNAPSHOT_STATE_FILE);
+  } catch (error) {
+    if (!isFileNotFound(error) && audit) emitSnapshotTryClearFailed(audit, { dir, reason: formatErr(error) });
   }
 }
 
-function toGitExecError(e: unknown): GitExecError {
-  if (e instanceof Error) {
-    const ne = e as NodeExecError;
-    return {
-      code: ne.code,
-      exitCode: ne.exitCode,
-      signal: ne.signal,
-      output: ne.output,
-      message: e.message,
-    };
-  }
-  return { message: String(e) };
+function expectedFailure(error: VersionEngineError): SnapshotFailure {
+  return { kind: 'uncategorized', exitCode: 1, output: `${error.kind}: ${error.message}` };
+}
+
+function resultFailure(kind: 'mismatch' | 'busy'): SnapshotFailure {
+  return { kind: 'uncategorized', exitCode: 1, output: `append_version_${kind}` };
+}
+
+function classifyOrThrow(rawErr: unknown): SnapshotFailure {
+  if (rawErr instanceof VersionEngineError) return expectedFailure(rawErr);
+  throw rawErr;
 }
 
 export class Snapshot implements SnapshotCommitter {
-  private dir: string;
-  private fs: FileSystem;
+  private readonly dir: string;
+  private readonly fs: FileSystem;
   private readonly audit: AuditLog;
   private readonly ignorePatterns: readonly string[];
   private readonly syncCleanupDirs?: readonly string[];
-  private execImpl: typeof defaultExec;
+  private readonly engineProvider: SnapshotEngineProvider;
+  private engine?: VersionEngine;
   private _lastCommitMs = 0;
   private state: SnapshotState = INITIAL_STATE;
-  private gitOperationTail: Promise<void> = Promise.resolve();
+  private operationTail: Promise<void> = Promise.resolve();
 
-  /**
-   * @param dir - snapshot 根目录绝对路径（必须等于 fs.baseDir、调用方装配责任）
-   * @param fs - FileSystem 实例、baseDir 必须等于 dir
-   * @param audit - 审计日志
-   * @param ignorePatterns - gitignore 模式
-   * @param syncCleanupDirs - commit 成功后清理的目录白名单
-   */
-  constructor(dir: string, fs: FileSystem, audit: AuditLog, ignorePatterns: readonly string[], syncCleanupDirs?: readonly string[], execImpl?: typeof defaultExec) {
+  constructor(
+    dir: string,
+    fs: FileSystem,
+    audit: AuditLog,
+    ignorePatterns: readonly string[],
+    syncCleanupDirs?: readonly string[],
+    engineProvider?: SnapshotEngineProvider,
+  ) {
     this.dir = dir;
     this.fs = fs;
     this.audit = audit;
     this.ignorePatterns = ignorePatterns;
     this.syncCleanupDirs = syncCleanupDirs;
-    this.execImpl = execImpl ?? defaultExec;
+    this.engineProvider = engineProvider ?? DEFAULT_ENGINE_PROVIDER;
   }
 
-  private buildGitignore(): string {
-    return [...this.ignorePatterns, ...DEFAULT_IGNORES].join('\n') + '\n';
-  }
-
-  private runGitExclusive<T>(operation: () => Promise<T>): Promise<T> {
-    const result = this.gitOperationTail.then(operation, operation);
-    this.gitOperationTail = result.then(() => undefined, () => undefined);
+  private runExclusive<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.operationTail.then(operation, operation);
+    this.operationTail = result.then(() => undefined, () => undefined);
     return result;
   }
 
-  private async git(
-    args: string[],
-    options?: { timeoutMs?: number; signal?: AbortSignal },
-  ): Promise<{ stdout: string; stderr: string }> {
-    const result = await this.execImpl('git', args, {
-      cwd: this.dir,
-      timeout: options?.timeoutMs,
-      signal: options?.signal,
-    });
-    // phase 1935 Step C: Git 协议只消费纯 stdout（combined output 混入 stderr 诊断）；
-    // 成功 stderr 统一观察一次——不污染解析、不静默丢弃。
-    observeGitStderr(this.audit, this.dir, result.stderr);
-    return { stdout: result.stdout.trim(), stderr: result.stderr?.trim() ?? '' };
+  private get storeDir(): string {
+    return path.join(this.dir, SNAPSHOT_STORE_DIR);
   }
 
-  /**
-   * 幂等 git init。
-   * - 预期失败 → Result.err + 清理 .git
-   * - 不可预期失败（磁盘满 / 权限）→ throw（冒泡给启动流程）
-   */
-  async init(): Promise<Result<void, ExpectedGitFailure>> {
-    // load persisted state (cross-reassemble continuity)
+  private openEngine(mode: 'existing' | 'create-if-absent'): Promise<VersionEngine> {
+    return this.engineProvider.openVersionEngine({
+      storeDir: this.storeDir,
+      fs: this.fs,
+      mode,
+      onDiagnostic: diagnostic => observeSnapshotEngineDiagnostic(this.audit, this.dir, diagnostic),
+    });
+  }
+
+  private async getEngine(): Promise<VersionEngine> {
+    this.engine ??= await this.openEngine('existing');
+    return this.engine;
+  }
+
+  private async loadPersistedState(): Promise<void> {
     try {
-      if (await this.fs.exists(STATE_FILE_REL)) {
-        const raw = await this.fs.read(STATE_FILE_REL);
-        const loaded: unknown = JSON.parse(raw);
-        const parsed = parseSnapshotState(loaded, this.audit, this.dir);
+      if (await this.fs.exists(SNAPSHOT_STATE_FILE)) {
+        const raw = await this.fs.read(SNAPSHOT_STATE_FILE);
+        const parsed = parseSnapshotState(JSON.parse(raw) as unknown, this.audit, this.dir);
         if (parsed !== undefined) {
           this.state = parsed;
           if (this.state.kind === 'degraded') {
-            // audit: restored prior failures from disk
             emitSnapshotCommitFailed(this.audit, {
               dir: this.dir,
               context: 'state_restored_from_disk',
@@ -270,307 +237,216 @@ export class Snapshot implements SnapshotCommitter {
           }
         }
       }
-    } catch (e) {
-      // phase 725: 改 formatErr(e) 保 stack forensic
-      emitSnapshotStateCorrupt(this.audit, { dir: this.dir, reason: formatErr(e) });
+    } catch (error) {
+      emitSnapshotStateCorrupt(this.audit, { dir: this.dir, reason: formatErr(error) });
     }
-    let shouldResetCounter = false;
-    if (await this.fs.exists('.git')) {
-      // Post-init integrity check: a repo is only ready if HEAD exists
-      // (git init + git commit completed). If init crashed between git init
-      // and git commit, .git exists but HEAD does not → commit() would fail.
-      let existingHead = '';
-      try {
-        existingHead = (await this.git(['rev-parse', 'HEAD'])).stdout;
-      } catch {
-        // silent: rev-parse failure means incomplete repo — handled by re-init below
-      }
-      if (existingHead) {
-        // Existing repositories absorb new owner patterns without overwriting local rules.
-        // Refresh errors stay outside the rev-parse catch: they must never trigger reinit/cleanup.
-        const refreshed = await this.refreshIgnorePatterns();
-        if (!refreshed.ok) return refreshed;
-        // idempotent: do NOT reset counter (preserve cross-reassemble failure history)
-        return { ok: true as const, value: undefined };
-      }
+  }
+
+  async init(): Promise<Result<void, SnapshotFailure>> {
+    return this.runExclusive(() => this.initLocked());
+  }
+
+  private async initLocked(): Promise<Result<void, SnapshotFailure>> {
+    await this.loadPersistedState();
+    let inspection;
+    try {
+      inspection = await this.engineProvider.inspectVersionStore({ storeDir: this.storeDir, fs: this.fs });
+    } catch (rawErr) {
+      const failure = classifyOrThrow(rawErr);
+      emitSnapshotInitFailed(this.audit, { dir: this.dir, kind: failure.kind });
+      return { ok: false, error: failure };
+    }
+
+    if (inspection.kind === 'incomplete' || inspection.kind === 'incompatible') {
+      const failure = expectedFailure(new VersionEngineError(
+        inspection.kind === 'incomplete' ? 'store_incomplete' : 'store_incompatible',
+        inspection.reason,
+        { stage: 'inspect' },
+      ));
       emitSnapshotInitFailed(this.audit, {
         dir: this.dir,
         context: 'incomplete_repo_reinit',
-      });
-    } else {
-      // brand-new repo: reset counter on successful init
-      shouldResetCounter = true;
-    }
-    try {
-      await this.fs.writeAtomic('.gitignore', this.buildGitignore());
-      await this.git(['init']);
-      await this.git(['config', 'user.name', 'chestnut']);
-      await this.git(['config', 'user.email', 'chestnut@local']);
-      await this.git(['add', '.']);
-      // phase 430 Step D (phase 429 Step C consistency): init commit 也加 '--'
-      // 与 line 328 user-message commit 一致、消除「hardcoded 'init' 无攻击面所以不
-      // 需 --」的不一致 (代码模式一致性优先于 cosmetic 区别)。
-      await this.git(['commit', '--allow-empty', '-m', 'init', '--']);
-      if (shouldResetCounter) {
-        this.state = onCommitSuccess();
-      }
-      return { ok: true as const, value: undefined };
-    } catch (rawErr) {
-      const failure = this.classifyOrThrow(rawErr);
-      await this.tryCleanupGit(failure);
-      emitSnapshotInitFailed(this.audit, {
-        dir: this.dir,
         kind: failure.kind,
       });
-      return { ok: false as const, error: failure };
+      return { ok: false, error: failure };
     }
-  }
 
-  /**
-   * Classify a raw git error. Returns the classified failure value if expected
-   * (Result.ok), else re-throws the original error (unexpected failures bubble
-   * to the startup flow). Shared by init() and commit() catch blocks.
-   */
-  private classifyOrThrow(rawErr: unknown): ExpectedGitFailure {
-    const classified = classifyGitError(toGitExecError(rawErr));
-    if (classified.ok) return classified.value;
-    throw rawErr;
-  }
+    if (inspection.kind === 'ready') {
+      try {
+        this.engine = await this.openEngine('existing');
+      } catch (rawErr) {
+        const failure = classifyOrThrow(rawErr);
+        emitSnapshotInitFailed(this.audit, { dir: this.dir, kind: failure.kind });
+        return { ok: false, error: failure };
+      }
+      const refreshed = await this.refreshIgnorePatternsLocked();
+      if (!refreshed.ok) return refreshed;
+      return { ok: true, value: undefined };
+    }
 
-  private async tryCleanupGit(_failure: ExpectedGitFailure): Promise<void> {
+    let created = false;
     try {
-      await this.fs.removeDir('.git');
-    } catch (cleanupErr) {
-      const reason = formatErr(cleanupErr);
-      emitSnapshotInitCleanupFailed(this.audit, {
-        dir: this.dir,
-        reason,
-      });
-      // best-effort cleanup / audit-only / 不 throw / mirror commit() syncDir cleanup / per phase 636
-      // init() Result API 契约保 / cleanup 失败不升级为 throw / failure 仍走 errResult 路径
+      await this.fs.ensureDir(SNAPSHOT_DIR);
+      const refreshed = await this.refreshIgnorePatternsLocked();
+      if (!refreshed.ok) return refreshed;
+      this.engine = await this.openEngine('create-if-absent');
+      created = true;
+      if (await this.engine.readLatest() === null) {
+        const tree = await this.engine.captureDirectory({
+          sourceDir: this.dir,
+          excludePatterns: await this.captureExcludePatterns(),
+        });
+        const appended = await this.engine.appendVersion({
+          expected: null,
+          tree,
+          summary: 'init',
+          metadata: null,
+        });
+        if (appended.kind !== 'applied') throw new VersionEngineError(
+          'engine_failure',
+          `Initial snapshot append returned ${appended.kind}`,
+          { stage: 'append_version' },
+        );
+      }
+      this.state = { kind: 'ok' };
+      return { ok: true, value: undefined };
+    } catch (rawErr) {
+      const failure = classifyOrThrow(rawErr);
+      if (created || inspection.kind === 'absent') await this.tryCleanupSnapshot();
+      emitSnapshotInitFailed(this.audit, { dir: this.dir, kind: failure.kind });
+      return { ok: false, error: failure };
     }
   }
 
-  /**
-   * 若无变更跳过；否则 add . && commit。
-   * - 预期失败 → Result.err（降级；连续 3 次触发 snapshot_degraded）
-   * - 不可预期失败 → throw
-   */
+  private async tryCleanupSnapshot(): Promise<void> {
+    try {
+      await this.fs.removeDir(SNAPSHOT_DIR);
+    } catch (cleanupErr) {
+      emitSnapshotInitCleanupFailed(this.audit, { dir: this.dir, reason: formatErr(cleanupErr) });
+    }
+  }
+
+  private async readIgnorePatterns(): Promise<string[]> {
+    try {
+      const parsed = JSON.parse(await this.fs.read(SNAPSHOT_IGNORE_FILE)) as unknown;
+      if (!Array.isArray(parsed) || parsed.some(pattern => typeof pattern !== 'string')) {
+        throw new Error('Snapshot ignore-patterns.json must contain a string array');
+      }
+      return parsed as string[];
+    } catch (error) {
+      if (isFileNotFound(error)) return [];
+      throw error;
+    }
+  }
+
+  private async captureExcludePatterns(): Promise<readonly string[]> {
+    const persisted = await this.readIgnorePatterns();
+    return [...persisted, ...this.ignorePatterns, ...DEFAULT_IGNORES, ...SNAPSHOT_SELF_EXCLUDES];
+  }
+
   async refreshIgnorePatterns(): Promise<SnapshotIgnoreRefreshResult> {
-    return this.runGitExclusive(() => this.refreshIgnorePatternsLocked());
+    return this.runExclusive(() => this.refreshIgnorePatternsLocked());
   }
 
   private async refreshIgnorePatternsLocked(): Promise<SnapshotIgnoreRefreshResult> {
-    const desired = [...this.ignorePatterns, ...DEFAULT_IGNORES];
-    let current = '';
+    let current: string[];
     try {
-      current = await this.fs.read('.gitignore');
+      current = await this.readIgnorePatterns();
     } catch (error) {
-      if (!isFileNotFound(error)) {
-        emitSnapshotIgnoreRefreshFailed(this.audit, {
-          dir: this.dir,
-          stage: 'read_ignore',
-          reason: formatErr(error),
-        });
-        throw error;
-      }
+      emitSnapshotIgnoreRefreshFailed(this.audit, { dir: this.dir, stage: 'read_ignore', reason: formatErr(error) });
+      throw error;
     }
-
-    const existing = new Set(current.split(/\r?\n/).map(line => line.trim()));
-    const missing = desired.filter(pattern => !existing.has(pattern));
-    let trackedPaths: string[];
-    try {
-      const tracked = await this.git(['ls-files', '-z', '--', ...desired]);
-      trackedPaths = tracked.stdout.split('\0').filter(Boolean);
-    } catch (rawErr) {
-      const failure = this.classifyOrThrow(rawErr);
-      emitSnapshotIgnoreRefreshFailed(this.audit, {
-        dir: this.dir,
-        stage: 'list_tracked',
-        reason: failure.output,
-      });
-      return { ok: false, error: failure };
-    }
-
-    if (missing.length === 0 && trackedPaths.length === 0) {
+    const existing = new Set(current);
+    const missing = [...this.ignorePatterns, ...DEFAULT_IGNORES].filter(pattern => !existing.has(pattern));
+    if (missing.length === 0) {
       return { ok: true, value: { kind: 'unchanged', addedPatterns: 0, migratedFiles: [] } };
     }
-
-    let stagedPaths: string[];
     try {
-      const staged = await this.git(['diff', '--cached', '--name-only', '-z']);
-      stagedPaths = staged.stdout.split('\0').filter(Boolean);
-    } catch (rawErr) {
-      const failure = this.classifyOrThrow(rawErr);
-      emitSnapshotIgnoreRefreshFailed(this.audit, {
-        dir: this.dir,
-        stage: 'check_staged',
-        reason: failure.output,
-      });
-      return { ok: false, error: failure };
-    }
-    if (stagedPaths.length > 0) {
-      emitSnapshotIgnoreRefreshSkipped(this.audit, {
-        dir: this.dir,
-        reason: 'staged_changes',
-        paths: stagedPaths,
-      });
-      return {
-        ok: true,
-        value: { kind: 'skipped', reason: 'staged_changes', stagedPaths },
-      };
-    }
-
-    const migratedFiles: SnapshotIgnoreMigration[] = [];
-    for (const trackedPath of trackedPaths) {
-      try {
-        migratedFiles.push({ path: trackedPath, bytes: (await this.fs.stat(trackedPath)).size });
-      } catch (error) {
-        if (isFileNotFound(error)) migratedFiles.push({ path: trackedPath, bytes: null });
-        else {
-          emitSnapshotIgnoreRefreshFailed(this.audit, {
-            dir: this.dir,
-            stage: 'stat',
-            reason: `${trackedPath}: ${formatErr(error)}`,
-          });
-          throw error;
-        }
+      const written = await this.fs.writeAtomic(
+        SNAPSHOT_IGNORE_FILE,
+        `${JSON.stringify([...current, ...missing], null, 2)}\n`,
+      );
+      if (written.kind !== 'durable') {
+        throw new Error(`Ignore pattern durability was ${written.kind}: ${formatErr(written.error)}`);
       }
+    } catch (error) {
+      emitSnapshotIgnoreRefreshFailed(this.audit, { dir: this.dir, stage: 'write_ignore', reason: formatErr(error) });
+      throw error;
     }
-
-    if (missing.length > 0) {
-      const prefix = current.length > 0 && !current.endsWith('\n') ? `${current}\n` : current;
-      try {
-        await this.fs.writeAtomic('.gitignore', `${prefix}${missing.join('\n')}\n`);
-      } catch (error) {
-        emitSnapshotIgnoreRefreshFailed(this.audit, {
-          dir: this.dir,
-          stage: 'write_ignore',
-          reason: formatErr(error),
-        });
-        throw error;
-      }
-      emitSnapshotIgnoreRefreshed(this.audit, { dir: this.dir, addedPatterns: missing.length });
-    }
-
-    if (trackedPaths.length > 0) {
-      try {
-        await this.git(['rm', '--cached', '--', ...trackedPaths]);
-      } catch (rawErr) {
-        const failure = this.classifyOrThrow(rawErr);
-        emitSnapshotIgnoreRefreshFailed(this.audit, {
-          dir: this.dir,
-          stage: 'untrack',
-          reason: failure.output,
-        });
-        return { ok: false, error: failure };
-      }
-      for (const migration of migratedFiles) {
-        emitSnapshotIgnoreMigrated(this.audit, { dir: this.dir, ...migration });
-      }
-    }
-
-    return {
-      ok: true,
-      value: { kind: 'updated', addedPatterns: missing.length, migratedFiles },
-    };
+    emitSnapshotIgnoreRefreshed(this.audit, { dir: this.dir, addedPatterns: missing.length });
+    return { ok: true, value: { kind: 'updated', addedPatterns: missing.length, migratedFiles: [] } };
   }
 
   async maintain(options: SnapshotMaintenanceOptions = {}): Promise<SnapshotMaintenanceResult> {
-    return this.runGitExclusive(() => runSnapshotMaintenance({
+    return this.runExclusive(async () => runSnapshotMaintenance({
       dir: this.dir,
       audit: this.audit,
       fs: this.fs,
-      git: (args, gitOptions) => this.git(args, gitOptions),
+      engine: await this.getEngine(),
     }, options));
   }
 
   async commit(message: string): Promise<SnapshotCommitResult> {
-    return this.runGitExclusive(() => this.commitLocked(message));
+    return this.runExclusive(() => this.commitLocked(message));
   }
 
   private async commitLocked(message: string): Promise<SnapshotCommitResult> {
-    // Throttle: skip commits within COMMIT_THROTTLE_MS (phase 1051)
     const now = Date.now();
-    if (now - this._lastCommitMs < COMMIT_THROTTLE_MS) {
-      // throttle skip = 无 git 操作证据，degraded 状态保持（仅真实 git 成功才重置）
-      return { ok: true as const, value: undefined };
-    }
-
+    if (now - this._lastCommitMs < COMMIT_THROTTLE_MS) return { ok: true, value: undefined };
     try {
-      const status = await this.git(['status', '--porcelain']);
-      // phase 1935 Step C: status stderr 已由 git() 经 observeGitStderr 观察一次，
-      // 此处不再重复发事件（STATUS_STDERR 名称/catalog 保留供历史查询）。
-      if (!status.stdout) {
-        this.state = onCommitSuccess();
-        await tryClearPersist(this.fs, this.dir, this.audit);
-        return { ok: true as const, value: undefined };
-      }
-      await this.git(['add', '.']);
-      // phase 429 Step C (review low defensive): -- 声明 end-of-options、message 含
-      // '-' 开头时 git parser 绝不会 mis-treat (defense in depth、当前 -m 已消费 message)
-      await this.git(['commit', '-m', message, '--']);
-      this._lastCommitMs = Date.now();
-      this.state = onCommitSuccess();
-      await tryClearPersist(this.fs, this.dir, this.audit);
-      emitSnapshotCommitted(this.audit, {
-        dir: this.dir,
-        message: this.audit.message(message),
+      const engine = await this.getEngine();
+      const capturedTree = await engine.captureDirectory({
+        sourceDir: this.dir,
+        excludePatterns: await this.captureExcludePatterns(),
       });
-
-      // whitelist cleanup of specified sync scratch subdirs on commit success (§P1 SRP 抽出)
+      const latest = await engine.readLatest();
+      if (latest !== null && latest.tree === capturedTree) {
+        this.state = { kind: 'ok' };
+        await tryClearPersist(this.fs, this.dir, this.audit);
+        return { ok: true, value: undefined };
+      }
+      const appended = await engine.appendVersion({
+        expected: latest?.id ?? null,
+        tree: capturedTree,
+        summary: message,
+        metadata: null,
+      });
+      if (appended.kind !== 'applied') return this.recordCommitFailure(resultFailure(appended.kind));
+      this._lastCommitMs = Date.now();
+      this.state = { kind: 'ok' };
+      await tryClearPersist(this.fs, this.dir, this.audit);
+      emitSnapshotCommitted(this.audit, { dir: this.dir, message: this.audit.message(message) });
       await this.cleanupSyncDirs();
-
-      return { ok: true as const, value: undefined };
+      return { ok: true, value: undefined };
     } catch (rawErr) {
-      const failure = this.classifyOrThrow(rawErr);
-      this.state = onCommitFailure(this.state, Date.now());
-      const persisted = await persistState(this.fs, this.dir, this.state, this.audit);
-      const consecutive = this.state.kind === 'degraded' ? this.state.failures : 0;
+      return this.recordCommitFailure(classifyOrThrow(rawErr));
+    }
+  }
+
+  private async recordCommitFailure(failure: SnapshotFailure): Promise<SnapshotCommitResult> {
+    this.state = onCommitFailure(this.state, Date.now());
+    const persisted = await persistState(this.fs, this.dir, this.state, this.audit);
+    const consecutive = this.state.kind === 'degraded' ? this.state.failures : 0;
+    emitSnapshotCommitFailed(this.audit, { dir: this.dir, kind: failure.kind, consecutive });
+    if (!persisted) {
       emitSnapshotCommitFailed(this.audit, {
         dir: this.dir,
         kind: failure.kind,
         consecutive,
+        context: 'persist_failed',
       });
-      if (!persisted) {
-        // phase 851: git commit 已失败、状态持久化也失败 — 双失败独立 audit、不伪装状态已可靠记录
-        emitSnapshotCommitFailed(this.audit, {
-          dir: this.dir,
-          kind: failure.kind,
-          consecutive,
-          context: 'persist_failed',
-        });
-      }
-      if (this.state.kind === 'degraded' && this.state.failures === 3) {
-        emitSnapshotDegraded(this.audit, {
-          dir: this.dir,
-          consecutive: this.state.failures,
-        });
-      }
-      return { ok: false as const, error: { ...failure, persistFailed: !persisted } };
     }
+    if (this.state.kind === 'degraded' && this.state.failures === 3) {
+      emitSnapshotDegraded(this.audit, { dir: this.dir, consecutive: this.state.failures });
+    }
+    return { ok: false, error: { ...failure, persistFailed: !persisted } };
   }
 
-  /**
-   * Whitelist cleanup of specified sync scratch subdirs after a successful commit.
-   *
-   * 行为：
-   * - 仅 best-effort、cleanup 失败不破坏 commit 已成功的状态
-   * - 深度优先排序、内容逐条删除、重建空目录
-   * - path escape check：cleanupDir 必须在 this.dir 范围内
-   * - realpath resolve 后比对绝对路径（防 symlink 逃逸）
-   * - cleanup 异常路径仅 audit、不抛
-   *
-   * 抽出动机：commit() SRP 治本（snapshot-auditor §P1）— git commit 主流程
-   * 与目录清理副作用分离。
-   */
+  /** Whitelist cleanup of sync scratch subdirs after a successful commit. */
   private async cleanupSyncDirs(): Promise<void> {
     if (!this.syncCleanupDirs || this.syncCleanupDirs.length === 0) return;
-
-    // (turn-scoped lifecycle / 应然 §A.7 / phase772: 从整 syncDir 清改白名单)
-    // H.2 α-sort-by-depth: deepest first to avoid nested wipe (phase 998)
     const sortedCleanupDirs = [...this.syncCleanupDirs].sort(
-      (a, b) => b.split(path.sep).length - a.split(path.sep).length
+      (a, b) => b.split(path.sep).length - a.split(path.sep).length,
     );
     for (const cleanupDir of sortedCleanupDirs) {
       const relDir = path.relative(this.dir, cleanupDir);
@@ -582,8 +458,6 @@ export class Snapshot implements SnapshotCommitter {
         });
         continue;
       }
-
-      // H.3 α-realpath-resolve: verify resolved path is within this.dir (phase 998)
       let resolved: string;
       try {
         resolved = await this.fs.realpath(cleanupDir);
@@ -596,13 +470,12 @@ export class Snapshot implements SnapshotCommitter {
         });
         continue;
       }
-      // Resolve this.dir as well to align with resolved (e.g. macOS /var -> /private/var)
       let resolvedDir: string;
       try {
         resolvedDir = await this.fs.realpath(this.dir);
-      } catch (e) {
-        emitSnapshotRealpathFailed(this.audit, { dir: this.dir, reason: formatErr(e) });
-        continue; // skip this cleanupDir instead of falling back to literal path
+      } catch (error) {
+        emitSnapshotRealpathFailed(this.audit, { dir: this.dir, reason: formatErr(error) });
+        continue;
       }
       const relResolved = path.relative(resolvedDir, resolved);
       if (relResolved === '' || relResolved.startsWith('..') || path.isAbsolute(relResolved)) {
@@ -614,56 +487,38 @@ export class Snapshot implements SnapshotCommitter {
         });
         continue;
       }
-
       try {
-        // H.1 α-content-only-clear: preserve dir invariant to avoid ENOENT race window
-        // with concurrent task writer (phase 998). Replaces removeDir+ensureDir.
         const entries = await this.fs.list(relDir, { includeDirs: true });
         for (const entry of entries) {
           const entryPath = path.join(relDir, entry.name);
-          if (entry.isDirectory) {
-            await this.fs.removeDir(entryPath);
-          } else {
-            await this.fs.delete(entryPath);
-          }
+          if (entry.isDirectory) await this.fs.removeDir(entryPath);
+          else await this.fs.delete(entryPath);
         }
-      } catch (e) {
-        // phase 815 P1.33: content clear 非原子。clear 成功部分 + ensureDir fail（disk full
-        // / permission / IO）→ dir 可能未完全清空 / 后续 turn 写 audit/stream 潜在 crash。
-        // best-effort 重建 + audit / 失败也只 audit 不抛（mirror init() cleanup 既有 pattern）
+      } catch (error) {
         try {
           await this.fs.ensureDir(relDir);
         } catch (restoreErr) {
-          // phase 892: 双 fail 独立 event 区分 outer SYNC_CLEAN_FAILED / mirror init() INIT_CLEANUP_FAILED 模板
           emitSnapshotSyncRestoreFailed(this.audit, {
             dir: cleanupDir,
             restoreReason: formatErr(restoreErr),
           });
         }
-        emitSnapshotSyncCleanFailed(this.audit, {
-          dir: cleanupDir,
-          reason: formatErr(e),
-        });
+        emitSnapshotSyncCleanFailed(this.audit, { dir: cleanupDir, reason: formatErr(error) });
       }
     }
   }
 }
 
-
-/**
- * phase 1445 Step D（裁定②）：init 内化进工厂 —— 构造后工厂内 await init()，
- * 预期失败（Result.err）转为 throw（message 带 `Snapshot.init failed` 标记、cause 保留
- * ExpectedGitFailure）；不可预期失败由 init 内部原样冒泡。调用方一律 await。
- */
+/** Create and initialize a Snapshot; expected initialization failures retain their structured cause. */
 export async function createSnapshot(
   dir: string,
   fs: FileSystem,
   audit: AuditLog,
   ignorePatterns: readonly string[],
   syncCleanupDirs?: readonly string[],
-  execImpl?: typeof defaultExec,
+  engineProvider?: SnapshotEngineProvider,
 ): Promise<Snapshot> {
-  const snapshot = new Snapshot(dir, fs, audit, ignorePatterns, syncCleanupDirs, execImpl);
+  const snapshot = new Snapshot(dir, fs, audit, ignorePatterns, syncCleanupDirs, engineProvider);
   const initResult = await snapshot.init();
   if (!initResult.ok) {
     throw new Error(`Snapshot.init failed: ${initResult.error.kind}`, { cause: initResult.error });

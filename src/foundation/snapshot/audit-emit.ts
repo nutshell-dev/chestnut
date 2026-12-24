@@ -1,4 +1,6 @@
 import type { AuditLog } from '../audit/index.js';
+import { formatErr } from '../node-utils/index.js';
+import type { VersionEngineDiagnostic } from '../version-engine/index.js';
 import { SNAPSHOT_AUDIT_EVENTS } from './audit-events.js';
 
 // === INIT_FAILED ===
@@ -91,12 +93,32 @@ export function emitSnapshotStatusStderr(audit: AuditLog, opts: {
 
 // === GIT_STDERR (phase 1935 Step C) ===
 // 成功 Git 调用的 stderr 诊断（仅 dir/stderr；不写 argv/stdin/env，避免内容扩散）。
-// stderr 入参须已过 audit.message 编码（调用方责任，见 git-diagnostics.ts）。
+// stderr 入参须已过 audit.message 编码（调用方责任，见 observeSnapshotEngineDiagnostic）。
 export function emitSnapshotGitStderr(audit: AuditLog, opts: {
   dir: string;
   stderr: string;
 }): void {
   audit.write(SNAPSHOT_AUDIT_EVENTS.GIT_STDERR, `dir=${opts.dir}`, `stderr=${opts.stderr}`);
+}
+
+/** Route L1 diagnostics through the established Snapshot diagnostic event and payload. */
+export function observeSnapshotEngineDiagnostic(
+  audit: AuditLog,
+  dir: string,
+  diagnostic: VersionEngineDiagnostic,
+): void {
+  const stderr = `[${diagnostic.stage}] ${diagnostic.message}`;
+  try {
+    emitSnapshotGitStderr(audit, { dir, stderr: audit.message(stderr) });
+  } catch (err) {
+    try {
+      process.stderr.write(
+        JSON.stringify({ type: 'snapshot_git_stderr_audit_failed', dir, stderr, error: formatErr(err) }) + '\n',
+      );
+    } catch {
+      // Best-effort diagnostics never overturn a completed VersionEngine operation.
+    }
+  }
 }
 
 // === PERSIST_FAILED ===
