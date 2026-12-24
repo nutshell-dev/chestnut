@@ -55,40 +55,40 @@ describe('ProcessExec exec', () => {
 
   // ── basic execution ─────────────────────────────────────────────────────
 
-  it.concurrent('should execute command with args', async () => {
+  it('should execute command with args', async () => {
     const result = await exec('echo', ['hello', 'world'], { cwd: workDir });
     expect(result.exitCode).toBe(0);
     expect(result.output.trim()).toBe('hello world');
   });
 
-  it.concurrent('should return empty output on success', async () => {
+  it('should return empty output on success', async () => {
     const result = await exec('echo', ['ok'], { cwd: workDir });
     expect(result.output.trim()).toBe('ok');
   });
 
   // ── args are verbatim (no shell interpretation) ─────────────────────────
 
-  it.concurrent('should pass args with spaces without shell splitting', async () => {
+  it('should pass args with spaces without shell splitting', async () => {
     // With shell: echo "hello world" → hello world
     // Without shell: args=['hello world'] → single arg passed to echo
     const result = await exec('echo', ['hello world'], { cwd: workDir });
     expect(result.output.trim()).toBe('hello world');
   });
 
-  it.concurrent('should pass args with special chars verbatim', async () => {
+  it('should pass args with special chars verbatim', async () => {
     const result = await exec('echo', ['$', 'HOME', '|', 'grep'], { cwd: workDir });
     // No shell expansion: $ stays literal, | stays literal
     expect(result.output.trim()).toBe('$ HOME | grep');
   });
 
-  it.concurrent('should pass args with single quotes verbatim', async () => {
+  it('should pass args with single quotes verbatim', async () => {
     const result = await exec('echo', ["it's a test"], { cwd: workDir });
     expect(result.output.trim()).toBe("it's a test");
   });
 
   // ── contrast with exec (shell) ──────────────────────────────────────────
 
-  it.concurrent('exec does not expand $VAR, sh -c does', async () => {
+  it('exec does not expand $VAR, sh -c does', async () => {
     const direct = await exec('echo', ['$HOME'], { cwd: workDir });
     expect(direct.output.trim()).toBe('$HOME');
 
@@ -98,7 +98,7 @@ describe('ProcessExec exec', () => {
 
   // ── error paths ─────────────────────────────────────────────────────────
 
-  it.concurrent('should throw ProcessExecError on non-existent command', async () => {
+  it('should throw ProcessExecError on non-existent command', async () => {
     try {
       await exec('nonexistent_command_xyz_12345', [], { cwd: workDir });
       expect.fail('should have thrown');
@@ -112,7 +112,7 @@ describe('ProcessExec exec', () => {
     }
   });
 
-  it.concurrent('should throw ProcessExecError on non-zero exit code', async () => {
+  it('should throw ProcessExecError on non-zero exit code', async () => {
     try {
       await exec('node', ['-e', 'process.exit(42)'], { cwd: workDir });
       expect.fail('should have thrown');
@@ -125,7 +125,7 @@ describe('ProcessExec exec', () => {
     }
   });
 
-  it.concurrent('should capture output on non-zero exit', async () => {
+  it('should capture output on non-zero exit', async () => {
     try {
       await exec('node', ['-e', `
         process.stdout.write('out data');
@@ -139,7 +139,7 @@ describe('ProcessExec exec', () => {
     }
   });
 
-  it.concurrent('should throw ProcessExecError on timeout', async () => {
+  it('should throw ProcessExecError on timeout', async () => {
     // phase 1394: __testMinTimeoutMs/__testSigkillGraceMs 绕过 1000ms 硬常量 / 把单 test
     // wall 从 ~2s 降到 ~0.3s。行为契约 (throws ProcessExecError + killed=true) 不变。
     try {
@@ -156,7 +156,7 @@ describe('ProcessExec exec', () => {
     }
   });
 
-  it.concurrent('should throw ProcessExecError when signal is already aborted', async () => {
+  it('should throw ProcessExecError when signal is already aborted', async () => {
     const controller = new AbortController();
     controller.abort();
 
@@ -180,7 +180,7 @@ describe('ProcessExec exec', () => {
 
   // ── interleaved stdout+stderr ordering ───────────────────────────────────
 
-  it.concurrent('should merge stdout and stderr into single output', async () => {
+  it('should merge stdout and stderr into single output', async () => {
     const result = await exec('sh', ['-c', 'echo a; echo b >&2; echo c'], { cwd: workDir });
     expect(result.exitCode).toBe(0);
     expect(result.output).toContain('a\n');
@@ -190,7 +190,7 @@ describe('ProcessExec exec', () => {
 
   // ── timeout clamping shared with exec ────────────────────────────────────
 
-  it.concurrent('should clamp timeout to MIN (1000ms)', async () => {
+  it('should clamp timeout to MIN (1000ms)', async () => {
     // Requesting 10ms timeout should be clamped to 1000ms minimum
     // A 100ms sleep should succeed under the clamped timeout
     const result = await exec('node', ['-e', `setTimeout(() => {}, ${SUBPROC_SHORT_SLEEP_MS})`], {
@@ -202,7 +202,7 @@ describe('ProcessExec exec', () => {
 
   // ── PATH augmentation shared with exec ───────────────────────────────────
 
-  it.concurrent('should include node bin dir in PATH', async () => {
+  it('should include node bin dir in PATH', async () => {
     const result = await exec('node', ['-e', 'console.log(process.env.PATH)'], {
       cwd: workDir,
     });
@@ -212,7 +212,7 @@ describe('ProcessExec exec', () => {
 
   // ── timeout precedence over exit code ───────────────────────────────────
 
-  it.concurrent('rejects on timeout even when process exits with code 0', async () => {
+  it('rejects on timeout even when process exits with code 0', async () => {
     // Observe READY before terminating so the SIGTERM trap is guaranteed installed,
     // then verify both exitCode=0 and handler output to rule out a false pass.
     const script = [
@@ -241,7 +241,7 @@ describe('ProcessExec exec', () => {
 
   // ── maxBuffer single-chunk truncation ───────────────────────────────────
 
-  it.concurrent('truncates output that exceeds maxBuffer', async () => {
+  it('truncates output that exceeds maxBuffer', async () => {
     // Guard budget only; maxBuffer truncation should settle first.
     const maxBuffer = 100;
     // Output a large first chunk (> stream highWaterMark) so it backpressures,
@@ -265,7 +265,7 @@ describe('ProcessExec exec', () => {
 
   // ── SIGKILL escalation ──────────────────────────────────────────────────
 
-  it.concurrent('should escalate to SIGKILL when process traps SIGTERM', async () => {
+  it('should escalate to SIGKILL when process traps SIGTERM', async () => {
     // A fixed parent timeout cannot prove that Node has installed the trap.
     // Observe READY first, then drive the same typed timeout termination path.
     const handle = execWithHandle(
@@ -290,7 +290,7 @@ describe('ProcessExec exec', () => {
   // ── env control ─────────────────────────────────────────────────────────
 
   describe('env control', () => {
-    it.concurrent('should combine the host allowlist with caller-authorized env', async () => {
+    it('should combine the host allowlist with caller-authorized env', async () => {
       const result = await exec('node', ['-e', 'console.log(JSON.stringify(Object.keys(process.env)))'], {
         cwd: workDir,
         env: { MY_VAR: 'hello' },
@@ -301,7 +301,7 @@ describe('ProcessExec exec', () => {
       if (process.env.HOME !== undefined) expect(keys).toContain('HOME');
     });
 
-    it.concurrent('should inherit allowlisted process.env values when env not provided', async () => {
+    it('should inherit allowlisted process.env values when env not provided', async () => {
       const result = await exec('node', ['-e', 'console.log(!!process.env.HOME)'], {
         cwd: workDir,
       });
@@ -311,7 +311,7 @@ describe('ProcessExec exec', () => {
 
   // ── settled guard ───────────────────────────────────────────────────────
 
-  it.concurrent('should reject exactly once on spawn error', async () => {
+  it('should reject exactly once on spawn error', async () => {
     // Non-existent command triggers error event
     // With settled guard, only one rejection should occur
     let rejectCount = 0;
@@ -336,7 +336,7 @@ describe('phase 1269 Step B: exec group descendant cleanup', () => {
   // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
   const workDir = tmpdir();
 
-  it.concurrent('timeout kills shell AND same-group descendant (反向 1: pipe 不得等 30s)', async () => {
+  it('timeout kills shell AND same-group descendant (反向 1: pipe 不得等 30s)', async () => {
     // sh is group leader; `sleep 30` is a same-group descendant holding no
     // extra pipes but keeping the shell (and its pipes) alive via `wait`.
     const started = Date.now();
@@ -360,7 +360,7 @@ describe('phase 1269 Step B: exec group descendant cleanup', () => {
     expect(isAlive(sleepPid!)).toBe(false);
   });
 
-  it.concurrent('escalates to SIGKILL for the whole group when leader traps TERM (反向 2)', async () => {
+  it('escalates to SIGKILL for the whole group when leader traps TERM (反向 2)', async () => {
     // Leader node traps SIGTERM and keeps running; its sleep child dies on
     // TERM but the leader survives → group still alive → KILL escalation.
     const script = `
@@ -394,10 +394,10 @@ describe('phase 1269 Step B: exec group descendant cleanup', () => {
 });
 
 describe('kill', () => {
-  it.concurrent('silently ignores ESRCH (already gone)', () => {
+  it('silently ignores ESRCH (already gone)', () => {
     expect(() => kill(DEAD_PID, 'TERM')).not.toThrow();
   });
-  it.concurrent('sends SIGTERM to live process', async () => {
+  it('sends SIGTERM to live process', async () => {
     // Keep the child alive until the test sends SIGTERM.
     const KILL_TEST_SLEEP_SECONDS = 10;
     const child = spawn('sleep', [String(KILL_TEST_SLEEP_SECONDS)]);
@@ -412,10 +412,10 @@ describe('kill', () => {
 });
 
 describe('isAlive', () => {
-  it.concurrent('returns true for self', () => {
+  it('returns true for self', () => {
     expect(isAlive(process.pid)).toBe(true);
   });
-  it.concurrent('returns false for nonexistent pid', () => {
+  it('returns false for nonexistent pid', () => {
     expect(isAlive(DEAD_PID)).toBe(false);
   });
 });
@@ -445,7 +445,7 @@ describe('phase 1269 Step C: exec abort convergence', () => {
   // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
   const workDir = tmpdir();
 
-  it.concurrent('mid-flight abort terminates the group and rejects with trigger=abort facts', async () => {
+  it('mid-flight abort terminates the group and rejects with trigger=abort facts', async () => {
     const controller = new AbortController();
     const started = Date.now();
     let leaderPid: number | undefined;
@@ -473,7 +473,7 @@ describe('phase 1269 Step C: exec abort convergence', () => {
     expect(isAlive(sleepPid!)).toBe(false);
   });
 
-  it.concurrent('abort on SIGTERM-ignoring process must not settle before KILL/liveness conclusion (反向 1)', async () => {
+  it('abort on SIGTERM-ignoring process must not settle before KILL/liveness conclusion (反向 1)', async () => {
     const controller = new AbortController();
     const GRACE_MS = 300;
     const handle = execWithHandle(
@@ -501,7 +501,7 @@ describe('phase 1269 Step C: exec abort convergence', () => {
     // also includes OS scheduling and is not part of this contract.
   });
 
-  it.concurrent('abort and timeout racing do not produce a second TERM sequence nor rewrite the first trigger (反向 2)', async () => {
+  it('abort and timeout racing do not produce a second TERM sequence nor rewrite the first trigger (反向 2)', async () => {
     const killSpy = vi.spyOn(process, 'kill');
     try {
       for (const first of ['timeout', 'abort'] as const) {

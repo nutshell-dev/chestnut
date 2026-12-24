@@ -192,7 +192,7 @@ describe.sequential('tokenizer distribution demand loading', () => {
     markIntactAssetsFinished = resolve;
   });
 
-  describe.concurrent('intact distribution assets', () => {
+  describe('intact distribution assets', () => {
     afterAll(() => {
       markIntactAssetsFinished();
     });
@@ -238,7 +238,7 @@ describe.sequential('tokenizer distribution demand loading', () => {
     });
   });
 
-  describe.concurrent('private missing and malformed assets', () => {
+  describe('private missing and malformed assets', () => {
     beforeAll(async () => {
       // Vitest may start a later concurrent suite before an earlier one has drained.
       // Do not damage the shared copy until every intact-asset child has exited.

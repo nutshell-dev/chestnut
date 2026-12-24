@@ -130,7 +130,7 @@ describe('resolved Vitest project worker caps', () => {
     defaultPromise = observe({ name: 'default' });
   });
 
-  describe.concurrent('independent probes', () => {
+  describe('independent probes', () => {
     for (const workerCase of CASES) {
       it(workerCase.name, async context => {
         const observation = await observe(workerCase, context);

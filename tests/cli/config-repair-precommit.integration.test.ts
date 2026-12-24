@@ -56,7 +56,7 @@ async function runRepair(
   );
 }
 
-describe.concurrent('real CLI repair precommit failures', () => {
+describe('real CLI repair precommit failures', () => {
   it('missing primary ref followed by retry and cancel preserves raw and performs no HTTP request', async context => {
     await withServer(async server => {
       const workspace = createConfigRepairWorkspace(server.baseUrl);

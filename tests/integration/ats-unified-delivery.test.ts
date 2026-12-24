@@ -112,7 +112,7 @@ describe('Phase 2296 Step L: real new-process ATS delivery recovery', () => {
     return { result, payload: JSON.parse(line) as Record<string, any> };
   }
 
-  describe.concurrent('independent worker restart windows', () => {
+  describe('independent worker restart windows', () => {
     it('records before move survive a crash; a fresh process moves once; delivery retries only the missing ack', async () => {
       await withWorkerFixture(true, async ({ root, claw, taskId, jobDir, probe }) => {
     const task = toolTask(taskId);

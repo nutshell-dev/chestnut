@@ -36,7 +36,7 @@ function runInteractiveCli(
   return runConfigRepairSession(workspace, args, answers, signal, withKey);
 }
 
-describe.concurrent('real CLI missing-credential repair chain', () => {
+describe('real CLI missing-credential repair chain', () => {
   it('start fails before supervision, real Commander repair preserves the slot, and full raw/resolved reads recover', async context => {
     await withServer(async server => {
       const workspace = createConfigRepairWorkspace(server.baseUrl);

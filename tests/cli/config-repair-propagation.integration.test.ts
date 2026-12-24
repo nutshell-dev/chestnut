@@ -151,7 +151,7 @@ async function stopMotionAndConfirm(
   else expect(fs.existsSync(activeDaemonPidFile(workspace))).toBe(false);
 }
 
-describe.concurrent('real CLI repair save notify and Motion application', () => {
+describe('real CLI repair save notify and Motion application', () => {
   it('online daemon applies the saved revision and settles publication', async context => {
     await withServer(async server => {
       const workspace = createConfigRepairWorkspace(server.baseUrl);

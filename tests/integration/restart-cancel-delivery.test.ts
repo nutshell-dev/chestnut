@@ -267,7 +267,7 @@ async function verifyDeadOwnerDelivery(
   await consumer.exit;
 }
 
-describe.concurrent('Phase 2302 Step F real restart-cancel delivery composition', () => {
+describe('Phase 2302 Step F real restart-cancel delivery composition', () => {
   it('P20: O executes once, A persists cancel, B recovers through the real port and delivers the original body once', async () => {
     await withCaseScope(async scope => {
     const f = scope.fixture('main');

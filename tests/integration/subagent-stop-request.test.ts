@@ -115,7 +115,7 @@ function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
   );
 }
 
-describe.concurrent('Phase 2302 Step C real owner stop request', () => {
+describe('Phase 2302 Step C real owner stop request', () => {
   it('P07/P08: a new process request reaches the live owner, aborts it, and only the real end settles', async () => {
     await withScopedDir('phase2302-stop-owner-', async root => {
       const markerDir = path.join(root, 'markers');
@@ -253,7 +253,7 @@ describe.concurrent('Phase 2302 Step C real owner stop request', () => {
   );
 });
 
-describe.concurrent('Phase 2368 Step F stop owner readiness failures', () => {
+describe('Phase 2368 Step F stop owner readiness failures', () => {
   it('F: exit 9 before readiness reports both output streams and never enters the body', async () => {
     await withFailureFixture('phase2368-stop-owner-exit-9-', async ({ root, markerDir }) => {
       const entered = vi.fn();
