@@ -2,7 +2,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
 import { vi } from 'vitest';
-import type { AuditLog } from '../../../../../src/foundation/audit/index.js';
+import {
+  createAuditReader,
+  createAuditWriter,
+  type AuditLog,
+  type ConfirmedAuditLog,
+} from '../../../../../src/foundation/audit/index.js';
 import type { FileSystem } from '../../../../../src/foundation/fs/index.js';
 import { NodeFileSystem } from '../../../../../src/foundation/fs/node-fs.js';
 import * as processExec from '../../../../../src/foundation/process-exec/index.js';
@@ -12,7 +17,6 @@ import {
   type VersionId,
   type VersionStore,
 } from '../../../../../src/foundation/version-store/index.js';
-import { makeAudit } from '../../../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../../../utils/temp.js';
 import { createNoFsyncFileSystem } from '../../../../utils/no-fsync-fs.js';
 import { wrapNoFsyncGitExec } from '../../../../utils/no-fsync-git-exec.js';
@@ -50,19 +54,64 @@ export function libraryAt(
   };
 }
 
+export interface RealAuditHarness {
+  audit: ConfirmedAuditLog;
+  auditPath: string;
+  readEvents: () => Promise<Array<[string, ...string[]]>>;
+  dispose: () => void;
+}
+
+const readEventsByAudit = new WeakMap<AuditLog, RealAuditHarness['readEvents']>();
+
+export function createRealAudit(
+  root: string,
+  durability: RepositoryDurability = 'no-fsync',
+  fileName = 'audit.tsv',
+): RealAuditHarness {
+  const auditDir = path.join(root, 'audit');
+  const auditFs = durability === 'real'
+    ? new NodeFileSystem({ baseDir: auditDir })
+    : createNoFsyncFileSystem(auditDir);
+  const audit = createAuditWriter(auditFs, fileName);
+  const reader = createAuditReader(auditFs, fileName);
+  const harness: RealAuditHarness = {
+    audit,
+    auditPath: path.join(auditDir, fileName),
+    readEvents: async () => {
+      const out: Array<[string, ...string[]]> = [];
+      for await (const rec of reader.read()) {
+        out.push([rec.type, ...rec.cols]);
+      }
+      return out;
+    },
+    dispose: () => {
+      reader.close();
+      audit.dispose();
+    },
+  };
+  readEventsByAudit.set(audit, harness.readEvents);
+  return harness;
+}
+
 export interface RepositoryLayout extends LibraryAddress {
   root: string;
   fs: FileSystem;
+  createAudit: (fileName?: string) => RealAuditHarness;
   cleanup: () => Promise<void>;
 }
 
-export interface RepositoryFixture extends RepositoryLayout {
+export interface OpenedRepository {
   store: VersionStore;
   audit: AuditLog;
-  events: Array<[string, ...(string | number)[]]>;
+  readEvents: () => Promise<Array<[string, ...string[]]>>;
+}
+
+export interface RepositoryFixture extends RepositoryLayout, OpenedRepository {
   published: VersionId;
   reopen: (options?: { exec?: typeof processExec.exec; audit?: AuditLog; fs?: FileSystem }) => Promise<VersionStore>;
 }
+
+let nextOpenAuditSeq = 0;
 
 export async function createRepositoryLayout(
   prefix = 'version-suite-',
@@ -71,11 +120,19 @@ export async function createRepositoryLayout(
   const root = await createTrackedTempDir(prefix);
   const address = libraryAt(root, 'library', options);
   fsSync.mkdirSync(address.repositoryDir, { recursive: true });
+  const disposers = new Set<() => void>();
   return {
     ...address,
     root,
     fs: address.fsFactory(address.repositoryDir),
+    createAudit: (fileName = 'audit.tsv') => {
+      const harness = createRealAudit(root, address.durability, fileName);
+      disposers.add(harness.dispose);
+      return harness;
+    },
     cleanup: async () => {
+      for (const dispose of disposers) dispose();
+      disposers.clear();
       vi.restoreAllMocks();
       await cleanupTempDir(root);
     },
@@ -90,8 +147,16 @@ export async function openRepository(
     fs?: FileSystem;
     openMode?: 'existing' | 'create-if-absent';
   } = {},
-): Promise<{ store: VersionStore; audit: AuditLog; events: Array<[string, ...(string | number)[]]> }> {
-  const sink = options.audit === undefined ? makeAudit() : { audit: options.audit, events: [] };
+): Promise<OpenedRepository> {
+  const harness = options.audit === undefined
+    ? layout.createAudit(`open-audit-${++nextOpenAuditSeq}.tsv`)
+    : undefined;
+  const sink = harness !== undefined
+    ? { audit: harness.audit as AuditLog, readEvents: harness.readEvents }
+    : {
+      audit: options.audit!,
+      readEvents: readEventsByAudit.get(options.audit!) ?? (async () => []),
+    };
   if (layout.durability === 'real') {
     if (options.exec) vi.spyOn(processExec, 'exec').mockImplementation(options.exec);
     const store = await createVersionStore({
@@ -130,9 +195,11 @@ async function getEmptyTemplateRepositoryDir(): Promise<string> {
         ...address,
         root: templateRoot,
         fs: address.fsFactory(address.repositoryDir),
+        createAudit: fileName => createRealAudit(templateRoot, 'no-fsync', fileName),
         cleanup: async () => {},
       };
-      await openRepository(templateLayout, { openMode: 'create-if-absent' });
+      const openedTemplate = await openRepository(templateLayout, { openMode: 'create-if-absent' });
+      openedTemplate.audit.dispose?.();
       return address.repositoryDir;
     })().catch(error => {
       emptyTemplatePromise = undefined;

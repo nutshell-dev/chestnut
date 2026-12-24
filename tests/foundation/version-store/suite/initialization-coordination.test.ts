@@ -1,10 +1,7 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
 import {
-  afterAll,
   afterEach,
-  beforeAll,
   beforeEach,
   describe,
   expect,
@@ -16,18 +13,10 @@ import { exec as realExec } from '../../../../src/foundation/process-exec/index.
 import * as processExec from '../../../../src/foundation/process-exec/index.js';
 import {
   createVersionStore,
-  VersionStoreError,
   type VersionStore,
 } from '../../../../src/foundation/version-store/index.js';
-import { makeAudit } from '../../../helpers/audit.js';
-import { cleanupTempDir, createTrackedTempDir } from '../../../utils/temp.js';
 import { createBarrier } from './helpers/barrier.js';
-import {
-  VERSION_SUITE_CHILD_CLEANUP_TIMEOUT_MS,
-  VERSION_SUITE_CROSS_PROCESS_TIMEOUT_MS,
-  VERSION_SUITE_RUNNER_TIMEOUT_MS,
-  VERSION_SUITE_WORKER_MESSAGE_TIMEOUT_MS,
-} from './helpers/time-budgets.js';
+import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 import { git } from './helpers/git-trace.js';
 import {
   createRepositoryLayout,
@@ -37,8 +26,6 @@ import {
 const REAL_EXEC = realExec;
 const DESCRIPTOR = '.version-store-repository.json';
 const INIT_LOCK = '.version-store-init.lock';
-const ZERO_SHA = '0000000000000000000000000000000000000000';
-const FIXTURE_SOURCE = path.resolve(process.cwd(), 'tests/foundation/version-store/fixtures/version-open-child.ts');
 type Exec = typeof realExec;
 
 interface OpenOptions {
@@ -52,7 +39,7 @@ async function open(layout: RepositoryLayout, options: OpenOptions = {}): Promis
     ownerRoot: layout.ownerRoot,
     libraryId: layout.libraryId,
     fsFactory: baseDir => options.fs ?? layout.fsFactory(baseDir),
-    audit: makeAudit().audit,
+    audit: layout.createAudit().audit,
     openMode: 'create-if-absent',
   });
 }
@@ -113,108 +100,6 @@ function controlledFs(base: FileSystem, hooks: FsHooks = {}) {
   };
 }
 
-interface WorkerMessage {
-  type: string;
-  pid?: number;
-  kind?: string;
-  message?: string;
-  repositoryId?: string;
-}
-
-interface WorkerHandle {
-  proc: ChildProcess;
-  messages: WorkerMessage[];
-  done: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
-  send: (message: WorkerMessage) => void;
-  waitFor: (type: string) => Promise<WorkerMessage>;
-  diagnostics: () => string;
-}
-
-const liveChildren = new Set<ChildProcess>();
-let fixtureBundleDir: string;
-let fixtureBundle: string;
-
-function resolveEsbuildBin(): string {
-  const pnpmDir = path.resolve(process.cwd(), 'node_modules/.pnpm');
-  for (const entry of fsSync.readdirSync(pnpmDir).filter(name => name.startsWith('esbuild@')).sort()) {
-    const binary = path.join(pnpmDir, entry, 'node_modules/esbuild/bin/esbuild');
-    if (fsSync.existsSync(binary)) return binary;
-  }
-  throw new Error('esbuild binary not found');
-}
-
-beforeAll(async () => {
-  fixtureBundleDir = await createTrackedTempDir('version-suite-open-worker-');
-  fixtureBundle = path.join(fixtureBundleDir, 'version-open-child.mjs');
-  execFileSync(resolveEsbuildBin(), [
-    FIXTURE_SOURCE,
-    '--bundle',
-    '--platform=node',
-    '--format=esm',
-    '--target=node20',
-    `--outfile=${fixtureBundle}`,
-  ], { stdio: 'pipe' });
-}, VERSION_SUITE_CROSS_PROCESS_TIMEOUT_MS);
-
-afterAll(async () => {
-  await cleanupTempDir(fixtureBundleDir);
-});
-
-function spawnWorker(layout: RepositoryLayout, mode: 'initiator' | 'follower'): WorkerHandle {
-  const proc = spawn(process.execPath, [
-    fixtureBundle,
-    mode,
-    layout.repositoryDir,
-    layout.workspaceParent,
-  ], {
-    env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', NODE_ENV: 'test' },
-    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-  });
-  liveChildren.add(proc);
-  const messages: WorkerMessage[] = [];
-  const pending = new Map<string, (message: WorkerMessage) => void>();
-  let stdout = '';
-  let stderr = '';
-  proc.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
-  proc.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
-  proc.on('message', (raw: unknown) => {
-    const message = raw as WorkerMessage;
-    messages.push(message);
-    const waiter = pending.get(message.type);
-    if (waiter !== undefined) {
-      pending.delete(message.type);
-      waiter(message);
-    }
-  });
-  const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
-    proc.on('close', (code, signal) => {
-      liveChildren.delete(proc);
-      resolve({ code, signal });
-    });
-  });
-  return {
-    proc,
-    messages,
-    done,
-    send: message => { proc.send?.(message); },
-    waitFor: type => {
-      const hit = messages.find(message => message.type === type);
-      if (hit !== undefined) return Promise.resolve(hit);
-      return new Promise<WorkerMessage>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pending.delete(type);
-          reject(new Error(`worker message timeout: ${type}; messages=${JSON.stringify(messages)}; stderr=${stderr}`));
-        }, VERSION_SUITE_WORKER_MESSAGE_TIMEOUT_MS);
-        pending.set(type, message => {
-          clearTimeout(timer);
-          resolve(message);
-        });
-      });
-    },
-    diagnostics: () => `stdout=${stdout}\nstderr=${stderr}\nmessages=${JSON.stringify(messages)}`,
-  };
-}
-
 function expectConsistentRepo(layout: RepositoryLayout): void {
   const dir = layout.repositoryDir;
   expect(git(dir, 'config', 'user.name')).toBe('chestnut');
@@ -240,16 +125,6 @@ describe('suite INITIALIZATION-COORDINATION: real overlapping openers', () => {
   });
 
   afterEach(async () => {
-    const children = [...liveChildren];
-    const closes = children.map(child => new Promise<void>(resolve => {
-      child.once('close', () => resolve());
-      setTimeout(resolve, VERSION_SUITE_CHILD_CLEANUP_TIMEOUT_MS);
-    }));
-    for (const child of children) {
-      try { child.kill('SIGKILL'); } catch { /* already exited */ }
-    }
-    await Promise.all(closes);
-    liveChildren.clear();
     await layout.cleanup();
   });
 

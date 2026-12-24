@@ -225,7 +225,7 @@ describe('VS-PUBLICATION-COORDINATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_
         expect(await f.store.inspectOperation(request.operationId)).toMatchObject({
           kind: 'publish', status: 'prepared', result: undefined,
         });
-        expect(f.events.some(([type]) => type === 'snapshot_version_publish_conflict')).toBe(false);
+        expect((await f.readEvents()).some(([type]) => type === 'snapshot_version_publish_conflict')).toBe(false);
       } finally {
         armed = false;
         if (lockPath.value !== '') fsSync.rmSync(lockPath.value, { force: true });

@@ -21,9 +21,10 @@ import {
   VERSION_STORE_FILE_ROUTING,
 } from '../../../../src/foundation/version-store/audit-events.js';
 import { VersionStoreError } from '../../../../src/foundation/version-store/index.js';
-import { makeAudit, makeMockAudit } from '../../../helpers/audit.js';
+import { cleanupTempDir, createTrackedTempDir } from '../../../utils/temp.js';
 import { injectAuditFault } from './helpers/fault-injection.js';
 import {
+  createRealAudit,
   createRepositoryLayout,
   openRepository,
   type RepositoryLayout,
@@ -76,7 +77,7 @@ describe('VS-AUDIT: stable event schema and real business wiring', { timeout: VE
     ));
   });
 
-  it('L: typed emitters preserve field order, optional columns and numeric attempts without a repository', () => {
+  it('L: typed emitters preserve field order, optional columns and numeric attempts without a repository', async () => {
     const cases: Array<{
       name: string;
       emit: (audit: AuditLog) => void;
@@ -185,16 +186,25 @@ describe('VS-AUDIT: stable event schema and real business wiring', { timeout: VE
         expected: [E.BACKEND_DIAGNOSTIC, 'dir=/x', 'stderr=warning: backend'],
       },
     ];
-    for (const testCase of cases) {
-      const audit = makeMockAudit();
-      testCase.emit(audit);
-      expect(audit.write, testCase.name).toHaveBeenCalledWith(...testCase.expected);
+    const root = await createTrackedTempDir('version-suite-emitters-');
+    try {
+      for (const [index, testCase] of cases.entries()) {
+        const harness = createRealAudit(root, 'no-fsync', `emitter-${index}.tsv`);
+        try {
+          testCase.emit(harness.audit);
+          expect(await harness.readEvents(), testCase.name).toEqual([testCase.expected]);
+        } finally {
+          harness.dispose();
+        }
+      }
+    } finally {
+      await cleanupTempDir(root);
     }
   });
 
   it('G: begin/save/publish/export emit their events at the real operation call sites', async () => {
     const f = await layout('version-suite-audit-wiring-');
-    const { store, events } = await openRepository(f, { openMode: 'create-if-absent' });
+    const { store, readEvents } = await openRepository(f, { openMode: 'create-if-absent' });
     const base = await store.readPublished();
     const workspace = await store.begin({ operationId: 'audit-wiring-begin', base });
     writeFiles(workspace.path, { 'skills/a/SKILL.md': 'audit wiring\n' });
@@ -215,7 +225,7 @@ describe('VS-AUDIT: stable event schema and real business wiring', { timeout: VE
       E.VERSION_PUBLISHED,
       E.VERSION_EXPORTED,
     ]);
-    const businessEvents = events.filter(event => businessTypes.has(event[0]));
+    const businessEvents = (await readEvents()).filter(event => businessTypes.has(event[0]));
     expect(businessEvents).toEqual([
       [E.VERSION_WORKSPACE_BEGAN,
         `dir=${f.repositoryDir}`,
@@ -243,7 +253,7 @@ describe('VS-AUDIT: stable event schema and real business wiring', { timeout: VE
 
   it('D: old diagnostics remain readable, new ones are independent, and dual failure keeps applied commits', async () => {
     const f = await layout('version-suite-audit-diagnostics-');
-    const { audit } = makeAudit();
+    const { audit } = f.createAudit();
     const auditError = new Error('saved audit unavailable');
     const injected = injectAuditFault(audit, E.VERSION_SAVED, auditError);
     const { store } = await openRepository(f, {

@@ -10,10 +10,10 @@ import {
   type DeleteLibraryOptions,
   type VersionStore,
 } from '../../../../src/foundation/version-store/index.js';
-import { makeAudit } from '../../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../../utils/temp.js';
 import {
   cloneEmptyTemplateRepository,
+  createRealAudit,
   libraryAt,
   openRepository,
   treeFact,
@@ -35,14 +35,15 @@ async function withLayout(
   }
 }
 
-async function open(address: LibraryAddress, audit = makeAudit().audit): Promise<VersionStore> {
+async function open(address: LibraryAddress, audit?: AuditLog): Promise<VersionStore> {
   await cloneEmptyTemplateRepository(address.repositoryDir);
   const { store } = await openRepository({
     ...address,
     root: address.ownerRoot,
     fs: address.fsFactory(address.repositoryDir),
+    createAudit: fileName => createRealAudit(address.ownerRoot, address.durability, fileName),
     cleanup: async () => {},
-  }, { audit, openMode: 'existing' });
+  }, { audit: audit ?? createRealAudit(address.ownerRoot, address.durability).audit, openMode: 'existing' });
   return store;
 }
 
@@ -80,7 +81,7 @@ describe('Phase2345 C LIBRARY-DELETE', { timeout: VERSION_SUITE_LONG_RUNNER_TIME
     await withLayout('phase2345-delete-ready-', 'library', async lib => {
       await open(lib);
 
-      await deleteVersionStoreLibrary(deletion(lib, makeAudit().audit));
+      await deleteVersionStoreLibrary(deletion(lib, createRealAudit(lib.ownerRoot, lib.durability).audit));
 
       await expect(inspect(lib)).resolves.toEqual({ kind: 'absent' });
       expect(fsSync.existsSync(libraryDir(lib))).toBe(false);
@@ -90,7 +91,7 @@ describe('Phase2345 C LIBRARY-DELETE', { timeout: VERSION_SUITE_LONG_RUNNER_TIME
 
   it('deleting an absent library fails and creates nothing', async () => {
     await withLayout('phase2345-delete-absent-', 'library', async lib => {
-      await expect(deleteVersionStoreLibrary(deletion(lib, makeAudit().audit)))
+      await expect(deleteVersionStoreLibrary(deletion(lib, createRealAudit(lib.ownerRoot, lib.durability).audit)))
         .rejects.toMatchObject({ kind: 'repository_absent' });
       expect(fsSync.existsSync(path.join(lib.ownerRoot, 'version-store', '.deleting'))).toBe(false);
       expect(fsSync.existsSync(path.join(lib.ownerRoot, 'version-store'))).toBe(false);
@@ -103,7 +104,7 @@ describe('Phase2345 C LIBRARY-DELETE', { timeout: VERSION_SUITE_LONG_RUNNER_TIME
       fsSync.writeFileSync(path.join(libraryDir(lib), 'notes.txt'), 'foreign\n');
       const before = treeFact(libraryDir(lib));
 
-      await expect(deleteVersionStoreLibrary(deletion(lib, makeAudit().audit)))
+      await expect(deleteVersionStoreLibrary(deletion(lib, createRealAudit(lib.ownerRoot, lib.durability).audit)))
         .rejects.toMatchObject({ kind: 'repository_incompatible' });
       expect(treeFact(libraryDir(lib))).toBe(before);
     });
@@ -114,7 +115,7 @@ describe('Phase2345 C LIBRARY-DELETE', { timeout: VERSION_SUITE_LONG_RUNNER_TIME
       fsSync.mkdirSync(lib.repositoryDir, { recursive: true });
       fsSync.writeFileSync(path.join(lib.repositoryDir, '.version-store-init.lock'), '4242');
 
-      await deleteVersionStoreLibrary(deletion(lib, makeAudit().audit));
+      await deleteVersionStoreLibrary(deletion(lib, createRealAudit(lib.ownerRoot, lib.durability).audit));
 
       expect(fsSync.existsSync(libraryDir(lib))).toBe(false);
       await expect(inspect(lib)).resolves.toEqual({ kind: 'absent' });
@@ -143,7 +144,7 @@ describe('Phase2345 C LIBRARY-DELETE', { timeout: VERSION_SUITE_LONG_RUNNER_TIME
         },
       }) as FileSystem;
 
-      await expect(deleteVersionStoreLibrary(deletion(lib, makeAudit().audit, () => failingFs)))
+      await expect(deleteVersionStoreLibrary(deletion(lib, createRealAudit(lib.ownerRoot, lib.durability).audit, () => failingFs)))
         .rejects.toMatchObject({ kind: 'backend_failure', cause, context: { stage: 'delete-detach' } });
       expect(hits).toBe(1);
       await expect(inspect(lib)).resolves.toMatchObject({ kind: 'ready' });
@@ -171,7 +172,7 @@ describe('Phase2345 C LIBRARY-DELETE', { timeout: VERSION_SUITE_LONG_RUNNER_TIME
         },
       }) as FileSystem;
 
-      const error = await deleteVersionStoreLibrary(deletion(lib, makeAudit().audit, () => failingFs))
+      const error = await deleteVersionStoreLibrary(deletion(lib, createRealAudit(lib.ownerRoot, lib.durability).audit, () => failingFs))
         .catch((caught: unknown) => caught);
       expect(error).toBeInstanceOf(VersionStoreError);
       expect(error).toMatchObject({
@@ -183,7 +184,7 @@ describe('Phase2345 C LIBRARY-DELETE', { timeout: VERSION_SUITE_LONG_RUNNER_TIME
       await expect(inspect(lib)).resolves.toEqual({ kind: 'absent' });
       expect(fsSync.existsSync(residueDir(lib))).toBe(true);
 
-      await deleteVersionStoreLibrary(deletion(lib, makeAudit().audit));
+      await deleteVersionStoreLibrary(deletion(lib, createRealAudit(lib.ownerRoot, lib.durability).audit));
       expect(fsSync.existsSync(residueDir(lib))).toBe(false);
     });
   });
@@ -197,7 +198,7 @@ describe('Phase2345 C LIBRARY-DELETE', { timeout: VERSION_SUITE_LONG_RUNNER_TIME
         'skills/a/SKILL.md': 'beta survives\n',
       }, null);
 
-      await deleteVersionStoreLibrary(deletion(alpha, makeAudit().audit));
+      await deleteVersionStoreLibrary(deletion(alpha, createRealAudit(alpha.ownerRoot, alpha.durability).audit));
 
       await expect(inspect(alpha)).resolves.toEqual({ kind: 'absent' });
       await expect(inspect(beta)).resolves.toMatchObject({ kind: 'ready' });
@@ -208,7 +209,7 @@ describe('Phase2345 C LIBRARY-DELETE', { timeout: VERSION_SUITE_LONG_RUNNER_TIME
   it('emits deleted and delete_failed events', async () => {
     await withLayout('phase2345-delete-events-', 'library', async lib => {
       await open(lib);
-      const sink = makeAudit();
+      const sink = createRealAudit(lib.ownerRoot, lib.durability);
       const rootFs = lib.fsFactory(path.join(lib.ownerRoot, 'version-store'));
       const failingFs = new Proxy(rootFs, {
         get(target, property) {
@@ -224,11 +225,13 @@ describe('Phase2345 C LIBRARY-DELETE', { timeout: VERSION_SUITE_LONG_RUNNER_TIME
         .rejects.toMatchObject({ kind: 'backend_failure' });
       await deleteVersionStoreLibrary(deletion(lib, sink.audit));
 
-      const failed = sink.events.filter(([type]) => type === 'directory_version_library_delete_failed');
-      const deleted = sink.events.filter(([type]) => type === 'directory_version_library_deleted');
+      const events = await sink.readEvents();
+      const failed = events.filter(([type]) => type === 'directory_version_library_delete_failed');
+      const deleted = events.filter(([type]) => type === 'directory_version_library_deleted');
       expect(failed).toHaveLength(1);
       expect(failed[0]?.slice(1)).toEqual(expect.arrayContaining(['library=library', 'stage=detach']));
       expect(deleted).toEqual([['directory_version_library_deleted', 'library=library']]);
+      sink.dispose();
     });
   });
 });

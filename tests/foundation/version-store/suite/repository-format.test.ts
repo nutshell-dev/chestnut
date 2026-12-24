@@ -24,7 +24,6 @@ import {
   openRepository,
   type RepositoryLayout,
 } from './helpers/repository-fixture.js';
-import { makeAudit } from '../../../helpers/audit.js';
 
 const REAL_EXEC = realExec;
 const DESCRIPTOR = '.version-store-repository.json';
@@ -618,7 +617,7 @@ describe('suite FORMAT: real legacy history, migration interruption and in-fligh
         repositoryDir: layout.repositoryDir,
         scratchDir,
         fs: layout.fs,
-        audit: makeAudit().audit,
+        audit: layout.createAudit().audit,
       });
 
       await expect(archive.inspectOperation(operationId)).resolves.toMatchObject({

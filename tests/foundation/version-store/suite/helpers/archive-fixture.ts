@@ -9,7 +9,6 @@ import {
   type VersionStoreArchive,
 } from '../../../../../src/foundation/version-store/index.js';
 import { convertOperationsToLegacyFixture } from '../../operation-test-helper.js';
-import { makeAudit } from '../../../../helpers/audit.js';
 import { deleteRefsBatch, GIT_ENV, gitNoFsync } from './git-trace.js';
 import {
   cloneEmptyTemplateRepository,
@@ -142,12 +141,15 @@ export async function createArchiveFixture(format: ArchiveStorageFormat): Promis
     bytes,
     operationIds,
     workspaceId: workspace.id,
-    openArchive: (options = {}) => openVersionStoreArchive({
-      repositoryDir: layout.repositoryDir,
-      scratchDir,
-      fs: layout.fs,
-      audit: makeAudit().audit,
-      ...options,
-    }),
+    openArchive: (options = {}) => {
+      const audit = options.audit ?? layout.createAudit('archive-audit.tsv').audit;
+      return openVersionStoreArchive({
+        repositoryDir: layout.repositoryDir,
+        scratchDir,
+        fs: layout.fs,
+        ...options,
+        audit,
+      });
+    },
   };
 }

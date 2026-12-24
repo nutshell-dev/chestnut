@@ -6,7 +6,6 @@ import {
   ProcessExecError,
 } from '../../../../src/foundation/process-exec/index.js';
 import { VersionStoreError } from '../../../../src/foundation/version-store/index.js';
-import { makeAudit } from '../../../helpers/audit.js';
 import {
   decodeRefCommands,
   expectRawSignalFailure,
@@ -54,11 +53,11 @@ describe('VS-BACKEND-BOUNDARY: channels and original process evidence', () => {
         stderr: (result.stderr ?? '') + warning,
       };
     }) as typeof realExec;
-    const { audit, events } = makeAudit();
+    const auditHarness = f.createAudit();
     const { store } = await openRepository(f, {
       openMode: 'create-if-absent',
       exec: execute,
-      audit,
+      audit: auditHarness.audit,
     });
     const base = await store.readPublished();
     expect(base).toMatch(/^[0-9a-f]{40}$/);
@@ -81,7 +80,7 @@ describe('VS-BACKEND-BOUNDARY: channels and original process evidence', () => {
     await store.exportVersion(published.version, 'skills/a', destination);
     expect(fsSync.readFileSync(path.join(destination, 'SKILL.md'))).toEqual(bytes);
 
-    const diagnostics = events.filter(event => event[0] === 'directory_version_backend_diagnostic');
+    const diagnostics = (await auditHarness.readEvents()).filter(event => event[0] === 'directory_version_backend_diagnostic');
     expect(diagnostics.length).toBeGreaterThan(0);
     expect(diagnostics.some(event => event[2] === `stderr=${warning}`)).toBe(true);
     const revParse = trace.calls.find(call => call.args.includes('rev-parse') && call.stdout !== undefined);
@@ -171,7 +170,7 @@ describe('VS-BACKEND-BOUNDARY: channels and original process evidence', () => {
     });
     expectRawSignalFailure(error, failure);
     expect(publishedRef(f.repositoryDir)).toBe(before);
-    expect(reopened.events.filter(event =>
+    expect((await reopened.readEvents()).filter(event =>
       event[0] === 'snapshot_version_publish_busy' || event[0] === 'snapshot_version_publish_conflict'),
     ).toEqual([]);
   });
@@ -272,7 +271,7 @@ describe('VS-BACKEND-BOUNDARY: channels and original process evidence', () => {
     processCause.stdout = `stdout:${unique}`;
     const auditError = new Error('diagnostic audit unavailable');
     const diskError = new Error('diagnostic disk unavailable');
-    const { audit } = makeAudit();
+    const { audit } = f.createAudit();
     const auditFault = injectAuditFault(audit, 'directory_version_backend_diagnostic', auditError);
     const gitFault = injectGitFault(args => args.includes('hash-object'), { cause: processCause });
     const originalWriteAtomic = f.fs.writeAtomic.bind(f.fs);

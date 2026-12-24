@@ -6,9 +6,8 @@ import {
   inspectVersionRepository,
   VERSION_STORE_SNAPSHOT_IGNORE,
 } from '../../../../src/foundation/version-store/index.js';
-import { makeAudit } from '../../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../../utils/temp.js';
-import { libraryAt, type LibraryAddress } from './helpers/repository-fixture.js';
+import { createRealAudit, libraryAt, type LibraryAddress } from './helpers/repository-fixture.js';
 import { VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 import { publishFiles } from './helpers/workspace-fixture.js';
 
@@ -29,7 +28,7 @@ function open(address: LibraryAddress, openMode: 'existing' | 'create-if-absent'
     ownerRoot: address.ownerRoot,
     libraryId: address.libraryId,
     fsFactory: address.fsFactory,
-    audit: makeAudit().audit,
+    audit: createRealAudit(address.ownerRoot, address.durability).audit,
     openMode,
   });
 }
@@ -57,16 +56,18 @@ describe('Phase2345 C LIBRARY-LAYOUT', { timeout: VERSION_SUITE_LONG_RUNNER_TIME
     await withLayout('phase2345-invalid-id-', async lib => {
       const invalidIds = ['', 'A', '../x', 'a/b', '.hidden', '.deleting', 'a'.repeat(129)];
 
+      const harness = createRealAudit(lib.ownerRoot, lib.durability);
       for (const libraryId of invalidIds) {
         await expect(createVersionStore({
           ownerRoot: lib.ownerRoot,
           libraryId,
           fsFactory: lib.fsFactory,
-          audit: makeAudit().audit,
+          audit: harness.audit,
           openMode: 'create-if-absent',
         })).rejects.toMatchObject({ kind: 'invalid_argument' });
         expect(fsSync.existsSync(path.join(lib.ownerRoot, 'version-store'))).toBe(false);
       }
+      harness.dispose();
     });
   });
 

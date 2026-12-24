@@ -5,8 +5,8 @@ import { NodeFileSystem } from '../../../../src/foundation/fs/node-fs.js';
 import { exec as realExec } from '../../../../src/foundation/process-exec/index.js';
 import { GitOperationJournal, operationRef } from '../../../../src/foundation/version-store/operation-journal.js';
 import { VersionStoreError } from '../../../../src/foundation/version-store/index.js';
-import { makeAudit } from '../../../helpers/audit.js';
 import {
+  createRealAudit,
   createRepositoryLayout,
   openRepository,
   treeFact,
@@ -83,17 +83,18 @@ describe('Phase2333 A4 READ-ISOLATION', { timeout: VERSION_SUITE_LONG_RUNNER_TIM
     const version = await setup.store.save({ workspaceId: workspace.id, operationId, message: 'readonly' });
     const observed = observedFileSystem(new NodeFileSystem({ baseDir: layout.repositoryDir }));
     layout.fs = observed.fs;
-    const { store, events } = await openRepository(layout);
+    const { store, readEvents } = await openRepository(layout);
+    const readerAudit = createRealAudit(layout.root, layout.durability, 'reader-audit.tsv');
     const reader = new GitOperationJournal({
       repositoryDir: layout.repositoryDir,
       realGitDir: fsSync.realpathSync(path.join(layout.repositoryDir, '.git')),
       fs: observed.fs,
-      audit: makeAudit().audit,
+      audit: readerAudit.audit,
       execute: realExec,
     });
     observed.counts.writes = 0;
     observed.counts.syncs = 0;
-    events.length = 0;
+    const eventsBefore = await readEvents();
     const before = treeFact(layout.repositoryDir);
 
     await expect(reader.read(operationId)).resolves.toMatchObject({
@@ -104,7 +105,9 @@ describe('Phase2333 A4 READ-ISOLATION', { timeout: VERSION_SUITE_LONG_RUNNER_TIM
     });
     expect(observed.counts).toEqual({ writes: 0, syncs: 0 });
     expect(treeFact(layout.repositoryDir)).toBe(before);
-    expect(events).toEqual([]);
+    expect(await readEvents()).toEqual(eventsBefore);
+    expect(await readerAudit.readEvents()).toEqual([]);
+    readerAudit.dispose();
   });
 
   it('keeps interleaved query and owned-action diagnostics separate per invocation', async () => {

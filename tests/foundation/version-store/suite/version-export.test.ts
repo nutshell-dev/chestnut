@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
 import {
+  createRealAudit,
   createRepositoryFixture,
   publishedRef,
   type RepositoryFixture,
@@ -28,7 +29,6 @@ function checkoutInterruptionExec(cause: Error): { execute: typeof REAL_EXEC; fa
   return { execute, faultHit: () => hits === 1 };
 }
 import { git, gitNoFsync } from './helpers/git-trace.js';
-import { makeAudit } from '../../../helpers/audit.js';
 import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
 async function withRepository(
@@ -177,7 +177,7 @@ describe('VERSION-EXPORT', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
         .rejects.toMatchObject({ kind: 'backend_failure' });
       expect(fsSync.existsSync(path.join(destination, 'SKILL.md'))).toBe(false);
       expect(publishedRef(fixture.repositoryDir)).toBe(v2);
-      expect(fixture.events.filter(([type]) => type === 'snapshot_version_exported')).toHaveLength(0);
+      expect((await fixture.readEvents()).filter(([type]) => type === 'snapshot_version_exported')).toHaveLength(0);
     });
   });
 
@@ -192,7 +192,7 @@ describe('VERSION-EXPORT', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
       fsSync.writeFileSync(path.join(destination, 'keep.txt'), 'original destination\n');
       const cause = new Error('injected checkout interruption');
       const injection = checkoutInterruptionExec(cause);
-      const sink = makeAudit();
+      const sink = createRealAudit(fixture.root, fixture.durability);
       const interrupted = await fixture.reopen({ exec: injection.execute, audit: sink.audit });
 
       await expect(interrupted.exportVersion(version, prefix, destination))
@@ -201,7 +201,8 @@ describe('VERSION-EXPORT', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
       expect(fsSync.readFileSync(path.join(destination, 'keep.txt'), 'utf8'))
         .toBe('original destination\n');
       expect(fsSync.existsSync(path.join(destination, 'SKILL.md'))).toBe(false);
-      expect(sink.events.filter(([type]) => type === 'snapshot_version_exported')).toHaveLength(0);
+      expect((await sink.readEvents()).filter(([type]) => type === 'snapshot_version_exported')).toHaveLength(0);
+      sink.dispose();
       expect(publishedRef(fixture.repositoryDir)).toBe(version);
 
       const recovered = path.join(fixture.root, 'export-after-interruption');

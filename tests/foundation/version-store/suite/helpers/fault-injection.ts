@@ -73,15 +73,20 @@ export function injectAuditFault(
   cause: unknown,
 ): { audit: AuditLog; hits: () => number; faultHit: () => boolean } {
   let hits = 0;
-  const injected: AuditLog = {
-    ...audit,
-    write: (type: string, ...cols: (string | number)[]) => {
-      if (type === eventType) {
-        hits++;
-        throw cause;
+  const injected: AuditLog = new Proxy(audit, {
+    get(target, property) {
+      if (property === 'write') {
+        return (type: string, ...cols: (string | number)[]) => {
+          if (type === eventType) {
+            hits++;
+            throw cause;
+          }
+          target.write(type, ...cols);
+        };
       }
-      audit.write(type, ...cols);
+      const value = Reflect.get(target, property, target);
+      return typeof value === 'function' ? value.bind(target) : value;
     },
-  };
+  });
   return { audit: injected, hits: () => hits, faultHit: () => hits === 1 };
 }

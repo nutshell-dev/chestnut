@@ -300,7 +300,7 @@ describe('VS-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
           result: undefined,
           metadata: request.metadata,
         });
-        expect(f.events.some(([type]) => type === 'snapshot_version_publish_conflict')).toBe(false);
+        expect((await f.readEvents()).some(([type]) => type === 'snapshot_version_publish_conflict')).toBe(false);
       } finally {
         fsSync.rmSync(lockPath, { force: true });
       }

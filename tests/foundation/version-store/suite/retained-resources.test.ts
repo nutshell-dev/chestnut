@@ -76,7 +76,7 @@ describe('Phase2333 A4 RETAINED-RESOURCES', { timeout: VERSION_SUITE_LONG_RUNNER
       kind: 'conflict', current: winnerResult.version, retainedCandidate: loser.candidate,
     });
     expect(diagnostic.faultHit(), 'the conflict action Git boundary must be reached').toBe(true);
-    expect(fixture.events.some(([type, ...columns]) =>
+    expect((await fixture.readEvents()).some(([type, ...columns]) =>
       type === 'directory_version_backend_diagnostic' && columns.join('\n').includes(warning.trim()))).toBe(true);
     expect(await store.readPublished()).toBe(winnerResult.version);
     expect(git(repositoryDir, 'show', `${winnerResult.version}:skills/a/SKILL.md`)).toBe('winner');

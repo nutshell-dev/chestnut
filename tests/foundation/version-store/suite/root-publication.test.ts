@@ -77,7 +77,7 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
       expect(await f.store.history('skills/a')).toEqual([
         { version, operationId: 'root-success-publish', committedAt: expect.any(String) },
       ]);
-      const published = f.events.find(([type, ...cols]) =>
+      const published = (await f.readEvents()).find(([type, ...cols]) =>
         type === 'snapshot_version_published' && cols.includes('operationKind=root_publish'));
       expect(published).toBeDefined();
       expect(published?.some(col => String(col).startsWith('prefix='))).toBe(false);

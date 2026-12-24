@@ -6,7 +6,6 @@ import {
   createVersionStore,
   inspectVersionRepository,
 } from '../../../../src/foundation/version-store/index.js';
-import { makeAudit } from '../../../helpers/audit.js';
 import { git, gitNoFsync, traceGit } from './helpers/git-trace.js';
 import {
   createRepositoryLayout,
@@ -50,7 +49,7 @@ describe('suite ADMISSION: production descriptor and legacy-marker rules', () =>
         ownerRoot: layout.ownerRoot,
         libraryId: layout.libraryId,
         fsFactory: layout.fsFactory,
-        audit: makeAudit().audit,
+        audit: layout.createAudit().audit,
         openMode: 'existing',
       })).resolves.toBeDefined();
 
@@ -110,7 +109,7 @@ describe('suite ADMISSION: production descriptor and legacy-marker rules', () =>
       ownerRoot: layout.ownerRoot,
       libraryId: layout.libraryId,
       fsFactory: layout.fsFactory,
-      audit: makeAudit().audit,
+      audit: layout.createAudit().audit,
       openMode: 'existing',
     })).rejects.toMatchObject({ kind: 'repository_incompatible' });
 

@@ -4,7 +4,6 @@ import {
   VersionStoreError,
   type VersionStoreErrorKind,
 } from '../../../../src/foundation/version-store/index.js';
-import { makeAudit } from '../../../helpers/audit.js';
 import { injectAuditFault, injectGitFault } from './helpers/fault-injection.js';
 import {
   createRepositoryLayout,
@@ -143,7 +142,7 @@ describe('VS-ERRORS: stable public failures', () => {
   it('D: a post-commit audit failure reports applied(version), not a false rollback', async () => {
     await withCleanup(async layout => {
       const f = await layout('version-suite-errors-applied-');
-      const { audit } = makeAudit();
+      const { audit } = f.createAudit();
       const auditError = new Error('saved event medium unavailable');
       const injected = injectAuditFault(audit, 'snapshot_version_saved', auditError);
       const { store } = await openRepository(f, {

@@ -9,7 +9,6 @@ import {
   VersionStoreError,
   type VersionStore,
 } from '../../../../src/foundation/version-store/index.js';
-import { makeAudit } from '../../../helpers/audit.js';
 import { createBarrier } from './helpers/barrier.js';
 import { git, gitNoFsync, traceGit } from './helpers/git-trace.js';
 import {
@@ -37,7 +36,7 @@ async function open(layout: RepositoryLayout, options: OpenOptions = {}): Promis
     ownerRoot: layout.ownerRoot,
     libraryId: layout.libraryId,
     fsFactory: baseDir => options.fs ?? layout.fsFactory(baseDir),
-    audit: makeAudit().audit,
+    audit: layout.createAudit().audit,
     openMode: options.openMode ?? 'existing',
   });
 }
@@ -67,13 +66,14 @@ describe('suite OPEN: explicit intent, revalidation and recoverable failure', ()
 
   it('existing + absent fails with repository_absent and creates nothing', async () => {
     fsSync.rmSync(layout.repositoryDir, { recursive: true });
-    const before = treeFact(layout.root);
+    const versionStoreRoot = path.join(layout.root, 'version-store');
+    const before = treeFact(versionStoreRoot);
 
     const error = await open(layout).catch((cause: unknown) => cause);
 
     expect(error).toBeInstanceOf(VersionStoreError);
     expect(error).toMatchObject({ kind: 'repository_absent', context: { stage: 'open' } });
-    expect(treeFact(layout.root)).toBe(before);
+    expect(treeFact(versionStoreRoot)).toBe(before);
     expect(fsSync.existsSync(layout.repositoryDir)).toBe(false);
   });
 
