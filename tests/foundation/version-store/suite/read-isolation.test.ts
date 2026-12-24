@@ -1,70 +1,8 @@
-import * as fsSync from 'node:fs';
-import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { NodeFileSystem } from '../../../../src/foundation/fs/node-fs.js';
-import { exec as realExec } from '../../../../src/foundation/process-exec/index.js';
-import { GitOperationJournal, operationRef } from '../../../../src/foundation/version-store/operation-journal.js';
-import { VersionStoreError } from '../../../../src/foundation/version-store/index.js';
-import {
-  createRealAudit,
-  createRepositoryLayout,
-  openRepository,
-  treeFact,
-  type RepositoryLayout,
-} from './helpers/repository-fixture.js';
-import { injectAuditFault } from './helpers/fault-injection.js';
-import { createBarrier, type TestBarrier } from './helpers/barrier.js';
-
-// T-layer gap registered in G0: no compile/dependency-exclusion gate was found that
-// proves query results cannot expose write/confirmation capabilities. Runtime G/Q
-// isolation is asserted here without inventing a parallel public type for that gate.
-
-const REAL_EXEC = realExec;
-
-function injectGitFault(
-  predicate: (args: readonly string[]) => boolean,
-  warning: string,
-  barrier: TestBarrier,
-): { execute: typeof realExec; faultHit: () => boolean } {
-  let hits = 0;
-  const execute = (async (file: string, args: string[], options: unknown) => {
-    if (file === 'git' && hits === 0 && predicate(args)) {
-      hits++;
-      barrier.arrive();
-      await barrier.released;
-      const result = await REAL_EXEC(file as 'git', args, options as never);
-      return { ...result, stderr: (result.stderr ?? '') + warning };
-    }
-    return REAL_EXEC(file as 'git', args, options as never);
-  }) as typeof realExec;
-  return { execute, faultHit: () => hits === 1 };
-}
-
-const FS_WRITE_METHODS = new Set([
-  'writeAtomic', 'writeAtomicExisting', 'writeAtomicSync', 'writeExclusive', 'writeExclusiveSync',
-  'append', 'appendSync', 'delete', 'deleteSync', 'move', 'moveSync', 'moveDir', 'moveDirSync',
-  'ensureDir', 'ensureDirSync', 'removeDir', 'removeDirSync', 'linkExclusiveSync', 'mkdirExclusiveSync',
-  'chmodSync', 'utimes', 'utimesSync',
-]);
-
-function observedFileSystem(target: NodeFileSystem): {
-  fs: NodeFileSystem;
-  counts: { writes: number; syncs: number };
-} {
-  const counts = { writes: 0, syncs: 0 };
-  const fs = new Proxy(target, {
-    get(object, property, receiver) {
-      const value = Reflect.get(object, property, receiver) as unknown;
-      if (typeof value !== 'function') return value;
-      return (...args: unknown[]) => {
-        if (property === 'syncSync') counts.syncs++;
-        if (FS_WRITE_METHODS.has(String(property))) counts.writes++;
-        return Reflect.apply(value, object, args) as unknown;
-      };
-    },
-  });
-  return { fs, counts };
-}
+import { readOperation } from '../../../../src/foundation/version-store/operation-journal.js';
+import { createRepositoryLayout, openRepository, treeFact, type RepositoryLayout } from './helpers/repository-fixture.js';
+import { injectAuditFault, injectEngineFault, traceVersionEngine } from './helpers/fault-injection.js';
+import { createBarrier } from './helpers/barrier.js';
 
 describe('VS-READ-ISOLATION', () => {
   let layout: RepositoryLayout | undefined;
@@ -73,113 +11,78 @@ describe('VS-READ-ISOLATION', () => {
     layout = undefined;
   });
 
-  it('keeps completed journal read and public inspection zero-write zero-sync', async () => {
-    layout = await createRepositoryLayout('phase2333-read-completed-', { durability: 'real' });
+  it('keeps completed journal reads and public inspection zero-write', async () => {
+    layout = await createRepositoryLayout('phase2399-read-completed-');
     const setup = await openRepository(layout, { openMode: 'create-if-absent' });
     const base = await setup.store.readPublished();
     const workspace = await setup.store.begin({ operationId: 'read-completed-begin', base });
     const operationId = 'read-completed-save';
     const version = await setup.store.save({ workspaceId: workspace.id, operationId, message: 'readonly' });
-    const observed = observedFileSystem(new NodeFileSystem({ baseDir: layout.repositoryDir }));
-    layout.fs = observed.fs;
-    const { store, readEvents } = await openRepository(layout);
-    const readerAudit = createRealAudit(layout.root, layout.durability, 'reader-audit.tsv');
-    const reader = new GitOperationJournal({
-      repositoryDir: layout.repositoryDir,
-      realGitDir: fsSync.realpathSync(path.join(layout.repositoryDir, '.git')),
-      fs: observed.fs,
-      audit: readerAudit.audit,
-      execute: realExec,
-    });
-    observed.counts.writes = 0;
-    observed.counts.syncs = 0;
+    const trace = traceVersionEngine(layout.engineProvider);
+    const { store, readEvents } = await openRepository(layout, { engineProvider: trace.engineProvider });
     const eventsBefore = await readEvents();
+    trace.calls.length = 0;
     const before = treeFact(layout.repositoryDir);
-
-    await expect(reader.read(operationId)).resolves.toMatchObject({
-      record: { kind: 'save', data: { status: 'completed', version } },
+    const engine = await layout.engineProvider.openReadonlyVersionEngine({
+      storeDir: layout.storeDir, fs: layout.fsFactory(layout.ownerRoot),
+    });
+    await expect(readOperation(engine, operationId)).resolves.toMatchObject({
+      record: { kind: 'save', status: 'completed', version },
     });
     await expect(store.inspectOperation(operationId)).resolves.toEqual({
       kind: 'save', operationId, status: 'completed', workspaceId: workspace.id, version,
     });
-    expect(observed.counts).toEqual({ writes: 0, syncs: 0 });
+    expect(trace.hits('compareAndSwapSlot')).toBe(0);
+    expect(trace.hits('appendVersion')).toBe(0);
+    expect(trace.hits('captureDirectory')).toBe(0);
+    expect(trace.hits('materializeTree')).toBe(0);
     expect(treeFact(layout.repositoryDir)).toBe(before);
     expect(await readEvents()).toEqual(eventsBefore);
-    expect(await readerAudit.readEvents()).toEqual([]);
-    readerAudit.dispose();
   });
 
-  it('keeps interleaved query and owned-action diagnostics separate per invocation', async () => {
-    layout = await createRepositoryLayout('phase2333-read-diagnostics-', { durability: 'real' });
+  it('keeps interleaved query and owned-action failures separate per invocation', async () => {
+    layout = await createRepositoryLayout('phase2399-read-diagnostics-');
     const setup = await openRepository(layout, { openMode: 'create-if-absent' });
     const base = await setup.store.readPublished();
     const workspace = await setup.store.begin({ operationId: 'read-diagnostic-begin', base });
     const queryOperation = 'read-diagnostic-save';
     await setup.store.save({ workspaceId: workspace.id, operationId: queryOperation, message: 'query' });
-    const queryWarning = 'warning: phase2333-query-readonly\n';
-    const actionWarning = 'warning: phase2333-action-owned\n';
+    const queryCause = new Error('injected readonly query failure');
     const queryBarrier = createBarrier();
-    const actionBarrier = createBarrier();
-    const queryPredicate = (args: readonly string[]): boolean =>
-      args.includes('rev-parse') && args.at(-1) === operationRef(queryOperation);
-    const actionPredicate = (args: readonly string[]): boolean =>
-      args.includes('cat-file') && args.includes('-t') && args.at(-1) === base;
-    const queryFault = injectGitFault(queryPredicate, queryWarning, queryBarrier);
-    const actionFault = injectGitFault(actionPredicate, actionWarning, actionBarrier);
-    const auditError = new Error('injected owned diagnostic audit failure');
-    const auditFault = injectAuditFault(setup.audit, 'directory_version_backend_diagnostic', auditError);
-    let actionArmed = false;
-    const execute = (async (file: string, args: string[], options: unknown) => {
-      if (queryPredicate(args)) return queryFault.execute(file as 'git', args, options as never);
-      if (actionArmed && actionPredicate(args)) return actionFault.execute(file as 'git', args, options as never);
-      return REAL_EXEC(file as 'git', args, options as never);
-    }) as typeof realExec;
-    const observed = observedFileSystem(new NodeFileSystem({ baseDir: layout.repositoryDir }));
-    layout.fs = observed.fs;
-    const { store } = await openRepository(layout, { exec: execute, audit: auditFault.audit });
-    const actionOperation = 'read-diagnostic-owned-action';
-    const queryPending = store.inspectOperation(queryOperation).catch((caught: unknown) => caught);
+    const queryFault = injectEngineFault(
+      layout.engineProvider,
+      'readSlot',
+      input => input === `op:${queryOperation}`,
+      queryCause,
+      { barrier: queryBarrier },
+    );
+    const auditError = new Error('injected owned audit failure');
+    const auditFault = injectAuditFault(setup.audit, 'snapshot_version_workspace_began', auditError);
+    const reader = await openRepository(layout, { engineProvider: queryFault.engineProvider });
+    const actor = await openRepository(layout, { audit: auditFault.audit });
+    const queryPending = reader.store.inspectOperation(queryOperation).catch((caught: unknown) => caught);
     let actionPending: Promise<unknown> | undefined;
     try {
       await queryBarrier.waitUntilReached();
-      actionArmed = true;
-      actionPending = store.begin({ operationId: actionOperation, base }).catch((caught: unknown) => caught);
-      await actionBarrier.waitUntilReached();
-      actionBarrier.release();
+      actionPending = actor.store.begin({ operationId: 'read-diagnostic-owned-action', base })
+        .catch((caught: unknown) => caught);
       const actionError = await actionPending;
-      expect(actionFault.faultHit(), 'the owned action Git boundary must be reached').toBe(true);
-      expect(auditFault.faultHit(), 'the owned diagnostic audit must be reached').toBe(true);
       expect(actionError).toMatchObject({
-        kind: 'backend_failure', cause: auditError,
-        context: { stage: 'audit', operationId: actionOperation },
+        kind: 'engine_failure', cause: auditError,
+        context: { stage: 'audit', operationId: 'read-diagnostic-owned-action' },
       });
-      const diagnosticDir = path.join(layout.repositoryDir, '.git', 'version-store', 'diagnostics');
-      const files = fsSync.readdirSync(diagnosticDir).filter(name => name.endsWith('.json'));
-      expect(files).toHaveLength(1);
-      const diagnostic = JSON.parse(fsSync.readFileSync(path.join(diagnosticDir, files[0]), 'utf8')) as {
-        diagnostic: { stderr: string };
-        auditError: { message: string };
-      };
-      expect(diagnostic.diagnostic.stderr).toBe(actionWarning);
-      expect(diagnostic.auditError.message).toBe(auditError.message);
-
-      observed.counts.writes = 0;
-      observed.counts.syncs = 0;
+      expect(auditFault.faultHit()).toBe(true);
       const beforeQueryRelease = treeFact(layout.repositoryDir);
       queryBarrier.release();
       const queryError = await queryPending;
-      expect(queryFault.faultHit(), 'the readonly query Git boundary must be reached').toBe(true);
-      expect(queryError).toBeInstanceOf(VersionStoreError);
-      if (!(queryError instanceof VersionStoreError)) throw new Error('readonly query must reject');
+      expect(queryFault.faultHit()).toBe(true);
       expect(queryError).toMatchObject({
-        kind: 'observation_failed', context: { stage: 'observe', operationId: queryOperation },
+        kind: 'engine_failure', cause: queryCause,
+        context: { operationId: queryOperation },
       });
-      expect(queryError.context.evidence).toContain(`stderr=${queryWarning}`);
-      expect(observed.counts).toEqual({ writes: 0, syncs: 0 });
       expect(treeFact(layout.repositoryDir)).toBe(beforeQueryRelease);
       expect(auditFault.hits()).toBe(1);
     } finally {
-      if (actionBarrier.reached()) actionBarrier.release();
       if (queryBarrier.reached()) queryBarrier.release();
       await queryPending;
       await actionPending;

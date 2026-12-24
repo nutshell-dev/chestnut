@@ -1,5 +1,4 @@
 import { expect } from 'vitest';
-import { TEST_CLI_PROCESS_TIMEOUT_MS } from '../../../../helpers/test-timeouts.js';
 
 /** A deterministic rendezvous: tests must observe arrival before releasing the operation. */
 export interface TestBarrier {
@@ -13,7 +12,7 @@ export interface TestBarrier {
   assertReached: () => void;
 }
 
-export function createBarrier(expectedParties = 1, timeoutMs = TEST_CLI_PROCESS_TIMEOUT_MS): TestBarrier {
+export function createBarrier(expectedParties = 1): TestBarrier {
   if (!Number.isInteger(expectedParties) || expectedParties < 1) {
     throw new Error('expectedParties must be a positive integer');
   }
@@ -34,21 +33,8 @@ export function createBarrier(expectedParties = 1, timeoutMs = TEST_CLI_PROCESS_
       if (arrivals > expectedParties) throw new Error('too many barrier arrivals');
       if (arrivals === expectedParties) markEntered();
     },
-    waitUntilReached: async () => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          entered,
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error(
-              `barrier timed out: ${arrivals}/${expectedParties} parties arrived`,
-            )), timeoutMs);
-          }),
-        ]);
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
-      }
-    },
+    // The surrounding test runner owns timeout policy; this rendezvous adds no timer.
+    waitUntilReached: () => entered,
     release: () => {
       if (didRelease) return;
       barrier.assertReached();

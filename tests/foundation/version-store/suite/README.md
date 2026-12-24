@@ -1,17 +1,16 @@
-# VersionStore replacement evidence suite
+# VersionStore behavior evidence suite
 
-This directory is the G1 shadow evidence suite for Phase 2333. It does not replace or delete the legacy tests in the parent directory.
-
-## Discovery semantics
-
-`.config/vitest.config.ts` includes `tests/**/*.test.ts` in the `fast` project. Consequently these new tests are discovered by the default fast project and run alongside the old suite. The old default remains unchanged; this phase does not claim runtime isolation, cost parity, or G4 cutover. Any Vitest discovery/configuration change requires separate approval.
+This directory tests the current L2a `VersionStore` contract on top of the L1 `VersionEngine` boundary.
 
 ## Fixture rules
 
-- Each mutating scenario owns an independent temporary repository; no mutable repository is shared between tests.
-- Business operations go through `src/foundation/version-store/index.ts` and the real Git, filesystem, and audit composition.
-- Fault helpers wrap real process/audit boundaries and expose hit counts. Tests must assert that the intended fault or barrier was reached.
-- Concurrency uses explicit rendezvous barriers rather than sleeps.
-- Private ref and legacy-record construction remains in the retained test-only fixtures; no private backend reference becomes a public contract.
+- Every mutating scenario owns an independent temporary library and an independent `createMemoryVersionEngineWorld()`.
+- Unit suites pass that world as `engineProvider` to `createVersionStore` and `inspectVersionRepository`; they never spawn Git or another child process.
+- `VersionStore`, operation identity, named-slot persistence, ordinary-directory workspaces, and `AuditLog` remain the real production implementations.
+- Fault helpers are thin `VersionEngineProvider` / `VersionEngine` decorators. Every injected fault or rendezvous must prove that its intended boundary was reached.
+- Concurrency uses explicit barriers rather than sleeps or file-level concurrent execution.
+- Corrupt records are written directly to L1 named state slots; tests do not depend on Git refs, object layout, or legacy repository formats.
 
-A6 fixed-version restricted content reading is explicitly blocked in `version-content.blocked.md`; `exportVersion` is not a substitute for that missing public capability.
+## Physical closure
+
+`real-engine.integration.test.ts` is the sole VersionStore physical integration suite in this directory. It deliberately omits `engineProvider`, composing the real L1 Git backend, `NodeFileSystem`, and `AuditLog` for the small set of scenarios that require physical durability, initialization locking, CAS retention, crash reconciliation, and deletion evidence.

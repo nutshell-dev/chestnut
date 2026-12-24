@@ -1,69 +1,100 @@
-import { execFileSync } from 'node:child_process';
 import type { AuditLog } from '../../../../../src/foundation/audit/index.js';
-import { exec as realExec } from '../../../../../src/foundation/process-exec/index.js';
-import type { OperationRecord } from '../../../../../src/foundation/version-store/operation-records.js';
-import { decodeRefCommands } from '../../operation-test-helper.js';
+import type {
+  ReadonlyVersionEngine,
+  VersionEngine,
+} from '../../../../../src/foundation/version-engine/index.js';
+import type { VersionEngineProvider } from '../../../../../src/foundation/version-store/index.js';
 import type { TestBarrier } from './barrier.js';
 
-const REAL_EXEC = realExec;
+export type VersionEngineMethod =
+  | 'captureDirectory'
+  | 'appendVersion'
+  | 'compareAndSwapSlot'
+  | 'materializeTree'
+  | 'listEntries'
+  | 'readFiles'
+  | 'diffTrees'
+  | 'readLatest'
+  | 'getVersion'
+  | 'listVersions'
+  | 'readSlot'
+  | 'stats'
+  | 'maintain';
 
-export {
-  decodeRefCommands,
-  makeSignalFailure,
-  expectRawSignalFailure,
-} from '../../operation-test-helper.js';
-
-/** Inject before a matching record CAS without routing real Git through an active spy. */
-export function failOperationRecordExec(
-  armed: { value: boolean },
-  predicate: (record: OperationRecord) => boolean,
-): typeof realExec {
-  return (async (file: string, args: string[], options: unknown) => {
-    const stdin = (options as { stdin?: string } | undefined)?.stdin;
-    const updates = file === 'git'
-      ? decodeRefCommands(args, stdin).filter(command =>
-        command.kind === 'update' && command.ref.startsWith('refs/version/operations/'))
-      : [];
-    for (const update of updates) {
-      if (!armed.value || update.next === undefined) continue;
-      const gitDirIndex = args.indexOf('--git-dir');
-      const gitDir = args[gitDirIndex + 1];
-      const raw = execFileSync('git', [
-        '--git-dir', gitDir, 'cat-file', 'blob', `${update.next}:record.json`,
-      ], { env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8' });
-      const record = JSON.parse(raw) as OperationRecord;
-      if (predicate(record)) throw new Error(`injected operation record failure: ${record.kind}`);
-    }
-    return REAL_EXEC(file as 'git', args, options as never);
-  }) as typeof realExec;
-}
-
-export interface GitFaultInjection {
-  execute: typeof realExec;
+export interface EngineFaultInjection {
+  engineProvider: VersionEngineProvider;
   hits: () => number;
   faultHit: () => boolean;
 }
 
-/** Hit one real Git boundary; an unhit injection can never produce a false green. */
-export function injectGitFault(
-  predicate: (args: readonly string[], stdin?: string) => boolean,
-  fault: { warning: string } | { cause: unknown },
-  barrier?: TestBarrier,
-): GitFaultInjection {
+/** Thin L1 decorator: inject exactly one fault before or after the selected real call. */
+export function injectEngineFault(
+  provider: VersionEngineProvider,
+  method: VersionEngineMethod,
+  predicate: (input: unknown) => boolean,
+  cause: unknown,
+  options: { after?: boolean; barrier?: TestBarrier; barrierOnly?: boolean } = {},
+): EngineFaultInjection {
   let hits = 0;
-  const execute = (async (file: string, args: string[], options: unknown) => {
-    const stdin = (options as { stdin?: string } | undefined)?.stdin;
-    if (file === 'git' && hits === 0 && predicate(args, stdin)) {
-      hits++;
-      barrier?.arrive();
-      if (barrier) await barrier.released;
-      if ('cause' in fault) throw fault.cause;
-      const result = await REAL_EXEC(file as 'git', args, options as never);
-      return { ...result, stderr: (result.stderr ?? '') + fault.warning };
-    }
-    return REAL_EXEC(file as 'git', args, options as never);
-  }) as typeof realExec;
-  return { execute, hits: () => hits, faultHit: () => hits === 1 };
+  const decorate = <T extends ReadonlyVersionEngine>(engine: T): T => new Proxy(engine, {
+    get(target, property, receiver) {
+      const value = Reflect.get(target, property, receiver) as unknown;
+      if (property !== method || typeof value !== 'function') {
+        return typeof value === 'function' ? value.bind(target) : value;
+      }
+      return async (input?: unknown) => {
+        const selected = hits === 0 && predicate(input);
+        if (selected) {
+          hits++;
+          options.barrier?.arrive();
+          if (options.barrier) await options.barrier.released;
+          if (!options.after && !options.barrierOnly) throw cause;
+        }
+        const result = await Reflect.apply(value, target, [input]) as unknown;
+        if (selected && options.after && !options.barrierOnly) throw cause;
+        return result;
+      };
+    },
+  });
+  return {
+    engineProvider: {
+      inspectVersionStore: input => provider.inspectVersionStore(input),
+      openVersionEngine: async input => decorate(await provider.openVersionEngine(input)) as VersionEngine,
+      openReadonlyVersionEngine: async input => decorate(await provider.openReadonlyVersionEngine(input)),
+    },
+    hits: () => hits,
+    faultHit: () => hits === 1,
+  };
+}
+
+export interface EngineTrace {
+  engineProvider: VersionEngineProvider;
+  calls: Array<{ method: string; input: unknown }>;
+  hits: (method: VersionEngineMethod, predicate?: (input: unknown) => boolean) => number;
+}
+
+export function traceVersionEngine(provider: VersionEngineProvider): EngineTrace {
+  const calls: EngineTrace['calls'] = [];
+  const decorate = <T extends ReadonlyVersionEngine>(engine: T): T => new Proxy(engine, {
+    get(target, property, receiver) {
+      const value = Reflect.get(target, property, receiver) as unknown;
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        calls.push({ method: String(property), input: args[0] });
+        return Reflect.apply(value, target, args) as unknown;
+      };
+    },
+  });
+  return {
+    engineProvider: {
+      inspectVersionStore: input => provider.inspectVersionStore(input),
+      openVersionEngine: async input => decorate(await provider.openVersionEngine(input)) as VersionEngine,
+      openReadonlyVersionEngine: async input => decorate(await provider.openReadonlyVersionEngine(input)),
+    },
+    calls,
+    hits: (method, predicate = () => true) =>
+      calls.filter(call => call.method === method && predicate(call.input)).length,
+  };
 }
 
 /** Wrap a real audit sink and fail only the selected business event. */

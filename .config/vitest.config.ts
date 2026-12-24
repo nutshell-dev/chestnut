@@ -482,14 +482,9 @@ const INTEGRATION_IO_FILES = [
   // Phase 2374 Step E: skill-system-installation-create has no watcher/socket/vi.mock/stdout
   // capture and now runs in fast (aligned with tests/foundation/version-store/suite/*);
   // two dead legacy skill-system-skill-pool*.test.ts paths removed.
-  // Phase 2394 Step C: VersionStore physical integration suites (durability: 'real',
-  // real AuditLog, no-fsync disabled) per design/modules/verification/l2_version_store.md
-  // (VS-INIT, VS-UPGRADE, VS-RETAIN, VS-BACKEND).
-  'tests/foundation/version-store/suite/initialization-coordination.test.ts',
-  'tests/foundation/version-store/suite/repository-format.test.ts',
-  'tests/foundation/version-store/suite/retained-resources.test.ts',
-  'tests/foundation/version-store/suite/backend-writes.test.ts',
-  'tests/foundation/version-store/suite/backend-boundary.test.ts',
+  // Phase 2399 Step C: one serial VersionStore physical closure (real NodeFileSystem,
+  // real L1 VersionEngine Git backend and real AuditLog; no engineProvider injection).
+  'tests/foundation/version-store/suite/real-engine.integration.test.ts',
   // Phase 2397 Step C: EvolutionSystem physical integration suites (real NodeFileSystem,
   // real fsync VersionStore, real AuditLog) per design/modules/verification/l4_evolution_system.md.
   'tests/integration/evolution-system-skill-pool.test.ts',
