@@ -97,4 +97,42 @@ describe('VS-RETAINED-RESOURCES', () => {
     expect((await store.history('skills/a')).some(entry => entry.version === winnerResult.version)).toBe(true);
     expect((await store.history('skills/a')).some(entry => entry.version === loser.candidate)).toBe(false);
   });
+
+  it('keeps the conflict candidate reachable through operation record parents alone after GC', async () => {
+    fixture = await createRepositoryFixture({ prefix: 'retained-parent-link-', durability: 'real' });
+    const { store, repositoryDir } = fixture;
+    const seed = await publishFiles(store, 'retained-parent-seed', 'skills/a', {
+      'skills/a/SKILL.md': 'seed\n',
+    }, null);
+    const pathRevision = await store.pathRevision(seed.version, 'skills/a');
+    expect(pathRevision).not.toBeNull();
+    const winner = await beginEdit(store, seed.version, 'retained-parent-winner', root => {
+      writeFiles(root, { 'skills/a/SKILL.md': 'winner\n' });
+    });
+    const loser = await beginEdit(store, seed.version, 'retained-parent-loser', root => {
+      writeFiles(root, { 'skills/a/SKILL.md': 'loser parent retained\n' });
+    });
+    await publishCandidate(store, 'retained-parent-winner', winner.candidate, 'skills/a', pathRevision);
+    await expect(publishCandidate(
+      store, 'retained-parent-loser', loser.candidate, 'skills/a', pathRevision,
+    )).resolves.toMatchObject({ kind: 'conflict' });
+
+    const fact = await readOperationFact(repositoryDir, 'retained-parent-loser-publish');
+    const reachable = git(repositoryDir, 'rev-list', fact.revision).split('\n');
+    expect(reachable).toContain(loser.candidate);
+
+    for (const prefix of ['refs/version/candidates/', 'refs/version/workspaces/']) {
+      const refs = git(repositoryDir, 'for-each-ref', '--format=%(refname)', prefix)
+        .split('\n').filter(Boolean);
+      for (const ref of refs) {
+        if (git(repositoryDir, 'rev-parse', ref) === loser.candidate) {
+          git(repositoryDir, 'update-ref', '-d', ref);
+        }
+      }
+    }
+
+    git(repositoryDir, 'gc', '--prune=now');
+    expect(git(repositoryDir, 'cat-file', '-t', loser.candidate)).toBe('commit');
+    expect(git(repositoryDir, 'show', `${loser.candidate}:skills/a/SKILL.md`)).toBe('loser parent retained');
+  });
 });

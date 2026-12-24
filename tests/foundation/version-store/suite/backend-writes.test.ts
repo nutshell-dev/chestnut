@@ -82,7 +82,10 @@ describe('VS-BACKEND-WRITES: real Git execution policy', () => {
       || (args.includes('config') && !args.includes('--get') && !args.includes('--get-regexp'))
       || (args.includes('symbolic-ref') && args.includes('refs/version/published')));
     expect(writes.length).toBeGreaterThan(0);
+    expect(VERSION_GIT_SYNC_ARGS).toEqual(['-c', 'core.fsync=all', '-c', 'core.fsyncMethod=fsync']);
     for (const args of writes) {
+      expect(args).toContain('core.fsync=all');
+      expect(args).toContain('core.fsyncMethod=fsync');
       for (const syncArg of VERSION_GIT_SYNC_ARGS) expect(args).toContain(syncArg);
     }
     expectChestnutIdentities(f.repositoryDir);
