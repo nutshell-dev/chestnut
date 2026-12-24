@@ -97,7 +97,7 @@ async function withRepository(
   }
 }
 
-describe('VS-OPERATION-JOURNAL', () => {
+describe.concurrent('VS-OPERATION-JOURNAL', () => {
   it('persists the exact publish input, real attempts and selected result with public traceability', async () => {
     await withRepository('phase2333-journal-facts-', async fixture => {
       const { store, repositoryDir } = fixture;

@@ -29,7 +29,7 @@ async function withRepository(
   }
 }
 
-describe('A4 COMMIT-FACT', () => {
+describe.concurrent('A4 COMMIT-FACT', () => {
   it('reports not_applied when publish fails before creating its commit', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;

@@ -22,7 +22,7 @@ async function withRepository(
   }
 }
 
-describe('VS-SPAWN-EFFICIENCY', () => {
+describe.concurrent('VS-SPAWN-EFFICIENCY', () => {
   it('keeps core operation git spawn counts within their optimized upper bounds', async () => {
     await withRepository('spawn-efficiency-', async f => {
       const trace = traceGit();

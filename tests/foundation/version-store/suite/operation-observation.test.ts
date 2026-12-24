@@ -25,7 +25,7 @@ async function withRepository(
   }
 }
 
-describe('A4 OPERATION-OBSERVATION', () => {
+describe.concurrent('A4 OPERATION-OBSERVATION', () => {
   it('exposes only the original begin/save/publish facts, including verbatim metadata', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;

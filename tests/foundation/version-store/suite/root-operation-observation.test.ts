@@ -39,7 +39,7 @@ async function withRepository(
   }
 }
 
-describe('VS-ROOT-OPERATION-OBSERVATION', () => {
+describe.concurrent('VS-ROOT-OPERATION-OBSERVATION', () => {
   it('persists and exposes the root kind, exact input, attempt and verbatim metadata', async () => {
     await withRepository('version-suite-root-observation-', async fixture => {
       const base = fixture.published;

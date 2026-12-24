@@ -88,7 +88,7 @@ function isPublishedCas(args: readonly string[], stdin?: string): boolean {
     command.kind === 'update' && command.ref === PUBLISHED);
 }
 
-describe('VS-ROOT-PUBLICATION', () => {
+describe.concurrent('VS-ROOT-PUBLICATION', () => {
   it('publishes a root commit whose parent is expected and whose tree equals the candidate tree', async () => {
     await withRepository('root-publication-success-', async f => {
       const base = f.published;

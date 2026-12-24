@@ -70,7 +70,7 @@ async function withRepository(
 }
 
 /** WORKSPACE-SCOPE: exact target reads, no journal scan, fresh observations, loud failures. */
-describe('VS-WORKSPACE-SCOPE', () => {
+describe.concurrent('VS-WORKSPACE-SCOPE', () => {
   it('touches only the target while unrelated history grows and contains corruption', async () => {
     await withRepository('phase2333-workspace-scope-', async fixture => {
       const operationId = 'scoped-target';

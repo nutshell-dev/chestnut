@@ -24,7 +24,7 @@ async function withRepository(
   }
 }
 
-describe('VERSION-CATALOG', () => {
+describe.concurrent('VERSION-CATALOG', () => {
   it('separates fixed path revisions from the advancing published catalog, including ABA bytes', async () => {
     await withRepository(async fixture => {
       const prefix = 'skills/a';

@@ -33,7 +33,7 @@ async function caught(action: () => Promise<unknown>): Promise<unknown> {
   return action().catch((error: unknown) => error);
 }
 
-describe('VS-ERRORS: stable public failures', () => {
+describe.concurrent('VS-ERRORS: stable public failures', () => {
   it('L: every public kind retains the supplied cause and complete structured context', () => {
     const kinds = [
       'invalid_argument', 'repository_incompatible', 'repository_absent', 'repo_init_failed',

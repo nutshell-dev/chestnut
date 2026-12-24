@@ -18,7 +18,7 @@ async function withRepository(
   }
 }
 
-describe('VERSION-IDENTITY', () => {
+describe.concurrent('VERSION-IDENTITY', () => {
   it('keeps opaque values byte-for-byte stable across persistence, reopen and old revisions', async () => {
     await withRepository('version-identity-stable-', async fixture => {
       const lineage = await createVersionLineage(fixture.store);

@@ -41,7 +41,7 @@ async function withRepository(
   }
 }
 
-describe('VERSION-EXPORT', () => {
+describe.concurrent('VERSION-EXPORT', () => {
   it('exports fixed bytes, modes and directories after publication advances without touching repository state', async () => {
     await withRepository(async fixture => {
       const prefix = 'skills/a';

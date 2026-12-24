@@ -24,7 +24,7 @@ async function withRepository(
   }
 }
 
-describe('A4 OPERATION-IDENTITY', () => {
+describe.concurrent('A4 OPERATION-IDENTITY', () => {
   it('replays identical begin/save/publish inputs in a new instance without new business writes', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;
