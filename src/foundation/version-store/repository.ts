@@ -1,5 +1,5 @@
 /** Neutral library observation and lock-coordinated L1 engine initialization. */
-import { isFileNotFound } from '../fs/index.js';
+import { IGNORE_PATTERN, isFileNotFound } from '../fs/index.js';
 import { formatErr, newUuid } from '../node-utils/index.js';
 import {
   VersionEngineError,
@@ -107,9 +107,21 @@ async function inspectResolved(
   const allowed = new Set([
     VERSION_REPOSITORY_DESCRIPTOR, LIBRARY_STORE_DIR, LIBRARY_WORKSPACES_DIR, VERSION_INIT_LOCK,
   ]);
-  const foreign = names.filter(name => !allowed.has(name));
+  const foreign = names.filter(name => !allowed.has(name) && !name.startsWith(IGNORE_PATTERN));
   if (foreign.length > 0) {
     return { inspection: incompatible('library contains foreign entries', foreign) };
+  }
+  const transientWrites = names.filter(name => name.startsWith(IGNORE_PATTERN));
+  if (transientWrites.length > 0) {
+    if (names.includes(VERSION_INIT_LOCK)) {
+      return {
+        inspection: {
+          kind: 'incomplete',
+          evidence: ['initialization-atomic-write-in-progress', 'initialization-lock-present'],
+        },
+      };
+    }
+    return { inspection: incompatible('library contains foreign entries', transientWrites) };
   }
 
   let raw: string | undefined;

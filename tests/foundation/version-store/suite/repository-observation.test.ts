@@ -62,6 +62,27 @@ describe('OBSERVATION: neutral four-state repository facts', () => {
     expect(treeFact(layout.repositoryDir)).toBe(before);
   });
 
+  it('treats an atomic descriptor temporary file as transient only while initialization is locked', async () => {
+    const temporary = path.join(layout.repositoryDir, '.tmp_descriptor-write');
+    const lock = path.join(layout.repositoryDir, INIT_LOCK);
+    fsSync.writeFileSync(lock, '4242');
+    fsSync.writeFileSync(temporary, 'partial');
+    const before = treeFact(layout.repositoryDir);
+    await expect(inspect()).resolves.toEqual({
+      kind: 'incomplete',
+      evidence: ['initialization-atomic-write-in-progress', 'initialization-lock-present'],
+    });
+    expect(treeFact(layout.repositoryDir)).toBe(before);
+    fsSync.rmSync(lock);
+    const unlockedBefore = treeFact(layout.repositoryDir);
+    await expect(inspect()).resolves.toEqual({
+      kind: 'incompatible',
+      reason: 'library contains foreign entries',
+      evidence: ['.tmp_descriptor-write'],
+    });
+    expect(treeFact(layout.repositoryDir)).toBe(unlockedBefore);
+  });
+
   it('incompatible foreign content is not adopted or given ownership metadata', async () => {
     fsSync.writeFileSync(path.join(layout.repositoryDir, 'foreign.txt'), 'foreign\n');
     const before = treeFact(layout.repositoryDir);
