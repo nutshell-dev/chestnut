@@ -301,6 +301,35 @@ describe.concurrent('VS-ROOT-PUBLICATION', () => {
     });
   });
 
+  it('returns conflict instead of old expected when advanced generation already has candidate tree', async () => {
+    await withRepository('root-publication-same-tree-advance-', async f => {
+      const base = f.published;
+      const { candidate } = await beginEdit(f.store, base, 'root-same-tree-cand', root => {
+        writeFiles(root, { [FILE]: 'matching-generation\n' });
+      });
+      const { candidate: intermediate } = await beginEdit(f.store, base, 'root-same-tree-mid', root => {
+        writeFiles(root, { [FILE]: 'intermediate-generation\n' });
+      });
+      const versionV1 = await publishedVersion(f.store, input('root-same-tree-v1-publish', intermediate, base));
+      const { candidate: successor } = await beginEdit(f.store, versionV1, 'root-same-tree-succ', root => {
+        writeFiles(root, { [FILE]: 'matching-generation\n' });
+      });
+      const versionV2 = await publishedVersion(f.store, input('root-same-tree-v2-publish', successor, versionV1));
+      expect(git(f.repositoryDir, 'rev-parse', `${candidate}^{tree}`))
+        .toBe(git(f.repositoryDir, 'rev-parse', `${versionV2}^{tree}`));
+      expect(versionV2).not.toBe(base);
+
+      await expect(f.store.publishRoot(input('root-same-tree-stale-publish', candidate, base))).resolves.toEqual({
+        kind: 'conflict', current: versionV2, retainedCandidate: candidate,
+      });
+      expect(await f.store.readPublished()).toBe(versionV2);
+      expect(await f.store.inspectOperation('root-same-tree-stale-publish')).toMatchObject({
+        kind: 'root_publish', status: 'completed',
+        result: { kind: 'conflict', current: versionV2, retainedCandidate: candidate },
+      });
+    });
+  });
+
   it('records noChange without advancing the ref and replays without any repository write', async () => {
     await withRepository('root-publication-nochange-', async f => {
       const base = f.published;
