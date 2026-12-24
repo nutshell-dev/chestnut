@@ -7,8 +7,8 @@ import {
   type SkillPool,
 } from '../../../src/core/evolution-system/skill-pool.js';
 import { SkillVersionError } from '../../../src/core/evolution-system/version-types.js';
-import { createNoFsyncVersionStoreAccess } from '../../helpers/version-store-exec.js';
 import {
+  createLightweightVersionStoreAccess,
   createObservedVersionStoreAccess,
   createRealAudit,
 } from './helpers/skill-pool-fixture.js';
@@ -18,6 +18,7 @@ describe('SkillPool', () => {
   let root: string;
   let poolDir: string;
   let pool: SkillPool;
+  let lightweight: ReturnType<typeof createLightweightVersionStoreAccess>;
   let observed: ReturnType<typeof createObservedVersionStoreAccess>;
   let auditHarness: ReturnType<typeof createRealAudit>;
   let sourceCounter: number;
@@ -25,7 +26,8 @@ describe('SkillPool', () => {
   beforeEach(async () => {
     root = await createTrackedTempDir('skill-pool-module-');
     poolDir = path.join(root, 'pool');
-    observed = createObservedVersionStoreAccess();
+    lightweight = createLightweightVersionStoreAccess();
+    observed = createObservedVersionStoreAccess(lightweight);
     auditHarness = createRealAudit(root, 'no-fsync');
     sourceCounter = 0;
     pool = createSkillPool({
@@ -68,7 +70,7 @@ describe('SkillPool', () => {
     await expect(pool.list()).resolves.toEqual(['alpha']);
     await expect(pool.readPublished('alpha')).resolves.toEqual({ name: 'alpha', sourceVersion: version });
     await expect(pool.loadPublished('alpha')).resolves.toBe(await fs.readFile(path.join(sourceDir, 'SKILL.md'), 'utf8'));
-    expect(observed.calls.filter(call => call.method === 'publishRoot')).toHaveLength(1);
+    expect(observed.calls.filter(call => call.method === 'publish')).toHaveLength(1);
   });
 
   it('exports the requested published bytes and rejects an unknown version without falling back', async () => {
@@ -103,7 +105,7 @@ describe('SkillPool', () => {
   });
 
   it('a half-made skill directory is not a member and blocks creation until deleted', async () => {
-    await fs.mkdir(path.join(poolDir, 'beta', 'repository'), { recursive: true });
+    await fs.mkdir(path.join(poolDir, 'beta', 'tmp'), { recursive: true });
     await expect(pool.list()).resolves.toEqual([]);
     const error = await caught(pool.createSkill({
       name: 'beta', sourceDir: await source('beta'), note: null,
@@ -116,7 +118,7 @@ describe('SkillPool', () => {
   });
 
   it('rejects creation when an orphan library exists for the name and leaves the placeholder removed', async () => {
-    await createNoFsyncVersionStoreAccess().openStore({
+    await lightweight.openStore({
       ownerRoot: root,
       libraryId: 'beta',
       fsFactory: createNoFsyncFileSystem,
@@ -148,7 +150,8 @@ describe('SkillPool', () => {
   });
 
   it('rejects a pool root that is itself a version repository', async () => {
-    await fs.mkdir(path.join(poolDir, '.git'), { recursive: true });
+    await fs.mkdir(poolDir, { recursive: true });
+    await fs.writeFile(path.join(poolDir, '.version-store-repository.json'), '{}');
     const listError = await caught(pool.list());
     expect(listError.kind).toBe('store_error');
     expect(listError.message).toContain('unsupported legacy layout');
@@ -239,7 +242,7 @@ describe('SkillPool', () => {
   });
 
   it('deleteSkill clears an orphan library when the placeholder is gone', async () => {
-    await createNoFsyncVersionStoreAccess().openStore({
+    await lightweight.openStore({
       ownerRoot: root,
       libraryId: 'alpha',
       fsFactory: createNoFsyncFileSystem,

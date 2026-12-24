@@ -3,8 +3,7 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createSkillPool, type SkillPool } from '../../../src/core/evolution-system/skill-pool.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
-import { createNoFsyncVersionStoreAccess } from '../../helpers/version-store-exec.js';
-import { createRealAudit } from './helpers/skill-pool-fixture.js';
+import { createLightweightVersionStoreAccess, createRealAudit } from './helpers/skill-pool-fixture.js';
 import { createTrackedTempDir } from '../../utils/temp.js';
 
 describe('SkillPool roster', () => {
@@ -25,7 +24,7 @@ describe('SkillPool roster', () => {
       rosterPath,
       fsFactory: dir => createNoFsyncFileSystem(dir),
       audit: auditHarness.audit,
-      versionStore: createNoFsyncVersionStoreAccess(),
+      versionStore: createLightweightVersionStoreAccess(),
     });
   });
 

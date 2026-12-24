@@ -9,11 +9,8 @@ import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
 import { SkillInstallationError } from '../../src/foundation/skill-system/index.js';
 import { createSkillPool, type SkillPool } from '../../src/core/evolution-system/skill-pool.js';
-import { makeAudit } from '../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
-import { exec as realExec } from '../../src/foundation/process-exec/index.js';
-import { interceptVersionStoreExecUnderRoot } from '../helpers/version-store-exec.js';
-import { wrapNoFsyncGitExec } from '../utils/no-fsync-git-exec.js';
+import { createRealAudit } from '../core/evolution-system/helpers/skill-pool-fixture.js';
 import { createBufferedCliOutput } from '../helpers/cli-output.js';
 
 const skillMd = (name: string, desc: string, body: string): string =>
@@ -23,6 +20,7 @@ describe('skill install create-only CLI scope', () => {
   let tmpDir: string;
   let savedRoot: string | undefined;
   let logSpy: ReturnType<typeof vi.spyOn>;
+  let auditHarness: ReturnType<typeof createRealAudit>;
 
   const buffered = createBufferedCliOutput();
   const deps = { fsFactory: (baseDir: string): FileSystem => createNoFsyncFileSystem(baseDir) };
@@ -30,17 +28,29 @@ describe('skill install create-only CLI scope', () => {
   const motionSkillDir = () => path.join(motionSkills(), 'myskill');
   const workspaceSkillDir = () => path.join(tmpDir, 'skills', 'myskill');
   const poolDir = () => path.join(tmpDir, '.chestnut', 'motion', 'clawspace', 'dispatch-skills');
+  // install 命令没有 engineProvider/createSkillVersions 注入点；保留真实 VersionStore，仅移除 Git exec 拦截。
   const makePool = (): SkillPool => createSkillPool({
     poolDir: poolDir(),
     versionStoreRoot: path.join(tmpDir, '.chestnut', 'motion'),
     rosterPath: path.join(tmpDir, '.chestnut', 'motion', 'clawspace', 'evolution', 'dispatch-skills.json'),
     fsFactory: deps.fsFactory,
-    audit: makeAudit().audit,
+    audit: auditHarness.audit,
   });
+  const installUser = (sourcePath: string) => skillInstallUserCommand(
+    deps,
+    sourcePath,
+    { audit: auditHarness.audit },
+  );
+  const installClaw = (clawId: string, skillName: string) => skillInstallClawCommand(
+    deps,
+    clawId,
+    skillName,
+    { audit: auditHarness.audit },
+  );
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('skill-install-scope-');
-    interceptVersionStoreExecUnderRoot(tmpDir, wrapNoFsyncGitExec(realExec));
+    auditHarness = createRealAudit(tmpDir, 'no-fsync');
     savedRoot = process.env.CHESTNUT_ROOT;
     process.env.CHESTNUT_ROOT = tmpDir;
     logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -49,6 +59,7 @@ describe('skill install create-only CLI scope', () => {
   });
 
   afterEach(async () => {
+    auditHarness.dispose();
     logSpy.mockRestore();
     vi.restoreAllMocks();
     if (savedRoot === undefined) delete process.env.CHESTNUT_ROOT;
@@ -65,7 +76,7 @@ describe('skill install create-only CLI scope', () => {
   }
 
   it('本地安装双目标：Motion list 真可见；workspace 根 skills 与 claws/motion 不再是目标', async () => {
-    await skillInstallUserCommand(deps, makeSkillSource('a', 'local origin', 'v1'));
+    await installUser(makeSkillSource('a', 'local origin', 'v1'));
     expect(fs.existsSync(path.join(tmpDir, '.chestnut', 'claws', 'motion'))).toBe(false);
     expect(fs.existsSync(workspaceSkillDir())).toBe(false);
     await skillListCommand(
@@ -79,13 +90,13 @@ describe('skill install create-only CLI scope', () => {
   });
 
   it('创建报告已安装/已发布；已存在目标再次安装为 target_exists 且不输出成功日志', async () => {
-    await skillInstallUserCommand(deps, makeSkillSource('a', 'origin v1', 'v1'));
-    expect(logSpy.mock.calls.map(call => call[0])).toEqual([
+    await installUser(makeSkillSource('a', 'origin v1', 'v1'));
+    expect(logSpy.mock.calls.map((call: unknown[]) => call[0])).toEqual([
       'Installed Motion self skill at .chestnut/motion/skills/myskill',
       'Published dispatch pool version of myskill',
     ]);
     logSpy.mockClear();
-    const failure = await skillInstallUserCommand(deps, makeSkillSource('b', 'origin v2', 'v2'))
+    const failure = await installUser(makeSkillSource('b', 'origin v2', 'v2'))
       .then(() => undefined, (error: unknown) => error);
     expect(failure).toBeInstanceOf(CliError);
     expect((failure as CliError).cause).toBeInstanceOf(SkillInstallationError);
@@ -100,7 +111,7 @@ describe('skill install create-only CLI scope', () => {
       note: null,
     });
 
-    const failure = await skillInstallUserCommand(deps, makeSkillSource('new', 'new', 'v1'))
+    const failure = await installUser(makeSkillSource('new', 'new', 'v1'))
       .then(() => undefined, (error: unknown) => error);
 
     expect(failure).toBeInstanceOf(CliError);
@@ -110,9 +121,9 @@ describe('skill install create-only CLI scope', () => {
   });
 
   it('池→Motion 安装（默认目标）：落 Motion 自有 skills，无 claws/motion', async () => {
-    await skillInstallUserCommand(deps, makeSkillSource('a', 'origin', 'v1'));
+    await installUser(makeSkillSource('a', 'origin', 'v1'));
     fs.rmSync(motionSkillDir(), { recursive: true, force: true });
-    await skillInstallClawCommand(deps, 'motion', 'myskill');
+    await installClaw('motion', 'myskill');
     expect(fs.existsSync(motionSkillDir())).toBe(true);
     expect(fs.existsSync(path.join(tmpDir, '.chestnut', 'claws', 'motion'))).toBe(false);
   });

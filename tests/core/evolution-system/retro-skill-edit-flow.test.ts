@@ -1,5 +1,5 @@
 /**
- * Phase 1919 Step E：复盘分支编辑工作流端到端测试（脚本化子代理，真实 Git）。
+ * Phase 1919 Step E：复盘分支编辑工作流端到端测试（真实 VersionStore + 内存 VersionEngine）。
  *
  * 两个复盘任务并发编辑同一 dispatch 技能：A 提交成功、B 收冲突（非成功信号）、
  * B 从最新版本重新 begin 并再次提交；版本历史与提交 note 中的来源
@@ -10,7 +10,7 @@
  * handler 驱动（D 已验收真实 spawn 链，本测试聚焦工作流语义）。
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { buildRetroSubagentPayload } from '../../../src/core/evolution-system/retro-scheduler.js';
@@ -33,7 +33,10 @@ import {
 } from '../../../src/core/async-task-system/index.js';
 import { newUuid } from '../../../src/foundation/node-utils/index.js';
 import { createSkillPool } from '../../../src/core/evolution-system/skill-pool.js';
-import { makeAudit } from '../../helpers/audit.js';
+import {
+  createLightweightVersionStoreAccess,
+  createRealAudit,
+} from './helpers/skill-pool-fixture.js';
 import { readSkillEditWorkspace } from '../../helpers/skill-edit-output.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { prepareRetroInputForTest } from './execution-input-fixture.js';
@@ -46,9 +49,6 @@ import {
   encodeAgentInvocation,
 } from '../../../src/foundation/command-tool/index.js';
 import { describeAgentExecutionAccess } from '../../../src/assembly/index.js';
-import { exec as realExec } from '../../../src/foundation/process-exec/index.js';
-import { interceptVersionStoreExecUnderRoot } from '../../helpers/version-store-exec.js';
-import { wrapNoFsyncGitExec } from '../../utils/no-fsync-git-exec.js';
 import { createBufferedCliOutput } from '../../helpers/cli-output.js';
 import type { CliOutput } from '../../../src/cli/output.js';
 
@@ -68,6 +68,8 @@ describe('复盘分支编辑工作流（phase 1919 Step E）', () => {
   let savedTaskEnv: string | undefined;
   let savedCallerEnv: string | undefined;
   let savedInvocationEnv: string | undefined;
+  let versionStore: ReturnType<typeof createLightweightVersionStoreAccess>;
+  let auditHarness: ReturnType<typeof createRealAudit>;
 
   const deps = {
     fsFactory: (baseDir: string): FileSystem => createNoFsyncFileSystem(baseDir),
@@ -78,7 +80,8 @@ describe('复盘分支编辑工作流（phase 1919 Step E）', () => {
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('retro edit \'flow-');
-    interceptVersionStoreExecUnderRoot(tmpDir, wrapNoFsyncGitExec(realExec));
+    versionStore = createLightweightVersionStoreAccess();
+    auditHarness = createRealAudit(tmpDir, 'no-fsync');
     savedRoot = process.env.CHESTNUT_ROOT;
     savedTaskEnv = process.env.CHESTNUT_SUBAGENT_TASK_ID;
     savedCallerEnv = process.env.CHESTNUT_CALLER_AGENT_ID;
@@ -93,7 +96,7 @@ describe('复盘分支编辑工作流（phase 1919 Step E）', () => {
   });
 
   afterEach(async () => {
-    vi.restoreAllMocks();
+    auditHarness.dispose();
     delete process.env.CHESTNUT_SUBAGENT_TASK_ID;
     delete process.env.CHESTNUT_CALLER_AGENT_ID;
     delete process.env.CHESTNUT_AGENT_INVOCATION;
@@ -124,7 +127,8 @@ describe('复盘分支编辑工作流（phase 1919 Step E）', () => {
       versionStoreRoot: motionDir(),
       rosterPath: path.join(motionDir(), 'clawspace', 'evolution', 'dispatch-skills.json'),
       fsFactory: deps.fsFactory,
-      audit: makeAudit().audit,
+      audit: auditHarness.audit,
+      versionStore,
     });
   }
 
@@ -137,10 +141,17 @@ describe('复盘分支编辑工作流（phase 1919 Step E）', () => {
       versionStoreRoot: motionDir(),
       rosterPath: path.join(motionDir(), 'clawspace', 'evolution', 'dispatch-skills.json'),
       fsFactory: deps.fsFactory,
-      audit: makeAudit().audit,
+      audit: auditHarness.audit,
+      versionStore,
     })
       .createSkill({ name, sourceDir, note: null });
   }
+
+  const createVersions: typeof createSkillVersions = options => createSkillVersions({
+    ...options,
+    versionStore,
+  });
+  const commandDeps = () => ({ createSkillVersions: createVersions, audit: auditHarness.audit });
 
   function captureStdout(): { lines: string[]; restore: () => void; text: () => string } {
     const buffered = createBufferedCliOutput();
@@ -159,7 +170,7 @@ describe('复盘分支编辑工作流（phase 1919 Step E）', () => {
       contractId: CONTRACT_ID as never,
       contractYaml: 'schema_version: 1\ntitle: t\n',
       motionFs: deps.fsFactory(path.join(tmpDir, '.chestnut', 'motion')),
-      audit: makeAudit().audit,
+      audit: auditHarness.audit,
       skillVersions: versions,
       prepareSubagentInput: prepareRetroInputForTest,
     });
@@ -206,7 +217,7 @@ describe('复盘分支编辑工作流（phase 1919 Step E）', () => {
   async function beginVia(name: string): Promise<{ editId: string; workspace: string }> {
     const cap = captureStdout();
     try {
-      await skillEditBeginCommand(deps, name);
+      await skillEditBeginCommand(deps, name, commandDeps());
     } finally {
       cap.restore();
     }
@@ -232,14 +243,14 @@ describe('复盘分支编辑工作流（phase 1919 Step E）', () => {
 
     const capA = captureStdout();
     try {
-      await runAs(taskA.id, () => skillEditSubmitCommand(deps, aBegin.editId, { reason: 'A: 日志聚合经验' }));
+      await runAs(taskA.id, () => skillEditSubmitCommand(deps, aBegin.editId, { reason: 'A: 日志聚合经验' }, commandDeps()));
     } finally {
       capA.restore();
     }
     expect(capA.text()).toContain(`Edit ${aBegin.editId} published: `);
 
     const conflictErr = await runAs(taskB.id, () =>
-      skillEditSubmitCommand(deps, bBegin.editId, { reason: 'B: retry/backoff 经验' }).catch((e: unknown) => e));
+      skillEditSubmitCommand(deps, bBegin.editId, { reason: 'B: retry/backoff 经验' }, commandDeps()).catch((e: unknown) => e));
     expect(conflictErr).toBeInstanceOf(CliError);
     expect((conflictErr as CliError).code).toBe(EXIT_EDIT_CONFLICT);
     expect((conflictErr as CliError).message).toContain('kind=conflict');
@@ -254,7 +265,7 @@ describe('复盘分支编辑工作流（phase 1919 Step E）', () => {
       SKILL_MD('report-pattern', '# Report v1\n\n## A 日志聚合\n\n## B backoff\n'));
     const capB = captureStdout();
     try {
-      await runAs(taskB.id, () => skillEditSubmitCommand(deps, bLatest.editId, { reason: 'B: retry/backoff 经验' }));
+      await runAs(taskB.id, () => skillEditSubmitCommand(deps, bLatest.editId, { reason: 'B: retry/backoff 经验' }, commandDeps()));
     } finally {
       capB.restore();
     }

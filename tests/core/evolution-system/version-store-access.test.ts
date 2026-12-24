@@ -6,7 +6,6 @@ import {
   createVersionStore,
   deleteVersionStoreLibrary,
   inspectVersionRepository,
-  openVersionStoreArchive,
 } from '../../../src/foundation/version-store/index.js';
 import { createSkillPool } from '../../../src/core/evolution-system/skill-pool.js';
 import {
@@ -35,7 +34,6 @@ describe('VersionStoreAccess seam', () => {
   it('real access is exactly the VersionStore public entries', () => {
     expect(REAL_VERSION_STORE_ACCESS.inspectRepository).toBe(inspectVersionRepository);
     expect(REAL_VERSION_STORE_ACCESS.openStore).toBe(createVersionStore);
-    expect(REAL_VERSION_STORE_ACCESS.openArchive).toBe(openVersionStoreArchive);
     expect(REAL_VERSION_STORE_ACCESS.deleteLibrary).toBe(deleteVersionStoreLibrary);
     expect(Object.isFrozen(REAL_VERSION_STORE_ACCESS)).toBe(true);
   });
@@ -47,7 +45,6 @@ describe('VersionStoreAccess seam', () => {
       const throwing: VersionStoreAccess = {
         inspectRepository: async () => { throw sentinel; },
         openStore: async () => { throw new Error('openStore must not be reached'); },
-        openArchive: async () => { throw new Error('openArchive must not be reached'); },
         deleteLibrary: async () => { throw new Error('deleteLibrary must not be reached'); },
       };
       await expect(pool(root, throwing, auditHarness.audit).readPublished('alpha')).rejects.toBe(sentinel);
@@ -63,7 +60,6 @@ describe('VersionStoreAccess seam', () => {
       const throwing: VersionStoreAccess = {
         inspectRepository: async () => ({ kind: 'ready', repositoryId: 'fixture-repository' }),
         openStore: async () => { throw sentinel; },
-        openArchive: async () => { throw new Error('openArchive must not be reached'); },
         deleteLibrary: async () => { throw new Error('deleteLibrary must not be reached'); },
       };
       await expect(pool(root, throwing, auditHarness.audit).readPublished('alpha')).rejects.toBe(sentinel);

@@ -11,10 +11,9 @@ import {
   type SkillPool,
 } from '../../../src/core/evolution-system/skill-pool.js';
 import { SkillVersionError, type SkillEditHandle } from '../../../src/core/evolution-system/version-types.js';
-import { VersionStoreError } from '../../../src/foundation/version-store/index.js';
+import { VersionStoreError, type VersionId } from '../../../src/foundation/version-store/index.js';
 import { createTrackedTempDir } from '../../utils/temp.js';
 import {
-  cloneSeededAlphaSkillPool,
   createObservedVersionStoreAccess,
   createRealAudit,
 } from './helpers/skill-pool-fixture.js';
@@ -58,10 +57,6 @@ describe('SkillPoolEdit', () => {
   }
 
   async function createSkill(name = 'alpha', note: string | null = null): Promise<void> {
-    if (name === 'alpha' && note === null) {
-      await cloneSeededAlphaSkillPool(root);
-      return;
-    }
     await pool.createSkill({ name, sourceDir: await source(name), note });
   }
 
@@ -76,7 +71,7 @@ describe('SkillPoolEdit', () => {
     return error as SkillVersionError;
   }
 
-  const editPublishCalls = () => observed.calls.filter(call => call.method === 'publishRoot'
+  const editPublishCalls = () => observed.calls.filter(call => call.method === 'publish'
     && call.operationId?.startsWith('edit-publish-') === true);
 
   it('begins an edit on an existing skill and exposes a writable content directory', async () => {
@@ -104,17 +99,14 @@ describe('SkillPoolEdit', () => {
     await expect(pool.list()).resolves.toEqual(['alpha']);
   });
 
-  it('exports the published bytes after the real repository worktree is cleared', async () => {
-    const sourceDir = await source('alpha', '# published after worktree clear\n');
+  it('exports the published bytes after the edit workspace content is cleared', async () => {
+    const sourceDir = await source('alpha', '# published after workspace clear\n');
     const publishedBytes = await fs.readFile(path.join(sourceDir, 'SKILL.md'), 'utf8');
     const { version } = await pool.createSkill({ name: 'alpha', sourceDir, note: null });
-    const repositoryDir = path.join(root, 'version-store', 'alpha', 'repository');
-    for (const entry of await fs.readdir(repositoryDir)) {
-      if (entry === '.git' || entry === '.version-store-repository.json') continue;
-      await fs.rm(path.join(repositoryDir, entry), { recursive: true, force: true });
-    }
+    const handle = await editor.beginEdit({ skillName: 'alpha' });
+    await fs.rm(handle.path, { recursive: true, force: true });
 
-    const destination = path.join(root, 'exported-after-worktree-clear');
+    const destination = path.join(root, 'exported-after-workspace-clear');
     await pool.exportPublished({ name: 'alpha', version, destination });
 
     await expect(fs.readFile(path.join(destination, 'SKILL.md'), 'utf8')).resolves.toBe(publishedBytes);
@@ -194,7 +186,8 @@ describe('SkillPoolEdit', () => {
     await expect(editor.submitEdit({ editId: handle.editId, note: null })).resolves.toEqual({
       kind: 'published', editId: handle.editId, version: handle.base,
     });
-    expect(editPublishCalls()).toHaveLength(0);
+    expect(editPublishCalls()).toHaveLength(1);
+    await expect(editor.skillHistory('alpha')).resolves.toHaveLength(1);
   });
 
   it('an unconfirmed publish surfaces the failure without guessing success', async () => {
@@ -202,9 +195,9 @@ describe('SkillPoolEdit', () => {
     const handle = await editor.beginEdit({ skillName: 'alpha' });
     await change(handle, 'alpha', '# applied before receipt\n');
     let appliedVersion: string | null = null;
-    observed.faults.failAfterApply('publishRoot', applied => {
+    observed.faults.failAfterApply('publish', (applied: { version: VersionId }) => {
       appliedVersion = applied.version;
-      return new VersionStoreError('backend_failure', 'injected publish receipt failure after apply', {
+      return new VersionStoreError('durability_unconfirmed', 'injected publish receipt failure after apply', {
         context: {
           stage: 'publish_receipt', operationId: `edit-publish-${handle.editId}`, evidence: [],
           commit: { kind: 'applied', version: applied.version },

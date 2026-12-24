@@ -48,8 +48,8 @@ describe('EvolutionSystem integration: skill pool with real VersionStore', () =>
     auditHarness.dispose();
   });
 
-  it('creates real per-skill repositories under <owner>/version-store/<skill>/repository', async () => {
-    const git = await fs.stat(path.join(root, 'version-store', 'alpha', 'repository', '.git'));
+  it('creates real per-skill stores under <owner>/version-store/<skill>/store', async () => {
+    const git = await fs.stat(path.join(root, 'version-store', 'alpha', 'store', 'repo.git'));
     expect(git.isDirectory()).toBe(true);
     const workspaces = await fs.stat(path.join(root, 'version-store', 'alpha', 'workspaces'));
     expect(workspaces.isDirectory()).toBe(true);
@@ -59,7 +59,7 @@ describe('EvolutionSystem integration: skill pool with real VersionStore', () =>
     await expect(pool.loadPublished('alpha')).resolves.toBe(alphaBytes);
   });
 
-  it('deleting a skill removes its repository and workspaces on disk', async () => {
+  it('deleting a skill removes its store and workspaces on disk', async () => {
     await pool.deleteSkill('alpha');
     await expect(fs.stat(path.join(root, 'version-store', 'alpha'))).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(fs.stat(path.join(poolDir, 'alpha'))).rejects.toMatchObject({ code: 'ENOENT' });

@@ -7,7 +7,7 @@
  * - 注入的 audit 会交给 owner（不断言 SkillSystem 的事件名）。
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { dispatchSkillListCommand } from '../../src/cli/commands/dispatch-skill-list.js';
@@ -16,11 +16,11 @@ import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
 import { createSkillVersions, SkillVersionError } from '../../src/core/evolution-system/index.js';
 import { createSkillPool } from '../../src/core/evolution-system/skill-pool.js';
-import { makeAudit } from '../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
-import { exec as realExec } from '../../src/foundation/process-exec/index.js';
-import { interceptVersionStoreExecUnderRoot } from '../helpers/version-store-exec.js';
-import { wrapNoFsyncGitExec } from '../utils/no-fsync-git-exec.js';
+import {
+  createLightweightVersionStoreAccess,
+  createRealAudit,
+} from '../core/evolution-system/helpers/skill-pool-fixture.js';
 import { createBufferedCliOutput } from '../helpers/cli-output.js';
 
 const SKILL_MD = (name: string, desc: string, body: string) =>
@@ -29,6 +29,8 @@ const SKILL_MD = (name: string, desc: string, body: string) =>
 describe('dispatch-skill list（phase 1929 Step C）', () => {
   let tmpDir: string;
   let savedRoot: string | undefined;
+  let versionStore: ReturnType<typeof createLightweightVersionStoreAccess>;
+  let auditHarness: ReturnType<typeof createRealAudit>;
 
   const buffered = createBufferedCliOutput();
   const deps = {
@@ -39,14 +41,15 @@ describe('dispatch-skill list（phase 1929 Step C）', () => {
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('dispatch-skill-list-');
-    interceptVersionStoreExecUnderRoot(tmpDir, wrapNoFsyncGitExec(realExec));
+    versionStore = createLightweightVersionStoreAccess();
+    auditHarness = createRealAudit(tmpDir, 'no-fsync');
     savedRoot = process.env.CHESTNUT_ROOT;
     process.env.CHESTNUT_ROOT = tmpDir;
     buffered.clear();
   });
 
   afterEach(async () => {
-    vi.restoreAllMocks();
+    auditHarness.dispose();
     if (savedRoot === undefined) delete process.env.CHESTNUT_ROOT;
     else process.env.CHESTNUT_ROOT = savedRoot;
     await cleanupTempDir(tmpDir);
@@ -66,7 +69,8 @@ describe('dispatch-skill list（phase 1929 Step C）', () => {
       versionStoreRoot: path.join(tmpDir, '.chestnut', 'motion'),
       rosterPath: path.join(tmpDir, '.chestnut', 'motion', 'clawspace', 'evolution', 'dispatch-skills.json'),
       fsFactory: deps.fsFactory,
-      audit: makeAudit().audit,
+      audit: auditHarness.audit,
+      versionStore,
     });
     await pool.createSkill({
       name,
@@ -74,6 +78,11 @@ describe('dispatch-skill list（phase 1929 Step C）', () => {
       note: JSON.stringify({ actor: 'user-install', reason: 'test fixture publish', sourceRefs: [src] }),
     });
   }
+
+  const createVersions: typeof createSkillVersions = options => createSkillVersions({
+    ...options,
+    versionStore,
+  });
 
   it('同名三份隔离：Motion/claw 自有副本不混入，列表只含已发布池版本', async () => {
     // Motion 自有副本（同名不同描述）
@@ -87,7 +96,7 @@ describe('dispatch-skill list（phase 1929 Step C）', () => {
     // 已发布池版本（同名不同描述）
     await publish('shared', 'dispatch pool published', '# Pool\n');
 
-    await dispatchSkillListCommand(deps);
+    await dispatchSkillListCommand(deps, { createSkillVersions: createVersions });
 
     const out = stdout();
     expect(out.startsWith('Dispatch skill pool (published):\n')).toBe(true);
@@ -116,10 +125,13 @@ describe('dispatch-skill list（phase 1929 Step C）', () => {
 
   it('审计传递：注入 audit 收到 owner 事件', async () => {
     await publish('alpha', 'pool alpha', '# Alpha\n');
-    const { audit, events } = makeAudit();
-    await dispatchSkillListCommand(deps, { audit });
-
-    expect(events.length).toBeGreaterThan(0);
+    const listAudit = createRealAudit(tmpDir, 'no-fsync', 'list-audit.tsv');
+    try {
+      await dispatchSkillListCommand(deps, { createSkillVersions: createVersions, audit: listAudit.audit });
+      expect((await listAudit.readEvents()).length).toBeGreaterThan(0);
+    } finally {
+      listAudit.dispose();
+    }
     expect(stdout()).toContain('alpha: pool alpha');
   });
 });

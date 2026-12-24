@@ -8,7 +8,6 @@ import {
 } from '../../src/core/evolution-system/skill-pool-edit.js';
 import {
   createSkillPool,
-  SKILL_CONTENT_PREFIX,
   type SkillPool,
 } from '../../src/core/evolution-system/skill-pool.js';
 import { REAL_VERSION_STORE_ACCESS } from '../../src/core/evolution-system/version-store-access.js';
@@ -110,9 +109,9 @@ describe('EvolutionSystem integration: skill pool edit with real VersionStore', 
     });
     const lib = await pool.openMember('alpha');
     await expect(lib.store.inspectOperation(`edit-publish-${handle.editId}`)).resolves.toMatchObject({
-      kind: 'root_publish', status: 'completed', metadata: 'real operation note',
+      kind: 'publish', status: 'completed', metadata: 'real operation note',
     });
-    expect(await lib.store.history(SKILL_CONTENT_PREFIX)).toHaveLength(2);
+    expect(await lib.store.history()).toHaveLength(2);
   });
 
 });
