@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import {
   createSkillPoolEdit,
@@ -11,40 +11,42 @@ import {
   type SkillPool,
 } from '../../../src/core/evolution-system/skill-pool.js';
 import { SkillVersionError, type SkillEditHandle } from '../../../src/core/evolution-system/version-types.js';
-import { REAL_VERSION_STORE_ACCESS } from '../../../src/core/evolution-system/version-store-access.js';
 import { VersionStoreError } from '../../../src/foundation/version-store/index.js';
-import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir } from '../../utils/temp.js';
 import {
-  createVersionStoreWorld,
-  type VersionStoreWorld,
-} from './doubles/version-store-world.js';
+  cloneSeededAlphaSkillPool,
+  createObservedVersionStoreAccess,
+  createRealAudit,
+} from './helpers/skill-pool-fixture.js';
 
 describe('SkillPoolEdit', () => {
   let root: string;
   let poolDir: string;
   let pool: SkillPool;
   let editor: SkillPoolEdit;
-  let world: VersionStoreWorld;
-  let events: ReturnType<typeof makeAudit>['events'];
+  let observed: ReturnType<typeof createObservedVersionStoreAccess>;
+  let auditHarness: ReturnType<typeof createRealAudit>;
   let sourceCounter: number;
 
   beforeEach(async () => {
     root = await createTrackedTempDir('skill-pool-edit-module-');
     poolDir = path.join(root, 'pool');
-    world = createVersionStoreWorld();
-    const { audit, events: recorded } = makeAudit();
-    events = recorded;
+    observed = createObservedVersionStoreAccess();
+    auditHarness = createRealAudit(root, 'no-fsync');
     sourceCounter = 0;
     const options = {
       poolDir,
       versionStoreRoot: root,
       rosterPath: path.join(root, 'clawspace', 'evolution', 'dispatch-skills.json'),
       fsFactory: (dir: string) => createNoFsyncFileSystem(dir),
-      audit,
+      audit: auditHarness.audit,
     };
-    pool = createSkillPool({ ...options, versionStore: world.access() });
+    pool = createSkillPool({ ...options, versionStore: observed.access() });
     editor = createSkillPoolEdit({ ...options, pool });
+  });
+
+  afterEach(() => {
+    auditHarness.dispose();
   });
 
   async function source(name: string, body = `# ${name} initial\n`): Promise<string> {
@@ -56,6 +58,10 @@ describe('SkillPoolEdit', () => {
   }
 
   async function createSkill(name = 'alpha', note: string | null = null): Promise<void> {
+    if (name === 'alpha' && note === null) {
+      await cloneSeededAlphaSkillPool(root);
+      return;
+    }
     await pool.createSkill({ name, sourceDir: await source(name), note });
   }
 
@@ -70,7 +76,7 @@ describe('SkillPoolEdit', () => {
     return error as SkillVersionError;
   }
 
-  const editPublishCalls = () => world.calls.filter(call => call.method === 'publishRoot'
+  const editPublishCalls = () => observed.calls.filter(call => call.method === 'publishRoot'
     && call.operationId?.startsWith('edit-publish-') === true);
 
   it('begins an edit on an existing skill and exposes a writable content directory', async () => {
@@ -99,17 +105,9 @@ describe('SkillPoolEdit', () => {
   });
 
   it('exports the published bytes after the real repository worktree is cleared', async () => {
-    const realPool = createSkillPool({
-      poolDir,
-      versionStoreRoot: root,
-      rosterPath: path.join(root, 'clawspace', 'evolution', 'dispatch-skills.json'),
-      fsFactory: dir => createNoFsyncFileSystem(dir),
-      audit: makeAudit().audit,
-      versionStore: REAL_VERSION_STORE_ACCESS,
-    });
     const sourceDir = await source('alpha', '# published after worktree clear\n');
     const publishedBytes = await fs.readFile(path.join(sourceDir, 'SKILL.md'), 'utf8');
-    const { version } = await realPool.createSkill({ name: 'alpha', sourceDir, note: null });
+    const { version } = await pool.createSkill({ name: 'alpha', sourceDir, note: null });
     const repositoryDir = path.join(root, 'version-store', 'alpha', 'repository');
     for (const entry of await fs.readdir(repositoryDir)) {
       if (entry === '.git' || entry === '.version-store-repository.json') continue;
@@ -117,7 +115,7 @@ describe('SkillPoolEdit', () => {
     }
 
     const destination = path.join(root, 'exported-after-worktree-clear');
-    await realPool.exportPublished({ name: 'alpha', version, destination });
+    await pool.exportPublished({ name: 'alpha', version, destination });
 
     await expect(fs.readFile(path.join(destination, 'SKILL.md'), 'utf8')).resolves.toBe(publishedBytes);
   });
@@ -150,6 +148,7 @@ describe('SkillPoolEdit', () => {
     const second = await editor.submitEdit({ editId: handle.editId, note: 'once' });
     expect(second).toEqual(first);
     expect(editPublishCalls()).toHaveLength(1);
+    const events = await auditHarness.readEvents();
     expect(events.filter(event => event[0] === 'skill_version_edit_published')).toHaveLength(1);
   });
 
@@ -185,6 +184,7 @@ describe('SkillPoolEdit', () => {
       status: 'saved', candidate: expect.any(String),
     });
     await expect(pool.loadPublished('alpha')).resolves.toBe(before);
+    const events = await auditHarness.readEvents();
     expect(events.some(event => event[0] === 'skill_version_edit_validation_failed')).toBe(true);
   });
 
@@ -202,7 +202,7 @@ describe('SkillPoolEdit', () => {
     const handle = await editor.beginEdit({ skillName: 'alpha' });
     await change(handle, 'alpha', '# applied before receipt\n');
     let appliedVersion: string | null = null;
-    world.faults.failAfterApply('publishRoot', applied => {
+    observed.faults.failAfterApply('publishRoot', applied => {
       appliedVersion = applied.version;
       return new VersionStoreError('backend_failure', 'injected publish receipt failure after apply', {
         context: {
@@ -218,7 +218,7 @@ describe('SkillPoolEdit', () => {
     await expect(editor.editStatus(handle.editId)).resolves.toMatchObject({
       status: 'published', version: appliedVersion,
     });
-    world.assertNoPendingFaults();
+    observed.assertNoPendingFaults();
   });
 
   it('editing a skill that is deleted fails with not_found', async () => {

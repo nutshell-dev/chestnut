@@ -8,7 +8,30 @@ import * as path from 'node:path';
 import { vi } from 'vitest';
 import * as versionModule from '../../src/foundation/version-store/index.js';
 import { createGitVersionStore } from '../../src/foundation/version-store/version-store.js';
+import { resolveLibrary } from '../../src/foundation/version-store/library-layout.js';
+import { exec as realExec } from '../../src/foundation/process-exec/index.js';
 import type { exec as ProcessExec } from '../../src/foundation/process-exec/index.js';
+import type { VersionStoreAccess } from '../../src/core/evolution-system/version-store-access.js';
+import { wrapNoFsyncGitExec } from '../utils/no-fsync-git-exec.js';
+
+/** 真实 GitVersionStore + no-fsync exec（无 vi.spyOn），仅限单模块测试使用，严禁用于集成测试。 */
+export function createNoFsyncVersionStoreAccess(): VersionStoreAccess {
+  return {
+    inspectRepository: versionModule.inspectVersionRepository,
+    openArchive: versionModule.openVersionStoreArchive,
+    deleteLibrary: versionModule.deleteVersionStoreLibrary,
+    openStore: async opts => {
+      const lib = resolveLibrary(opts);
+      return createGitVersionStore({
+        repositoryDir: lib.repositoryDir,
+        workspaceParent: lib.workspaceParent,
+        fs: lib.fs,
+        audit: opts.audit,
+        openMode: opts.openMode,
+      }, wrapNoFsyncGitExec(realExec));
+    },
+  };
+}
 
 const originalCreateVersionStore = versionModule.createVersionStore;
 

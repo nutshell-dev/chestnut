@@ -1,35 +1,36 @@
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createSkillPool, type SkillPool } from '../../../src/core/evolution-system/skill-pool.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
-import { makeAudit } from '../../helpers/audit.js';
+import { createNoFsyncVersionStoreAccess } from '../../helpers/version-store-exec.js';
+import { createRealAudit } from './helpers/skill-pool-fixture.js';
 import { createTrackedTempDir } from '../../utils/temp.js';
-import { createVersionStoreWorld, type VersionStoreWorld } from './doubles/version-store-world.js';
 
 describe('SkillPool roster', () => {
   let root: string;
   let poolDir: string;
   let rosterPath: string;
   let pool: SkillPool;
-  let world: VersionStoreWorld;
-  let events: ReturnType<typeof makeAudit>['events'];
+  let auditHarness: ReturnType<typeof createRealAudit>;
 
   beforeEach(async () => {
     root = await createTrackedTempDir('skill-pool-roster-');
     poolDir = path.join(root, 'pool');
     rosterPath = path.join(root, 'clawspace', 'evolution', 'dispatch-skills.json');
-    world = createVersionStoreWorld();
-    const { audit, events: recorded } = makeAudit();
-    events = recorded;
+    auditHarness = createRealAudit(root, 'no-fsync');
     pool = createSkillPool({
       poolDir,
       versionStoreRoot: root,
       rosterPath,
       fsFactory: dir => createNoFsyncFileSystem(dir),
-      audit,
-      versionStore: world.access(),
+      audit: auditHarness.audit,
+      versionStore: createNoFsyncVersionStoreAccess(),
     });
+  });
+
+  afterEach(() => {
+    auditHarness.dispose();
   });
 
   async function writeRoster(content: string): Promise<void> {
@@ -62,6 +63,7 @@ describe('SkillPool roster', () => {
     await writeRoster('["missing"]');
 
     await expect(pool.list()).resolves.toEqual([]);
+    const events = await auditHarness.readEvents();
     expect(events.some(event => event[0] === 'skill_load_failed'
       && event.includes('skill=missing')
       && event.includes('stage=roster_member'))).toBe(true);

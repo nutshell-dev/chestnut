@@ -1,42 +1,45 @@
 import { existsSync, promises as fs } from 'node:fs';
 import * as path from 'node:path';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import {
   createSkillPool,
   type SkillPool,
 } from '../../../src/core/evolution-system/skill-pool.js';
 import { SkillVersionError } from '../../../src/core/evolution-system/version-types.js';
+import { createNoFsyncVersionStoreAccess } from '../../helpers/version-store-exec.js';
 import {
-  createVersionStoreWorld,
-  type VersionStoreWorld,
-} from './doubles/version-store-world.js';
-import { makeAudit } from '../../helpers/audit.js';
+  createObservedVersionStoreAccess,
+  createRealAudit,
+} from './helpers/skill-pool-fixture.js';
 import { createTrackedTempDir } from '../../utils/temp.js';
 
 describe('SkillPool', () => {
   let root: string;
   let poolDir: string;
   let pool: SkillPool;
-  let world: VersionStoreWorld;
-  let events: ReturnType<typeof makeAudit>['events'];
+  let observed: ReturnType<typeof createObservedVersionStoreAccess>;
+  let auditHarness: ReturnType<typeof createRealAudit>;
   let sourceCounter: number;
 
   beforeEach(async () => {
     root = await createTrackedTempDir('skill-pool-module-');
     poolDir = path.join(root, 'pool');
-    world = createVersionStoreWorld();
-    const { audit, events: recorded } = makeAudit();
-    events = recorded;
+    observed = createObservedVersionStoreAccess();
+    auditHarness = createRealAudit(root, 'no-fsync');
     sourceCounter = 0;
     pool = createSkillPool({
       poolDir,
       versionStoreRoot: root,
       rosterPath: path.join(root, 'clawspace', 'evolution', 'dispatch-skills.json'),
       fsFactory: dir => createNoFsyncFileSystem(dir),
-      audit,
-      versionStore: world.access(),
+      audit: auditHarness.audit,
+      versionStore: observed.access(),
     });
+  });
+
+  afterEach(() => {
+    auditHarness.dispose();
   });
 
   async function source(name: string, body = `# ${name}\n`): Promise<string> {
@@ -65,7 +68,7 @@ describe('SkillPool', () => {
     await expect(pool.list()).resolves.toEqual(['alpha']);
     await expect(pool.readPublished('alpha')).resolves.toEqual({ name: 'alpha', sourceVersion: version });
     await expect(pool.loadPublished('alpha')).resolves.toBe(await fs.readFile(path.join(sourceDir, 'SKILL.md'), 'utf8'));
-    expect(world.calls.filter(call => call.method === 'publishRoot')).toHaveLength(1);
+    expect(observed.calls.filter(call => call.method === 'publishRoot')).toHaveLength(1);
   });
 
   it('exports the requested published bytes and rejects an unknown version without falling back', async () => {
@@ -77,7 +80,7 @@ describe('SkillPool', () => {
     await pool.exportPublished({ name: 'alpha', version, destination });
 
     await expect(fs.readFile(path.join(destination, 'SKILL.md'), 'utf8')).resolves.toBe(publishedBytes);
-    const unknownVersion = 'not-a-published-version';
+    const unknownVersion = '0'.repeat(40);
     const unknownDestination = path.join(root, 'exported-unknown');
     const error = await caught(pool.exportPublished({
       name: 'alpha', version: unknownVersion, destination: unknownDestination,
@@ -101,7 +104,6 @@ describe('SkillPool', () => {
 
   it('a half-made skill directory is not a member and blocks creation until deleted', async () => {
     await fs.mkdir(path.join(poolDir, 'beta', 'repository'), { recursive: true });
-    await world.seedRepository(path.join(poolDir, 'beta', 'repository'), {});
     await expect(pool.list()).resolves.toEqual([]);
     const error = await caught(pool.createSkill({
       name: 'beta', sourceDir: await source('beta'), note: null,
@@ -114,7 +116,13 @@ describe('SkillPool', () => {
   });
 
   it('rejects creation when an orphan library exists for the name and leaves the placeholder removed', async () => {
-    await world.seedRepository(path.join(root, 'version-store', 'beta', 'repository'), {});
+    await createNoFsyncVersionStoreAccess().openStore({
+      ownerRoot: root,
+      libraryId: 'beta',
+      fsFactory: createNoFsyncFileSystem,
+      audit: auditHarness.audit,
+      openMode: 'create-if-absent',
+    });
 
     const error = await caught(pool.createSkill({
       name: 'beta', sourceDir: await source('beta'), note: null,
@@ -186,32 +194,33 @@ describe('SkillPool', () => {
 
   it('a failed creation rolls back both the library and the placeholder', async () => {
     const failure = new Error('x');
-    world.faults.failBefore('begin', failure);
+    observed.faults.failBefore('begin', failure);
     const error = await pool.createSkill({
       name: 'alpha', sourceDir: await source('alpha'), note: null,
     }).catch((value: unknown) => value);
     expect(error).toBe(failure);
     expect(existsSync(path.join(poolDir, 'alpha'))).toBe(false);
     expect(existsSync(path.join(root, 'version-store', 'alpha'))).toBe(false);
-    world.assertNoPendingFaults();
+    observed.assertNoPendingFaults();
   });
 
   it('formatForContext lists each member by name and description and skips a broken member', async () => {
     await pool.createSkill({ name: 'zeta', sourceDir: await source('zeta'), note: null });
     await pool.createSkill({ name: 'alpha', sourceDir: await source('alpha'), note: null });
-    world.faults.failBefore('exportVersion', new Error('boom'));
+    observed.faults.failBefore('exportVersion', new Error('boom'));
     const output = await pool.formatForContext();
+    const events = await auditHarness.readEvents();
     expect(output).toContain('- zeta: zeta description');
     expect(output).not.toContain('- alpha:');
     expect(events.some(event => event[0] === 'skill_load_failed' && event.includes('skill=alpha'))).toBe(true);
-    world.assertNoPendingFaults();
+    observed.assertNoPendingFaults();
   });
 
   it('deleteSkill removes the library before the placeholder directory', async () => {
     await pool.createSkill({ name: 'alpha', sourceDir: await source('alpha'), note: null });
     const libraryDir = path.join(root, 'version-store', 'alpha');
     const injected = new Error('EBUSY: simulated delete failure');
-    world.faults.failBefore('deleteLibrary', injected);
+    observed.faults.failBefore('deleteLibrary', injected);
 
     const error = await caught(pool.deleteSkill('alpha'));
 
@@ -222,7 +231,7 @@ describe('SkillPool', () => {
     expect(existsSync(path.join(poolDir, 'alpha'))).toBe(true);
     expect(existsSync(libraryDir)).toBe(true);
     await expect(pool.list()).resolves.toEqual(['alpha']);
-    world.assertNoPendingFaults();
+    observed.assertNoPendingFaults();
 
     await pool.deleteSkill('alpha');
     expect(existsSync(libraryDir)).toBe(false);
@@ -230,7 +239,13 @@ describe('SkillPool', () => {
   });
 
   it('deleteSkill clears an orphan library when the placeholder is gone', async () => {
-    await world.seedRepository(path.join(root, 'version-store', 'alpha', 'repository'), {});
+    await createNoFsyncVersionStoreAccess().openStore({
+      ownerRoot: root,
+      libraryId: 'alpha',
+      fsFactory: createNoFsyncFileSystem,
+      audit: auditHarness.audit,
+      openMode: 'create-if-absent',
+    });
 
     await expect(pool.deleteSkill('alpha')).resolves.toBeUndefined();
 
