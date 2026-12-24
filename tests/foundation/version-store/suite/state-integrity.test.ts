@@ -53,7 +53,7 @@ async function withRepository(
   }
 }
 
-describe.concurrent('VS-STATE-INTEGRITY', () => {
+describe('VS-STATE-INTEGRITY', () => {
   it('uses production saveRecordStage derivation for claimed/captured/candidate/completed', () => {
     const base: SaveRecord = {
       schema: 1, kind: 'save', operationId: 'stage-fixture', workspaceId: 'ws-stage-fixture',

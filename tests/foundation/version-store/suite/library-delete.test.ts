@@ -75,7 +75,7 @@ function residueDir(address: LibraryAddress): string {
   return path.join(address.ownerRoot, 'version-store', '.deleting', address.libraryId);
 }
 
-describe.concurrent('VS-LIBRARY-DELETE', () => {
+describe('VS-LIBRARY-DELETE', () => {
   it('deletes a ready library and makes it absent', async () => {
     await withLayout('phase2345-delete-ready-', 'library', async lib => {
       await open(lib);

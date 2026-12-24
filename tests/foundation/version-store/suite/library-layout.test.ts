@@ -40,7 +40,7 @@ function inspect(address: LibraryAddress) {
   });
 }
 
-describe.concurrent('VS-LIBRARY-LAYOUT', () => {
+describe('VS-LIBRARY-LAYOUT', () => {
   it('places a library under <owner>/version-store/<id>/repository with a sibling workspaces directory', async () => {
     await withLayout('phase2345-layout-', async lib => {
       const store = await open(lib);
