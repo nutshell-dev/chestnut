@@ -494,6 +494,9 @@ const INTEGRATION_IO_FILES = [
   // real fsync VersionStore, real AuditLog) per design/modules/verification/l4_evolution_system.md.
   'tests/integration/evolution-system-skill-pool.test.ts',
   'tests/integration/evolution-system-skill-pool-edit.test.ts',
+  // Phase 2398 Step D: real L1 VersionEngine Git backend shared contract double-run
+  // plus physical durability/lock/gitlink/retainTrees integration closure (serial in file).
+  'tests/foundation/version-engine/git-backend.integration.test.ts',
 ];
 
 /**
