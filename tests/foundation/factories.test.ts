@@ -11,6 +11,7 @@ import { createDialogStore, DialogStore } from '../../src/foundation/dialog-stor
 import { createInboxReader, createOutboxWriter, OutboxWriter, MESSAGING_WRITER_LIMITS_DEFAULT } from '../../src/foundation/messaging/index.js';
 
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
+import { createMemoryVersionEngineWorld } from '../utils/memory-version-engine.js';
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
 
 let tmpDirs: string[] = [];
@@ -21,7 +22,8 @@ function mkEnv() {
   tmpDirs.push(dir);
   const fs = createNoFsyncFileSystem(dir);
   const audit = new AuditWriter(fs, 'audit.tsv', null);
-  return { dir, fs, audit };
+  const engineProvider = createMemoryVersionEngineWorld();
+  return { dir, fs, audit, engineProvider };
 }
 
 describe('L2 factories — 行为契约', () => {
@@ -32,10 +34,11 @@ describe('L2 factories — 行为契约', () => {
     tmpDirs = [];
   });
   it('所有工厂：不缓存（两次调用返回不同实例）', async () => {
-    const { dir, fs, audit } = mkEnv();
+    const { dir, fs, audit, engineProvider } = mkEnv();
     expect(createStreamWriter(fs, audit)).not.toBe(createStreamWriter(fs, audit));
     // phase 1445 Step D: createSnapshot 变 async（工厂内 init）；同一 dir 幂等
-    expect(await createSnapshot(dir, fs, audit, [])).not.toBe(await createSnapshot(dir, fs, audit, []));
+    expect(await createSnapshot(dir, fs, audit, [], undefined, engineProvider))
+      .not.toBe(await createSnapshot(dir, fs, audit, [], undefined, engineProvider));
     expect(createDialogStore(fs, 'dialog', audit, 'current.json', 'c1')).not.toBe(createDialogStore(fs, 'dialog', audit, 'current.json', 'c1'));
     expect(createInboxReader(fs, audit, '.')).not.toBe(createInboxReader(fs, audit, '.'));
     expect(createOutboxWriter('c1', dir, fs, audit, MESSAGING_WRITER_LIMITS_DEFAULT)).not.toBe(createOutboxWriter('c1', dir, fs, audit, MESSAGING_WRITER_LIMITS_DEFAULT));
@@ -108,9 +111,9 @@ describe('L2 factories — 行为契约', () => {
   });
 
   it('createStreamWriter / createSnapshot：返回类型正确（结构保底）', async () => {
-    const { dir, fs, audit } = mkEnv();
+    const { dir, fs, audit, engineProvider } = mkEnv();
     expect(createStreamWriter(fs, audit)).toBeInstanceOf(StreamWriter);
     // phase 1445 Step D: createSnapshot 变 async（工厂内 init）
-    expect(await createSnapshot(dir, fs, audit, [])).toBeInstanceOf(Snapshot);
+    expect(await createSnapshot(dir, fs, audit, [], undefined, engineProvider)).toBeInstanceOf(Snapshot);
   });
 });

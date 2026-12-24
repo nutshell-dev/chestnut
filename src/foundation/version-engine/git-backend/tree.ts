@@ -184,7 +184,7 @@ export async function captureTree(
 
   try {
     const listed = await runGit({
-      cwd: ctx.storeDir,
+      cwd: input.sourceDir,
       gitDir: ctx.repoGitDir,
       workTree: input.sourceDir,
       args: ['ls-files', '--others', '-z'],
@@ -210,7 +210,7 @@ export async function captureTree(
     if (candidates.length === 0) return ctx.emptyTree;
 
     const add = await runGit({
-      cwd: ctx.storeDir,
+      cwd: input.sourceDir,
       gitDir: ctx.repoGitDir,
       workTree: input.sourceDir,
       args: ['add', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'],
@@ -228,7 +228,7 @@ export async function captureTree(
     }
 
     const stagedRes = await runGit({
-      cwd: ctx.storeDir,
+      cwd: input.sourceDir,
       gitDir: ctx.repoGitDir,
       workTree: input.sourceDir,
       args: ['ls-files', '--stage', '-z'],
@@ -256,7 +256,7 @@ export async function captureTree(
     }
 
     const writeTree = await runGit({
-      cwd: ctx.storeDir,
+      cwd: input.sourceDir,
       gitDir: ctx.repoGitDir,
       workTree: input.sourceDir,
       args: ['write-tree'],

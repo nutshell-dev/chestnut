@@ -1,130 +1,89 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import * as path from 'path';
-import { COMMIT_THROTTLE_MS, Snapshot } from '../../../src/foundation/snapshot/snapshot.js';
-import type { FileSystem } from '../../../src/foundation/fs/types.js';
-import { makeMockAudit } from '../../helpers/audit.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fsp from 'node:fs/promises';
+import * as fsSync from 'node:fs';
+import * as path from 'node:path';
+import { COMMIT_THROTTLE_MS } from '../../../src/foundation/snapshot/snapshot.js';
+import { createSnapshotFixture, wrapEngine, type SnapshotFixture } from './helpers/fixture.js';
 
-// Helper to build a minimal mock FileSystem
-function makeMockFs(): FileSystem {
-  return {
-    exists: vi.fn(() => Promise.resolve(true)),
-    read: vi.fn(() => Promise.resolve('')),
-    writeAtomic: vi.fn(() => Promise.resolve()),
-    delete: vi.fn(() => Promise.resolve()),
-    removeDir: vi.fn(() => Promise.resolve()),
-    ensureDir: vi.fn(() => Promise.resolve()),
-    list: vi.fn(() => Promise.resolve([])),
-    realpath: vi.fn((p: string) => Promise.resolve(p)),
-    appendSync: vi.fn(),
-    statSync: vi.fn(() => ({ size: 0, mtimeMs: 0 })),
-    moveSync: vi.fn(),
-    existsSync: vi.fn(() => true),
-    listSync: vi.fn(() => []),
-    readSync: vi.fn(() => ''),
-    writeAtomicSync: vi.fn(),
-    ensureDirSync: vi.fn(),
-    deleteSync: vi.fn(),
-  } as unknown as FileSystem;
-}
+describe('Snapshot commit throttle with memory VersionEngine', () => {
+  let fixture: SnapshotFixture;
 
-const mockAudit = makeMockAudit();
-
-const { mockExec } = vi.hoisted(() => ({
-  // phase 1935 Step B: 业务上纯 stdout 的成功结果 — stdout 与 output 同义明确填写
-  mockExec: vi.fn(() => Promise.resolve({ output: '', stdout: '' })),
-}));
-
-describe('Snapshot commit throttle', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
+  beforeEach(async () => {
+    fixture = await createSnapshotFixture('snapshot-throttle-');
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
   });
 
-  it('反向 1: rapid commits within 30s — second skipped', async () => {
-    const fs = makeMockFs();
-    const snapshot = new Snapshot('/tmp/agent', fs, mockAudit, [], undefined, mockExec);
-
-    vi.clearAllMocks();
-    mockExec
-      .mockResolvedValueOnce({ output: ' M file.ts\n', stdout: ' M file.ts\n' }) // status
-      .mockResolvedValueOnce({ output: '', stdout: '' })                          // add
-      .mockResolvedValueOnce({ output: '', stdout: '' });                         // commit
-
-    const r1 = await snapshot.commit('turn-1');
-    expect(r1.ok).toBe(true);
-    expect(mockExec).toHaveBeenCalledTimes(3);
-
-    // Second commit immediately — should be throttled
-    const r2 = await snapshot.commit('turn-2');
-    expect(r2.ok).toBe(true);
-    // No additional git calls because throttle kicks in
-    expect(mockExec).toHaveBeenCalledTimes(3);
+  afterEach(async () => {
+    vi.useRealTimers();
+    await fixture.cleanup();
   });
 
-  it('反向 2: commit after 30s+ gap proceeds', async () => {
-    const fs = makeMockFs();
-    const snapshot = new Snapshot('/tmp/agent2', fs, mockAudit, [], undefined, mockExec);
+  function trackedEngine() {
+    let captures = 0;
+    let appends = 0;
+    const engineProvider = wrapEngine(fixture.world, engine => ({
+      ...engine,
+      captureDirectory: async input => {
+        captures++;
+        return engine.captureDirectory(input);
+      },
+      appendVersion: async input => {
+        appends++;
+        return engine.appendVersion(input);
+      },
+    }));
+    return { engineProvider, counts: () => ({ captures, appends }) };
+  }
 
-    vi.clearAllMocks();
-    mockExec
-      .mockResolvedValueOnce({ output: ' M file.ts\n', stdout: ' M file.ts\n' })
-      .mockResolvedValueOnce({ output: '', stdout: '' })
-      .mockResolvedValueOnce({ output: '', stdout: '' });
-
-    const r1 = await snapshot.commit('turn-a');
-    expect(r1.ok).toBe(true);
-    expect(mockExec).toHaveBeenCalledTimes(3);
-
-    // Simulate time passing beyond throttle window
-    // We need to mutate _lastCommitMs. It's private, so we use a hack.
-    (snapshot as any)._lastCommitMs = Date.now() - COMMIT_THROTTLE_MS * 2;
-
-    vi.clearAllMocks();
-    mockExec
-      .mockResolvedValueOnce({ output: ' M file2.ts\n', stdout: ' M file2.ts\n' })
-      .mockResolvedValueOnce({ output: '', stdout: '' })
-      .mockResolvedValueOnce({ output: '', stdout: '' });
-
-    const r2 = await snapshot.commit('turn-b');
-    expect(r2.ok).toBe(true);
-    expect(mockExec).toHaveBeenCalledTimes(3);
+  it('skips a changed commit inside the 30s window without capturing', async () => {
+    const tracked = trackedEngine();
+    const snapshot = fixture.makeSnapshot({ engineProvider: tracked.engineProvider });
+    await snapshot.init();
+    await fsp.writeFile(path.join(fixture.dir, 'file.ts'), 'one');
+    expect((await snapshot.commit('turn-1')).ok).toBe(true);
+    const before = tracked.counts();
+    await fsp.writeFile(path.join(fixture.dir, 'file.ts'), 'two');
+    expect((await snapshot.commit('turn-2')).ok).toBe(true);
+    expect(tracked.counts()).toEqual(before);
   });
 
-  it('P1-2: no-change commit clears persist when degraded', async () => {
-    const fs = makeMockFs();
-    const snapshot = new Snapshot('/tmp/agent', fs, mockAudit, [], undefined, mockExec);
-
-    // Seed degraded state (simulating persisted degraded from prior failure)
-    (snapshot as any).state = { kind: 'degraded', failures: 1, degradedAt: Date.now() };
-
-    vi.clearAllMocks();
-    mockExec.mockResolvedValueOnce({ output: '', stdout: '' }); // status: no changes
-
-    const r = await snapshot.commit('no-change');
-    expect(r.ok).toBe(true);
-
-    // No real git commit happened, but git status succeeded → clear persist
-    expect(fs.delete).toHaveBeenCalledTimes(1);
-    expect(fs.delete).toHaveBeenCalledWith(path.join('.git', '.snapshot-state.json'));
-    expect((snapshot as any).state.kind).toBe('ok');
+  it('captures and appends again after the throttle window', async () => {
+    const tracked = trackedEngine();
+    const snapshot = fixture.makeSnapshot({ engineProvider: tracked.engineProvider });
+    await snapshot.init();
+    await fsp.writeFile(path.join(fixture.dir, 'file.ts'), 'one');
+    await snapshot.commit('turn-a');
+    const before = tracked.counts();
+    await fsp.writeFile(path.join(fixture.dir, 'file.ts'), 'two');
+    vi.advanceTimersByTime(COMMIT_THROTTLE_MS + 1);
+    expect((await snapshot.commit('turn-b')).ok).toBe(true);
+    expect(tracked.counts()).toEqual({ captures: before.captures + 1, appends: before.appends + 1 });
   });
 
-  it('P2: throttle-skip keeps degraded state and persist', async () => {
-    const fs = makeMockFs();
-    const snapshot = new Snapshot('/tmp/agent', fs, mockAudit, [], undefined, mockExec);
+  it('clears persisted degraded state after a successful no-change observation', async () => {
+    const snapshot = fixture.makeSnapshot();
+    await snapshot.init();
+    const statePath = path.join(fixture.dir, 'snapshot', 'state.json');
+    await fsp.writeFile(statePath, JSON.stringify({ kind: 'degraded', failures: 1, degradedAt: Date.now() }));
+    await snapshot.init();
+    expect((await snapshot.commit('no-change')).ok).toBe(true);
+    expect(fsSync.existsSync(statePath)).toBe(false);
+  });
 
-    // Seed degraded state and recent commit timestamp → throttle skip
-    (snapshot as any).state = { kind: 'degraded', failures: 1, degradedAt: Date.now() };
-    (snapshot as any)._lastCommitMs = Date.now();
-
-    vi.clearAllMocks();
-
-    const r = await snapshot.commit('throttled');
-    expect(r.ok).toBe(true);
-
-    // Throttle skip = no git operation evidence → do not reset/clear
-    expect(mockExec).toHaveBeenCalledTimes(0);
-    expect(fs.delete).not.toHaveBeenCalled();
-    expect((snapshot as any).state.kind).toBe('degraded');
-    expect((snapshot as any).state.failures).toBe(1);
+  it('keeps degraded state and avoids engine operations when throttled', async () => {
+    const tracked = trackedEngine();
+    const snapshot = fixture.makeSnapshot({ engineProvider: tracked.engineProvider });
+    await snapshot.init();
+    await fsp.writeFile(path.join(fixture.dir, 'file.ts'), 'one');
+    await snapshot.commit('successful');
+    const statePath = path.join(fixture.dir, 'snapshot', 'state.json');
+    await fsp.writeFile(statePath, JSON.stringify({ kind: 'degraded', failures: 1, degradedAt: Date.now() }));
+    await snapshot.init();
+    const before = tracked.counts();
+    await fsp.writeFile(path.join(fixture.dir, 'file.ts'), 'two');
+    expect((await snapshot.commit('throttled')).ok).toBe(true);
+    expect(tracked.counts()).toEqual(before);
+    expect(JSON.parse(await fsp.readFile(statePath, 'utf8'))).toMatchObject({ kind: 'degraded', failures: 1 });
   });
 });

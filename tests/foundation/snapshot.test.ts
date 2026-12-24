@@ -1,692 +1,284 @@
-/**
- * Snapshot tests — init, commit, error recovery
- */
-
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import * as fsp from 'fs/promises';
-import * as fsSync from 'fs';
-import { execSync } from 'child_process';
-import * as path from 'path';
-import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
-import { Snapshot } from '../../src/foundation/snapshot/index.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fsp from 'node:fs/promises';
+import * as fsSync from 'node:fs';
+import * as path from 'node:path';
 import { SNAPSHOT_IGNORE_PATTERNS } from '../../src/assembly/config/snapshot-patterns.js';
-import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { SNAPSHOT_AUDIT_EVENTS } from '../../src/foundation/snapshot/audit-events.js';
-import * as processExecMod from '../../src/foundation/process-exec/index.js';  // phase 275: hoist 5 dyn imports
-import { makeMockAudit } from '../helpers/audit.js';
-
-// git 必须可用才能跑这些测试
-let gitAvailable = false;
-try { execSync('which git', { stdio: 'ignore' }); gitAvailable = true; } catch { /* git not found */ }
-
-
-describe.skipIf(!gitAvailable)('Snapshot', () => {
-
-  // ========================================================================
-  // 18 concurrent tests (per-test tempDir 独立 / 无 shared module spy)
-  // ========================================================================
-
-  describe.concurrent('pure tests', () => {
-
-    describe('init creates .git with .gitignore and initial commit', () => {
-      let tmpDir: string;
-
-      beforeEach(async () => {
-        tmpDir = await createTrackedTempDir('snap-test-');
-      });
-
-      afterEach(async () => {
-        await cleanupTempDir(tmpDir);
-      });
-
-      it('init creates .git with .gitignore and initial commit', async () => {
-      const result = await new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), ['stream.jsonl', 'audit.tsv', 'tasks/queues/results/']).init();
-      expect(result.ok).toBe(true);
-
-      // .git 目录存在
-      expect(fsSync.existsSync(path.join(tmpDir, '.git'))).toBe(true);
-
-      // .gitignore 内容正确
-      const gitignore = await fsp.readFile(path.join(tmpDir, '.gitignore'), 'utf-8');
-      expect(gitignore).toContain('stream.jsonl');
-      expect(gitignore).toContain('audit.tsv');
-      expect(gitignore).toContain('logs/');
-
-      // 有初始 commit
-      const log = execSync('git log --oneline', { cwd: tmpDir, encoding: 'utf-8' }).trim();
-      expect(log).toContain('init');
-      });
-    });
-
-    describe('init is idempotent — second call is no-op', () => {
-      let tmpDir: string;
-
-      beforeEach(async () => {
-        tmpDir = await createTrackedTempDir('snap-test-');
-      });
-
-      afterEach(async () => {
-        await cleanupTempDir(tmpDir);
-      });
-
-      it('init is idempotent — second call is no-op', async () => {
-      const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), []);
-      await snapshot.init();
-      // 手动写一个文件作为标记
-      await fsp.writeFile(path.join(tmpDir, 'marker.txt'), 'test');
-
-      const result = await snapshot.init();
-      expect(result.ok).toBe(true);
-
-      // marker.txt 应该还在（没有被 init 覆盖或重建）
-      const content = await fsp.readFile(path.join(tmpDir, 'marker.txt'), 'utf-8');
-      expect(content).toBe('test');
-      });
-    });
-
-    describe('init writes .gitignore with only DEFAULT_IGNORES when ignorePatterns is empty', () => {
-      let tmpDir: string;
-
-      beforeEach(async () => {
-        tmpDir = await createTrackedTempDir('snap-test-');
-      });
-
-      afterEach(async () => {
-        await cleanupTempDir(tmpDir);
-      });
-
-      it('init writes .gitignore with only DEFAULT_IGNORES when ignorePatterns is empty', async () => {
-      await new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), []).init();
-
-      const gitignore = await fsp.readFile(path.join(tmpDir, '.gitignore'), 'utf-8');
-      expect(gitignore).toBe('logs/\n*.tmp\n');
-      });
-    });
-
-    describe('init preserves duplicate patterns (Snapshot does not dedup)', () => {
-      let tmpDir: string;
-
-      beforeEach(async () => {
-        tmpDir = await createTrackedTempDir('snap-test-');
-      });
-
-      afterEach(async () => {
-        await cleanupTempDir(tmpDir);
-      });
-
-      it('init preserves duplicate patterns (Snapshot does not dedup)', async () => {
-      await new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), ['x', 'x', 'y']).init();
-
-      const gitignore = await fsp.readFile(path.join(tmpDir, '.gitignore'), 'utf-8');
-      expect(gitignore).toBe('x\nx\ny\nlogs/\n*.tmp\n');
-      });
-    });
-
-    describe('init writes injected patterns before DEFAULT_IGNORES', () => {
-      let tmpDir: string;
-
-      beforeEach(async () => {
-        tmpDir = await createTrackedTempDir('snap-test-');
-      });
-
-      afterEach(async () => {
-        await cleanupTempDir(tmpDir);
-      });
-
-      it('init writes injected patterns before DEFAULT_IGNORES', async () => {
-      await new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), ['injected1', 'injected2']).init();
-
-      const gitignore = await fsp.readFile(path.join(tmpDir, '.gitignore'), 'utf-8');
-      expect(gitignore).toBe('injected1\ninjected2\nlogs/\n*.tmp\n');
-      });
-    });
-
-    describe('init writes tasks/subagents/ into .gitignore (phase 512)', () => {
-      let tmpDir: string;
-
-      beforeEach(async () => {
-        tmpDir = await createTrackedTempDir('snap-test-');
-      });
-
-      afterEach(async () => {
-        await cleanupTempDir(tmpDir);
-      });
-
-      it('init writes tasks/subagents/ into .gitignore (phase 512)', async () => {
-      const s = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), SNAPSHOT_IGNORE_PATTERNS);
-      await s.init();
-
-      const gitignore = await fsp.readFile(path.join(tmpDir, '.gitignore'), 'utf-8');
-      expect(gitignore).toContain('tasks/subagents/');
-      });
-    });
-
-    describe('commit is no-op when no changes', () => {
-      let tmpDir: string;
-
-      beforeEach(async () => {
-        tmpDir = await createTrackedTempDir('snap-test-');
-      });
-
-      afterEach(async () => {
-        await cleanupTempDir(tmpDir);
-      });
-
-      it('commit is no-op when no changes', async () => {
-      const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), []);
-      await snapshot.init();
-
-      const logBefore = execSync('git log --oneline', { cwd: tmpDir, encoding: 'utf-8' }).trim();
-
-      const result = await snapshot.commit('should-not-appear');
-      expect(result.ok).toBe(true);
-
-      const logAfter = execSync('git log --oneline', { cwd: tmpDir, encoding: 'utf-8' }).trim();
-      expect(logAfter).toBe(logBefore);
-      });
-    });
-
-    describe('commit creates snapshot when there are changes', () => {
-      let tmpDir: string;
-
-      beforeEach(async () => {
-        tmpDir = await createTrackedTempDir('snap-test-');
-      });
-
-      afterEach(async () => {
-        await cleanupTempDir(tmpDir);
-      });
-
-      it('commit creates snapshot when there are changes', async () => {
-      const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), []);
-      await snapshot.init();
-
-      // 创建一个文件
-      await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-
-      const result = await snapshot.commit('add data');
-      expect(result.ok).toBe(true);
-
-      const log = execSync('git log --oneline', { cwd: tmpDir, encoding: 'utf-8' }).trim();
-      expect(log).toContain('add data');
-      });
-    });
-
-    describe('commit returns Result.err on expected failure', () => {
-      let tmpDir: string;
-
-      beforeEach(async () => {
-        tmpDir = await createTrackedTempDir('snap-test-');
-      });
-
-      afterEach(async () => {
-        await cleanupTempDir(tmpDir);
-      });
-
-      it('commit returns Result.err on expected failure', async () => {
-      const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), []);
-      await snapshot.init();
-      await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-
-      // 破坏 git 操作（删除 .git/HEAD 让 git status 失败）
-      await fsp.rm(path.join(tmpDir, '.git', 'HEAD'));
-
-      const result = await snapshot.commit('will-fail');
-      expect(result.ok).toBe(false);
-      if (!result.ok) {
-        // 删除 HEAD 后 git 报告 "not a git repository"，属于预期失败
-        expect(result.error.kind).toBe('not_a_repo');
-      }
-      });
-    });
-
-    describe('commit upgrades to error after 3 consecutive failures', () => {
-      let tmpDir: string;
-
-      beforeEach(async () => {
-        tmpDir = await createTrackedTempDir('snap-test-');
-      });
-
-      afterEach(async () => {
-        await cleanupTempDir(tmpDir);
-      });
-
-      it('commit upgrades to error after 3 consecutive failures', async () => {
-      const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), []);
-      await snapshot.init();
-      await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-
-      // 破坏 git
-      await fsp.rm(path.join(tmpDir, '.git', 'HEAD'));
-
-      const result1 = await snapshot.commit('fail-1');
-      const result2 = await snapshot.commit('fail-2');
-      const result3 = await snapshot.commit('fail-3');
-
-      expect(result1.ok).toBe(false);
-      expect(result2.ok).toBe(false);
-      expect(result3.ok).toBe(false);
-      });
-    });
-
-
-    describe('commit message with special characters works correctly', () => {
-      let tmpDir: string;
-
-      beforeEach(async () => {
-        tmpDir = await createTrackedTempDir('snap-test-');
-      });
-
-      afterEach(async () => {
-        await cleanupTempDir(tmpDir);
-      });
-
-      it('commit message with special characters works correctly', async () => {
-      const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), []);
-      await snapshot.init();
-      await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-
-      // 消息含空格和引号
-      const message = "fix: user's \"data\" file";
-      const result = await snapshot.commit(message);
-      expect(result.ok).toBe(true);
-
-      const log = execSync('git log --oneline -1', { cwd: tmpDir, encoding: 'utf-8' }).trim();
-      expect(log).toContain("fix:");
-      });
-    });
-
-    describe('commit cleans only whitelisted sync scratch dirs, leaving lifecycle dirs intact', () => {
-      let tmpDir: string;
-
-      beforeEach(async () => {
-        tmpDir = await createTrackedTempDir('snap-test-');
-      });
-
-      afterEach(async () => {
-        await cleanupTempDir(tmpDir);
-      });
-
-      it('commit cleans only whitelisted sync scratch dirs, leaving lifecycle dirs intact', async () => {
-      const fs = createNoFsyncFileSystem(tmpDir);
-      const audit = makeMockAudit();
-      const scratchDir = path.join(tmpDir, 'tasks', 'sync', 'exec');
-      const lifecycleDir = path.join(tmpDir, 'tasks', 'sync', 'shadow');
-      await fs.ensureDir(scratchDir);
-      await fs.ensureDir(lifecycleDir);
-
-      const snapshot = new Snapshot(tmpDir, fs, audit, [], [scratchDir]);
-      await snapshot.init();
-
-      // pre-populate both dirs
-      await fsp.writeFile(path.join(scratchDir, 'scratch.md'), 'scratch');
-      await fsp.writeFile(path.join(lifecycleDir, 'lifecycle.md'), 'lifecycle');
-
-      await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-      const result = await snapshot.commit('test-whitelist');
-      expect(result.ok).toBe(true);
-
-      // scratch dir 被清空重建
-      const scratchFiles = await fsp.readdir(scratchDir).catch(() => [] as string[]);
-      expect(scratchFiles).toHaveLength(0);
-
-      // lifecycle dir 保留
-      const lifecycleFiles = await fsp.readdir(lifecycleDir);
-      expect(lifecycleFiles).toContain('lifecycle.md');
-      });
-    });
-
-    describe('commit cleans multiple whitelisted dirs independently', () => {
-      let tmpDir: string;
-
-      beforeEach(async () => {
-        tmpDir = await createTrackedTempDir('snap-test-');
-      });
-
-      afterEach(async () => {
-        await cleanupTempDir(tmpDir);
-      });
-
-      it('commit cleans multiple whitelisted dirs independently', async () => {
-      const fs = createNoFsyncFileSystem(tmpDir);
-      const execDir = path.join(tmpDir, 'tasks', 'sync', 'exec');
-      const writeDir = path.join(tmpDir, 'tasks', 'sync', 'write');
-      const spawnDir = path.join(tmpDir, 'tasks', 'sync', 'spawn');
-      await fs.ensureDir(execDir);
-      await fs.ensureDir(writeDir);
-      await fs.ensureDir(spawnDir);
-
-      const snapshot = new Snapshot(tmpDir, fs, makeMockAudit(), [], [execDir, writeDir]);
-      await snapshot.init();
-
-      await fsp.writeFile(path.join(execDir, 'a.md'), 'a');
-      await fsp.writeFile(path.join(writeDir, 'b.md'), 'b');
-      await fsp.writeFile(path.join(spawnDir, 'c.md'), 'c');
-
-      await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-      const result = await snapshot.commit('test-multi-whitelist');
-      expect(result.ok).toBe(true);
-
-      expect(await fsp.readdir(execDir)).toHaveLength(0);
-      expect(await fsp.readdir(writeDir)).toHaveLength(0);
-      expect(await fsp.readdir(spawnDir)).toContain('c.md');
-      });
-    });
-
-    describe('commit skips cleanup + emits audit when caller mis-configures syncCleanupDirs with agent dir itself', () => {
-      let tmpDir: string;
-
-      beforeEach(async () => {
-        tmpDir = await createTrackedTempDir('snap-test-');
-      });
-
-      afterEach(async () => {
-        await cleanupTempDir(tmpDir);
-      });
-
-      it('commit skips cleanup + emits audit when caller mis-configures syncCleanupDirs with agent dir itself', async () => {
-      const fs = createNoFsyncFileSystem(tmpDir);
-      const audit = makeMockAudit();
-      // mis-config: syncCleanupDirs contains agent dir itself → relDir === ''
-      const snapshot = new Snapshot(tmpDir, fs, audit, [], [tmpDir]);
-      await snapshot.init();
-
-      // marker file to verify dir is not deleted
-      await fsp.writeFile(path.join(tmpDir, 'marker.txt'), 'do-not-delete');
-
-      // trigger commit
-      await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'change');
-      const result = await snapshot.commit('test-misconfig');
-      expect(result.ok).toBe(true);
-
-      // marker should still exist (guard triggered, cleanup skipped)
-      expect(fsSync.existsSync(path.join(tmpDir, 'marker.txt'))).toBe(true);
-
-      // audit should contain empty_or_escaping_relDir context
-      expect(audit.write).toHaveBeenCalledWith(
-        SNAPSHOT_AUDIT_EVENTS.SYNC_CLEAN_FAILED,
-        expect.stringContaining('dir='),
-        expect.stringContaining('empty_or_escaping_relDir'),
-        expect.stringContaining('cleanupDir='),
-      );
-      });
-    });
-
-    describe('commit skips cleanup when realpath(this.dir) fails', () => {
-      let tmpDir: string;
-
-      beforeEach(async () => {
-        tmpDir = await createTrackedTempDir('snap-test-');
-      });
-
-      afterEach(async () => {
-        vi.restoreAllMocks();
-        await cleanupTempDir(tmpDir);
-      });
-
-      it('commit skips cleanup when realpath(this.dir) fails', async () => {
-      const baseFs = createNoFsyncFileSystem(tmpDir);
-      const fs = Object.create(baseFs);
-      const eioErr = Object.assign(new Error('EIO'), { code: 'EIO' });
-      fs.realpath = vi.fn().mockImplementation(async (dir: string) => {
-        if (dir === tmpDir) {
-          throw eioErr;
+import { VersionEngineError } from '../../src/foundation/version-engine/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
+import {
+  createSnapshotFixture,
+  wrapEngine,
+  type SnapshotFixture,
+} from './snapshot/helpers/fixture.js';
+
+describe('Snapshot with memory VersionEngine', () => {
+  let fixture: SnapshotFixture;
+
+  beforeEach(async () => {
+    fixture = await createSnapshotFixture('snap-test-');
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await fixture.cleanup();
+  });
+
+  function failingAppend(shouldFail: () => boolean) {
+    let hits = 0;
+    const engineProvider = wrapEngine(fixture.world, engine => ({
+      ...engine,
+      appendVersion: async input => {
+        if (shouldFail()) {
+          hits++;
+          throw new VersionEngineError('engine_failure', 'injected append failure', { stage: 'append_version' });
         }
-        return baseFs.realpath(dir);
-      });
+        return engine.appendVersion(input);
+      },
+    }));
+    return { engineProvider, hits: () => hits };
+  }
 
-      const audit = makeMockAudit();
-      const scratchDir = path.join(tmpDir, 'tasks', 'sync', 'exec');
-      const snapshot = new Snapshot(tmpDir, fs, audit, [], [scratchDir]);
-      await snapshot.init();
-
-      await baseFs.ensureDir('tasks/sync/exec');
-      await fsp.writeFile(path.join(scratchDir, 'scratch.md'), 'scratch');
-      await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-
-      const result = await snapshot.commit('test-realpath-dir-fail');
-      expect(result.ok).toBe(true);
-
-      // realpath failure on this.dir should be audited
-      expect(audit.write).toHaveBeenCalledWith(
-        SNAPSHOT_AUDIT_EVENTS.REALPATH_FAILED,
-        expect.stringContaining('dir='),
-        expect.stringContaining('EIO'),
-      );
-
-      // cleanup should have been skipped: scratch file remains
-      expect(fsSync.existsSync(path.join(scratchDir, 'scratch.md'))).toBe(true);
-      });
+  it('init creates snapshot/store, JSON ignore rules and an initial version', async () => {
+    const snapshot = fixture.makeSnapshot({
+      ignorePatterns: ['stream.jsonl', 'audit.tsv', 'tasks/queues/results/'],
     });
+    expect((await snapshot.init()).ok).toBe(true);
+    expect(fsSync.existsSync(path.join(fixture.dir, 'snapshot', 'store'))).toBe(true);
+    expect(fsSync.existsSync(path.join(fixture.dir, '.git'))).toBe(false);
+    expect(fsSync.existsSync(path.join(fixture.dir, '.gitignore'))).toBe(false);
+    const ignores = JSON.parse(await fsp.readFile(path.join(fixture.dir, 'snapshot', 'ignore-patterns.json'), 'utf8'));
+    expect(ignores).toEqual(['stream.jsonl', 'audit.tsv', 'tasks/queues/results/', 'logs/', '*.tmp']);
+    const engine = await fixture.openReadonly();
+    expect((await engine.readLatest())?.summary).toBe('init');
   });
 
-  // ========================================================================
-  // 3 sequential tests (vi.spyOn shared module reference / 不能 concurrent)
-  // ========================================================================
-
-  describe('init failure paths (sequential / shared spy)', () => {
-    let tmpDir: string;
-
-    beforeEach(async () => {
-      tmpDir = await createTrackedTempDir('snap-test-');
-    });
-
-    afterEach(async () => {
-      vi.restoreAllMocks();
-      await cleanupTempDir(tmpDir);
-    });
-
-    it('init returns Result.err on expected failure and cleans up .git', async () => {
-    const processExec = processExecMod.exec;
-    const execSpy = vi.spyOn(processExecMod, 'exec');
-    let initCalled = false;
-    execSpy.mockImplementation(async (cmd: string, args: string[], opts: any) => {
-      const fullCmd = `${cmd} ${args.join(' ')}`;
-      // git init 正常执行
-      if (fullCmd.includes('git') && fullCmd.includes('init') && !initCalled) {
-        initCalled = true;
-        return processExec(cmd, args, opts);
-      }
-      // git config 抛异常（模拟预期失败）
-      if (fullCmd.includes('config')) {
-        const err = new Error('mock config failure') as any;
-        err.exitCode = 1;
-        err.stderr = '';
-        throw err;
-      }
-      // 其他 git 命令正常
-      return processExec(cmd, args, opts);
-    });
-
-    const audit = makeMockAudit();
-    const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), audit, []);
-    const result = await snapshot.init();
-
-    expect(result.ok).toBe(false);
-    // .git 应被清理
-    expect(fsSync.existsSync(path.join(tmpDir, '.git'))).toBe(false);
-    expect(audit.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.INIT_FAILED,
-      expect.stringContaining('dir='),
-      expect.stringContaining('kind='),
-    );
-    });
-
-    it('init throws on unexpected failure (ENOENT)', async () => {
-    const execSpy = vi.spyOn(processExecMod, 'exec');
-    execSpy.mockImplementation(async (cmd: string, args: string[], opts: any) => {
-      const err = new Error('ENOENT: git not found') as any;
-      err.code = 'ENOENT';
-      throw err;
-    });
-
-    const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), []);
-    await expect(snapshot.init()).rejects.toThrow();
-    });
-
-    it('init returns Result.err even when cleanup itself fails (best-effort cleanup)', async () => {
-    const processExec = processExecMod.exec;
-    const execSpy = vi.spyOn(processExecMod, 'exec');
-    let initCalled = false;
-    execSpy.mockImplementation(async (cmd: string, args: string[], opts: any) => {
-      const fullCmd = `${cmd} ${args.join(' ')}`;
-      if (fullCmd.includes('git') && fullCmd.includes('init') && !initCalled) {
-        initCalled = true;
-        return processExec(cmd, args, opts);
-      }
-      if (fullCmd.includes('config')) {
-        const err = new Error('mock config failure') as any;
-        err.exitCode = 1;
-        err.stderr = '';
-        throw err;
-      }
-      return processExec(cmd, args, opts);
-    });
-
-    // 注入一个 fs 实现 / removeDir 抛
-    const baseFs = createNoFsyncFileSystem(tmpDir);
-    const fs = Object.create(baseFs);
-    fs.removeDir = vi.fn().mockRejectedValue(new Error('mock cleanup failure'));
-
-    const audit = makeMockAudit();
-    const snapshot = new Snapshot(tmpDir, fs, audit, []);
-
-    // 关键：init 不抛 / 仍返 Result.err
-    const result = await snapshot.init();
-    expect(result.ok).toBe(false);
-
-    // audit 含 cleanup failure + init failed
-    expect(audit.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.INIT_CLEANUP_FAILED,
-      expect.stringContaining('dir='),
-      expect.stringContaining('reason=mock cleanup failure'),
-    );
-    expect(audit.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.INIT_FAILED,
-      expect.stringContaining('dir='),
-      expect.stringContaining('kind='),
-    );
-    });
-  });
-
-  // Moved out of describe.concurrent: vi.fn() mocks on Object.create(baseFs)
-  // interfere with concurrent sibling tests, causing "path.relative received undefined".
-  // Moved out of describe.concurrent: degraded counter tests rely on consecutive
-  // failure state across multiple commits; concurrent siblings make DEGRADED counts drift.
-  describe('commit writes snapshot_degraded audit at exactly 3 consecutive failures', () => {
-    let tmpDir: string;
-
-    beforeEach(async () => {
-      tmpDir = await createTrackedTempDir('snap-test-');
-    });
-
-    afterEach(async () => {
-      await cleanupTempDir(tmpDir);
-    });
-
-    it('commit writes snapshot_degraded audit at exactly 3 consecutive failures', async () => {
-    const audit = makeMockAudit();
-    const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), audit, []);
+  it('init is idempotent and preserves business files', async () => {
+    const snapshot = fixture.makeSnapshot();
     await snapshot.init();
-    await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
+    await fsp.writeFile(path.join(fixture.dir, 'marker.txt'), 'test');
+    expect((await snapshot.init()).ok).toBe(true);
+    expect(await fsp.readFile(path.join(fixture.dir, 'marker.txt'), 'utf8')).toBe('test');
+  });
 
-    // 破坏 git
-    await fsp.rm(path.join(tmpDir, '.git', 'HEAD'));
+  it('init writes only default rules when no patterns are injected', async () => {
+    await fixture.makeSnapshot().init();
+    const ignores = JSON.parse(await fsp.readFile(path.join(fixture.dir, 'snapshot', 'ignore-patterns.json'), 'utf8'));
+    expect(ignores).toEqual(['logs/', '*.tmp']);
+  });
 
+  it('init preserves duplicate injected patterns', async () => {
+    await fixture.makeSnapshot({ ignorePatterns: ['x', 'x', 'y'] }).init();
+    const ignores = JSON.parse(await fsp.readFile(path.join(fixture.dir, 'snapshot', 'ignore-patterns.json'), 'utf8'));
+    expect(ignores).toEqual(['x', 'x', 'y', 'logs/', '*.tmp']);
+  });
+
+  it('init writes assembly patterns including tasks/subagents/', async () => {
+    await fixture.makeSnapshot({ ignorePatterns: SNAPSHOT_IGNORE_PATTERNS }).init();
+    const ignores = JSON.parse(await fsp.readFile(path.join(fixture.dir, 'snapshot', 'ignore-patterns.json'), 'utf8'));
+    expect(ignores).toContain('tasks/subagents/');
+  });
+
+  it('commit is a no-op when the captured tree is unchanged', async () => {
+    const snapshot = fixture.makeSnapshot();
+    await snapshot.init();
+    const engine = await fixture.openReadonly();
+    const before = (await engine.readLatest())?.id;
+    expect((await snapshot.commit('should-not-appear')).ok).toBe(true);
+    expect((await engine.readLatest())?.id).toBe(before);
+    expect((await engine.listVersions())).toHaveLength(1);
+  });
+
+  it('commit appends a version when business content changes', async () => {
+    const snapshot = fixture.makeSnapshot();
+    await snapshot.init();
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
+    expect((await snapshot.commit('add data')).ok).toBe(true);
+    const engine = await fixture.openReadonly();
+    expect((await engine.readLatest())?.summary).toBe('add data');
+    expect((await engine.listVersions())).toHaveLength(2);
+  });
+
+  it('commit returns a structured error on an expected engine failure', async () => {
+    const failure = failingAppend(() => true);
+    let initialized = false;
+    const snapshot = fixture.makeSnapshot({
+      engineProvider: failingAppend(() => initialized).engineProvider,
+    });
+    expect(failure.hits()).toBe(0);
+    await snapshot.init();
+    initialized = true;
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
+    const result = await snapshot.commit('will-fail');
+    expect(result).toMatchObject({ ok: false, error: { kind: 'uncategorized', persistFailed: false } });
+  });
+
+  it('commit preserves special-character messages', async () => {
+    const snapshot = fixture.makeSnapshot();
+    await snapshot.init();
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
+    const message = "fix: user's \"data\" file";
+    expect((await snapshot.commit(message)).ok).toBe(true);
+    expect((await (await fixture.openReadonly()).readLatest())?.summary).toBe(message);
+  });
+
+  it('commit cleans only whitelisted scratch directories', async () => {
+    const scratchDir = path.join(fixture.dir, 'tasks', 'sync', 'exec');
+    const lifecycleDir = path.join(fixture.dir, 'tasks', 'sync', 'shadow');
+    await fixture.fs.ensureDir(scratchDir);
+    await fixture.fs.ensureDir(lifecycleDir);
+    const snapshot = fixture.makeSnapshot({ syncCleanupDirs: [scratchDir] });
+    await snapshot.init();
+    await fsp.writeFile(path.join(scratchDir, 'scratch.md'), 'scratch');
+    await fsp.writeFile(path.join(lifecycleDir, 'lifecycle.md'), 'lifecycle');
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
+    expect((await snapshot.commit('test-whitelist')).ok).toBe(true);
+    expect(await fsp.readdir(scratchDir)).toHaveLength(0);
+    expect(await fsp.readdir(lifecycleDir)).toContain('lifecycle.md');
+  });
+
+  it('commit cleans multiple whitelisted directories independently', async () => {
+    const execDir = path.join(fixture.dir, 'tasks', 'sync', 'exec');
+    const writeDir = path.join(fixture.dir, 'tasks', 'sync', 'write');
+    const spawnDir = path.join(fixture.dir, 'tasks', 'sync', 'spawn');
+    for (const dir of [execDir, writeDir, spawnDir]) await fixture.fs.ensureDir(dir);
+    const snapshot = fixture.makeSnapshot({ syncCleanupDirs: [execDir, writeDir] });
+    await snapshot.init();
+    await fsp.writeFile(path.join(execDir, 'a.md'), 'a');
+    await fsp.writeFile(path.join(writeDir, 'b.md'), 'b');
+    await fsp.writeFile(path.join(spawnDir, 'c.md'), 'c');
+    expect((await snapshot.commit('test-multi-whitelist')).ok).toBe(true);
+    expect(await fsp.readdir(execDir)).toHaveLength(0);
+    expect(await fsp.readdir(writeDir)).toHaveLength(0);
+    expect(await fsp.readdir(spawnDir)).toContain('c.md');
+  });
+
+  it('skips cleanup and audits a cleanup dir equal to the Snapshot root', async () => {
+    const snapshot = fixture.makeSnapshot({ syncCleanupDirs: [fixture.dir] });
+    await snapshot.init();
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'change');
+    expect((await snapshot.commit('test-misconfig')).ok).toBe(true);
+    const events = await fixture.readEvents();
+    expect(events).toContainEqual([
+      SNAPSHOT_AUDIT_EVENTS.SYNC_CLEAN_FAILED,
+      `dir=${fixture.dir}`,
+      'context=empty_or_escaping_relDir',
+      `cleanupDir=${fixture.dir}`,
+    ]);
+  });
+
+  it('skips cleanup and audits when realpath(Snapshot root) fails', async () => {
+    const baseFs = createNoFsyncFileSystem(fixture.dir);
+    const failingFs = Object.create(baseFs) as typeof baseFs;
+    failingFs.realpath = vi.fn().mockImplementation(async (dir: string) => {
+      if (dir === fixture.dir) throw Object.assign(new Error('EIO'), { code: 'EIO' });
+      return baseFs.realpath(dir);
+    });
+    const scratchDir = path.join(fixture.dir, 'tasks', 'sync', 'exec');
+    const snapshot = fixture.makeSnapshot({ fs: failingFs, syncCleanupDirs: [scratchDir] });
+    await snapshot.init();
+    await baseFs.ensureDir(scratchDir);
+    await fsp.writeFile(path.join(scratchDir, 'scratch.md'), 'scratch');
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
+    expect((await snapshot.commit('test-realpath-dir-fail')).ok).toBe(true);
+    const events = await fixture.readEvents();
+    expect(events.some(event => event[0] === SNAPSHOT_AUDIT_EVENTS.REALPATH_FAILED
+      && event.includes(`dir=${fixture.dir}`) && event.some(col => col.includes('EIO')))).toBe(true);
+    expect(fsSync.existsSync(path.join(scratchDir, 'scratch.md'))).toBe(true);
+  });
+
+  it('init returns an expected engine error and cleans snapshot/', async () => {
+    const engineProvider = {
+      ...fixture.world,
+      openVersionEngine: async () => {
+        throw new VersionEngineError('engine_failure', 'injected open failure', { stage: 'open' });
+      },
+    };
+    const result = await fixture.makeSnapshot({ engineProvider }).init();
+    expect(result.ok).toBe(false);
+    expect(fsSync.existsSync(path.join(fixture.dir, 'snapshot'))).toBe(false);
+    expect((await fixture.readEvents()).some(event => event[0] === SNAPSHOT_AUDIT_EVENTS.INIT_FAILED
+      && event.includes('kind=uncategorized'))).toBe(true);
+  });
+
+  it('init rethrows an unexpected system error', async () => {
+    const engineProvider = {
+      ...fixture.world,
+      openVersionEngine: async () => {
+        throw Object.assign(new Error('ENOENT: engine unavailable'), { code: 'ENOENT' });
+      },
+    };
+    await expect(fixture.makeSnapshot({ engineProvider }).init()).rejects.toThrow('ENOENT');
+  });
+
+  it('init preserves its result when best-effort cleanup also fails', async () => {
+    const baseFs = createNoFsyncFileSystem(fixture.dir);
+    const failingFs = Object.create(baseFs) as typeof baseFs;
+    failingFs.removeDir = vi.fn().mockRejectedValue(new Error('mock cleanup failure'));
+    const engineProvider = {
+      ...fixture.world,
+      openVersionEngine: async () => {
+        throw new VersionEngineError('engine_failure', 'injected open failure', { stage: 'open' });
+      },
+    };
+    const result = await fixture.makeSnapshot({ fs: failingFs, engineProvider }).init();
+    expect(result.ok).toBe(false);
+    const events = await fixture.readEvents();
+    expect(events.some(event => event[0] === SNAPSHOT_AUDIT_EVENTS.INIT_CLEANUP_FAILED
+      && event.some(col => col.includes('mock cleanup failure')))).toBe(true);
+    expect(events.some(event => event[0] === SNAPSHOT_AUDIT_EVENTS.INIT_FAILED)).toBe(true);
+  });
+
+  it('emits snapshot_degraded exactly on the third consecutive failure', async () => {
+    let armed = false;
+    const failure = failingAppend(() => armed);
+    const snapshot = fixture.makeSnapshot({ engineProvider: failure.engineProvider });
+    await snapshot.init();
+    armed = true;
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
     await snapshot.commit('fail-1');
     await snapshot.commit('fail-2');
-    expect(audit.write).not.toHaveBeenCalledWith(SNAPSHOT_AUDIT_EVENTS.DEGRADED, expect.anything(), expect.anything());
-
+    expect((await fixture.readEvents()).filter(event => event[0] === SNAPSHOT_AUDIT_EVENTS.DEGRADED)).toHaveLength(0);
     await snapshot.commit('fail-3');
-    expect(audit.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.DEGRADED,
-      expect.stringContaining('dir='),
-      expect.stringContaining('consecutive=3'),
-    );
-    });
+    expect(failure.hits()).toBe(3);
+    expect((await fixture.readEvents()).filter(event => event[0] === SNAPSHOT_AUDIT_EVENTS.DEGRADED))
+      .toEqual([[SNAPSHOT_AUDIT_EVENTS.DEGRADED, `dir=${fixture.dir}`, 'consecutive=3']]);
   });
 
-  describe('commit does not write snapshot_degraded on 4th+ failure', () => {
-    let tmpDir: string;
-
-    beforeEach(async () => {
-      tmpDir = await createTrackedTempDir('snap-test-');
-    });
-
-    afterEach(async () => {
-      await cleanupTempDir(tmpDir);
-    });
-
-    it('commit does not write snapshot_degraded on 4th+ failure', async () => {
-    const audit = makeMockAudit();
-    const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), audit, []);
+  it('does not repeat snapshot_degraded on fourth and later failures', async () => {
+    let armed = false;
+    const failure = failingAppend(() => armed);
+    const snapshot = fixture.makeSnapshot({ engineProvider: failure.engineProvider });
     await snapshot.init();
-    await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-    await fsp.rm(path.join(tmpDir, '.git', 'HEAD'));
-
-    await snapshot.commit('fail-1');
-    await snapshot.commit('fail-2');
-    await snapshot.commit('fail-3'); // 写一次 degraded
-    await snapshot.commit('fail-4');
-    await snapshot.commit('fail-5');
-
-    const degradedCalls = audit.write.mock.calls.filter((c: any[]) => c[0] === SNAPSHOT_AUDIT_EVENTS.DEGRADED);
-    expect(degradedCalls).toHaveLength(1);
-    });
+    armed = true;
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
+    for (let index = 1; index <= 5; index++) await snapshot.commit(`fail-${index}`);
+    expect(failure.hits()).toBe(5);
+    expect((await fixture.readEvents()).filter(event => event[0] === SNAPSHOT_AUDIT_EVENTS.DEGRADED)).toHaveLength(1);
   });
 
-  describe('commit() syncDir double-fail emits both SYNC_CLEAN_FAILED + SYNC_RESTORE_FAILED', () => {
-    let tmpDir: string;
-
-    beforeEach(async () => {
-      tmpDir = await createTrackedTempDir('snap-test-');
+  it('emits restore failure before clean failure when cleanup has a double failure', async () => {
+    const baseFs = createNoFsyncFileSystem(fixture.dir);
+    const failingFs = Object.create(baseFs) as typeof baseFs;
+    let armed = false;
+    failingFs.realpath = vi.fn().mockImplementation(async (dir: string) => dir);
+    failingFs.list = vi.fn().mockImplementation(async (dir: string, options?: object) => {
+      if (armed) throw new Error('mock list failure');
+      return baseFs.list(dir, options);
     });
-
-    afterEach(async () => {
-      await cleanupTempDir(tmpDir);
-    });
-
-    it('commit() syncDir double-fail emits both SYNC_CLEAN_FAILED + SYNC_RESTORE_FAILED', async () => {
-    const baseFs = createNoFsyncFileSystem(tmpDir);
-    let ensureDirCallCount = 0;
-    const fs = Object.create(baseFs);
-    // phase 998 H.3: realpath is called first, then list. Mock realpath to succeed and list to fail
-    // so that catch -> ensureDir restore path is triggered.
-    fs.realpath = vi.fn().mockImplementation(async (dir: string) => dir);
-    fs.list = vi.fn().mockRejectedValue(new Error('mock list failure'));
-    fs.ensureDir = vi.fn().mockImplementation(async (dir: string) => {
-      ensureDirCallCount++;
-      if (ensureDirCallCount <= 1) {
-        throw new Error(`mock ensureDir failure #${ensureDirCallCount}`);
-      }
+    failingFs.ensureDir = vi.fn().mockImplementation(async (dir: string) => {
+      if (armed) throw new Error('mock ensureDir failure');
       return baseFs.ensureDir(dir);
     });
-
-    const audit = makeMockAudit();
-    const scratchDir = path.join(tmpDir, 'tasks', 'sync', 'exec');
-    const snapshot = new Snapshot(tmpDir, fs, audit, [], [scratchDir]);
+    const scratchDir = path.join(fixture.dir, 'tasks', 'sync', 'exec');
+    const snapshot = fixture.makeSnapshot({ fs: failingFs, syncCleanupDirs: [scratchDir] });
     await snapshot.init();
-
-    // trigger commit with a change
-    await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-    const result = await snapshot.commit('test-double-fail');
-    expect(result.ok).toBe(true); // best-effort: commit itself OK
-
-    const events = audit.write.mock.calls.map((c: any[]) => c[0]);
-    expect(events).toContain('snapshot_sync_restore_failed');
-    expect(events).toContain('snapshot_sync_clean_failed');
-
-    // forensics order: RESTORE emitted before CLEAN (inner before outer)
-    expect(events.indexOf('snapshot_sync_restore_failed'))
-      .toBeLessThan(events.indexOf('snapshot_sync_clean_failed'));
-
-    // verify payload schema
-    const restoreCall = audit.write.mock.calls.find((c: any[]) => c[0] === 'snapshot_sync_restore_failed');
-    expect(restoreCall).toEqual([
-      'snapshot_sync_restore_failed',
-      expect.stringContaining('dir='),
-      expect.stringContaining('restoreReason=mock ensureDir failure #1'),
-    ]);
-    });
+    await baseFs.ensureDir(scratchDir);
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
+    armed = true;
+    expect((await snapshot.commit('test-double-fail')).ok).toBe(true);
+    const types = (await fixture.readEvents()).map(event => event[0]);
+    expect(types.indexOf('snapshot_sync_restore_failed')).toBeGreaterThanOrEqual(0);
+    expect(types.indexOf('snapshot_sync_restore_failed')).toBeLessThan(types.indexOf('snapshot_sync_clean_failed'));
   });
 });

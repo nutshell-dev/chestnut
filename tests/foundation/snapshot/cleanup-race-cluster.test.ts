@@ -1,140 +1,88 @@
-/**
- * Snapshot cleanup race/safety cluster (phase 998 H.1+H.2+H.3)
- */
-
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import * as fsp from 'fs/promises';
-import * as fsSync from 'fs';
-import { execSync } from 'child_process';
-import * as path from 'path';
-import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { Snapshot } from '../../../src/foundation/snapshot/index.js';
-import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fsp from 'node:fs/promises';
+import * as fsSync from 'node:fs';
+import * as path from 'node:path';
 import { SNAPSHOT_AUDIT_EVENTS } from '../../../src/foundation/snapshot/audit-events.js';
-import { makeMockAudit } from '../../helpers/audit.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
+import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
+import { createSnapshotFixture, type SnapshotFixture } from './helpers/fixture.js';
 
-const gitAvailable = (() => {
-  try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
-})();
-
-describe.skipIf(!gitAvailable)('Snapshot cleanup race/safety cluster (phase 998)', () => {
-  let tmpDir: string;
+describe('Snapshot cleanup race/safety with memory VersionEngine', () => {
+  let fixture: SnapshotFixture;
 
   beforeEach(async () => {
-    tmpDir = await createTrackedTempDir('snap-race-test-');
+    fixture = await createSnapshotFixture('snap-race-test-');
   });
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    await cleanupTempDir(tmpDir);
+    await fixture.cleanup();
   });
 
-  // ========================================================================
-  // H.1: preserve dir invariant during cleanup (no ENOENT race window)
-  // ========================================================================
-
-  it('H.1: preserves dir invariant during cleanup (never calls removeDir on the cleanup dir itself)', async () => {
-    const baseFs = createNoFsyncFileSystem(tmpDir);
-    const fs = Object.create(baseFs);
-    const scratchDir = path.join(tmpDir, 'tasks', 'sync', 'exec');
+  it('preserves the cleanup directory itself', async () => {
+    const baseFs = createNoFsyncFileSystem(fixture.dir);
+    const fs = Object.create(baseFs) as typeof baseFs;
+    const scratchDir = path.join(fixture.dir, 'tasks', 'sync', 'exec');
     const subDir = path.join(scratchDir, 'nested');
     await baseFs.ensureDir(subDir);
     await fsp.writeFile(path.join(scratchDir, 'old.md'), 'old');
     await fsp.writeFile(path.join(subDir, 'nested.md'), 'nested');
-
-    const snapshot = new Snapshot(tmpDir, fs, makeMockAudit(), [], [scratchDir]);
+    const snapshot = fixture.makeSnapshot({ fs, syncCleanupDirs: [scratchDir] });
     await snapshot.init();
-
     const removeDirSpy = vi.spyOn(fs, 'removeDir');
     const ensureDirSpy = vi.spyOn(fs, 'ensureDir');
-
-    await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-    const result = await snapshot.commit('test-h1');
-    expect(result.ok).toBe(true);
-
-    // removeDir should never be called with the cleanup dir itself (invariant preserved)
-    const relScratch = path.relative(tmpDir, scratchDir);
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
+    expect((await snapshot.commit('test-h1')).ok).toBe(true);
+    const relScratch = path.relative(fixture.dir, scratchDir);
     expect(removeDirSpy).not.toHaveBeenCalledWith(relScratch);
-
-    // ensureDir should not be called on the cleanup dir (no reconstruction needed)
     expect(ensureDirSpy).not.toHaveBeenCalledWith(relScratch);
-
-    // nested subdir may be removed, but parent dir stays
     expect(fsSync.existsSync(scratchDir)).toBe(true);
   });
 
-  // ========================================================================
-  // H.2: sorts syncCleanupDirs by depth (deepest first)
-  // ========================================================================
-
-  it('H.2: sorts syncCleanupDirs by depth so deepest dir is cleared first', async () => {
-    const baseFs = createNoFsyncFileSystem(tmpDir);
-    const fs = Object.create(baseFs);
-    const parentDir = path.join(tmpDir, 'parent');
-    const childDir = path.join(tmpDir, 'parent', 'sub');
+  it('sorts cleanup directories deepest first', async () => {
+    const baseFs = createNoFsyncFileSystem(fixture.dir);
+    const fs = Object.create(baseFs) as typeof baseFs;
+    const parentDir = path.join(fixture.dir, 'parent');
+    const childDir = path.join(fixture.dir, 'parent', 'sub');
     await baseFs.ensureDir(childDir);
     await fsp.writeFile(path.join(parentDir, 'parent-file.md'), 'parent');
     await fsp.writeFile(path.join(childDir, 'child-file.md'), 'child');
-
-    // Pass parent first, child second — unsorted order
-    const snapshot = new Snapshot(tmpDir, fs, makeMockAudit(), [], [parentDir, childDir]);
+    const snapshot = fixture.makeSnapshot({ fs, syncCleanupDirs: [parentDir, childDir] });
     await snapshot.init();
-
-    // Record call order of list (which dir is processed first)
     const listCalls: string[] = [];
     const originalList = baseFs.list.bind(baseFs);
-    fs.list = vi.fn().mockImplementation(async (dir: string, opts?: object) => {
+    fs.list = vi.fn().mockImplementation(async (dir: string, options?: object) => {
       listCalls.push(dir);
-      return originalList(dir, opts);
+      return originalList(dir, options);
     });
-
-    await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-    const result = await snapshot.commit('test-h2');
-    expect(result.ok).toBe(true);
-
-    // deepest (parent/sub) should be listed/cleared before parent
-    expect(listCalls[0]).toBe('parent/sub');
-    expect(listCalls[1]).toBe('parent');
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
+    expect((await snapshot.commit('test-h2')).ok).toBe(true);
+    expect(listCalls.slice(0, 2)).toEqual(['parent/sub', 'parent']);
   });
 
-  // ========================================================================
-  // H.3: rejects symlink cleanupDir pointing outside this.dir
-  // ========================================================================
-
-  it('H.3: rejects symlink cleanupDir pointing outside this.dir and audits traversal', async () => {
-    const baseFs = createNoFsyncFileSystem(tmpDir);
-    const fs = Object.create(baseFs);
+  it('rejects and audits a symlink cleanup dir escaping the Snapshot root', async () => {
+    const baseFs = createNoFsyncFileSystem(fixture.dir);
+    const fs = Object.create(baseFs) as typeof baseFs;
     const outsideDir = await createTrackedTempDir('snap-outside-');
-    const symlinkDir = path.join(tmpDir, 'symlink-cleanup');
-    await fsp.symlink(outsideDir, symlinkDir, 'dir');
-
-    // Place a marker in outside dir to verify it is NOT deleted
-    await fsp.writeFile(path.join(outsideDir, 'marker.txt'), 'do-not-delete');
-
-    // Mock realpath to return the outside dir (simulate resolved symlink target)
-    // so snapshot.ts boundary check (not NodeFileSystem resolveAndCheck) catches it.
-    fs.realpath = vi.fn().mockResolvedValue(outsideDir);
-
-    const audit = makeMockAudit();
-    const snapshot = new Snapshot(tmpDir, fs, audit, [], [symlinkDir]);
-    await snapshot.init();
-
-    await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-    const result = await snapshot.commit('test-h3');
-    expect(result.ok).toBe(true);
-
-    // outside dir must remain intact
-    expect(fsSync.existsSync(path.join(outsideDir, 'marker.txt'))).toBe(true);
-
-    // audit should contain symlink_traversal context
-    expect(audit.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.SYNC_CLEAN_FAILED,
-      expect.stringContaining('dir='),
-      expect.stringContaining('context=symlink_traversal'),
-      expect.stringContaining('cleanupDir='),
-      expect.stringContaining('resolved='),
-    );
-
-    await cleanupTempDir(outsideDir);
+    try {
+      const symlinkDir = path.join(fixture.dir, 'symlink-cleanup');
+      await fsp.symlink(outsideDir, symlinkDir, 'dir');
+      await fsp.writeFile(path.join(outsideDir, 'marker.txt'), 'do-not-delete');
+      fs.realpath = vi.fn().mockResolvedValue(outsideDir);
+      const snapshot = fixture.makeSnapshot({
+        fs,
+        ignorePatterns: ['symlink-cleanup'],
+        syncCleanupDirs: [symlinkDir],
+      });
+      await snapshot.init();
+      await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
+      expect((await snapshot.commit('test-h3')).ok).toBe(true);
+      expect(fsSync.existsSync(path.join(outsideDir, 'marker.txt'))).toBe(true);
+      expect((await fixture.readEvents()).some(event => event[0] === SNAPSHOT_AUDIT_EVENTS.SYNC_CLEAN_FAILED
+        && event.includes('context=symlink_traversal')
+        && event.includes(`cleanupDir=${symlinkDir}`))).toBe(true);
+    } finally {
+      await cleanupTempDir(outsideDir);
+    }
   });
 });

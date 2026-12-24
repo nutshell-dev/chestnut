@@ -144,6 +144,13 @@ function matchesExclude(relPath: string, isDirectory: boolean, patterns: readonl
     if (p.endsWith('/')) {
       const body = p.replace(/\/+$/, '');
       if (body.length === 0) continue;
+      if (body.includes('*')) {
+        const regex = globToRegExp(body);
+        const directoryPrefixes = segments.slice(0, isDirectory ? segments.length : -1)
+          .map((_, index, all) => all.slice(0, index + 1).join('/'));
+        if (directoryPrefixes.some(prefix => regex.test(prefix))) return true;
+        continue;
+      }
       if (relPath.startsWith(`${body}/`) || relPath.includes(`/${body}/`)) return true;
       if (isDirectory && (relPath === body || relPath.endsWith(`/${body}`))) return true;
       continue;

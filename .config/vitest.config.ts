@@ -482,6 +482,9 @@ const INTEGRATION_IO_FILES = [
   // Phase 2374 Step E: skill-system-installation-create has no watcher/socket/vi.mock/stdout
   // capture and now runs in fast (aligned with tests/foundation/version-store/suite/*);
   // two dead legacy skill-system-skill-pool*.test.ts paths removed.
+  // Phase 2400 Step C: one serial Snapshot physical closure (real NodeFileSystem,
+  // real L1 VersionEngine Git backend and real AuditLog; no engineProvider injection).
+  'tests/foundation/snapshot/real-engine.integration.test.ts',
   // Phase 2399 Step C: one serial VersionStore physical closure (real NodeFileSystem,
   // real L1 VersionEngine Git backend and real AuditLog; no engineProvider injection).
   'tests/foundation/version-store/suite/real-engine.integration.test.ts',
@@ -538,7 +541,6 @@ const PROCESS_OUTPUT_FILES = [
   'tests/foundation/audit/reader.test.ts',
   'tests/foundation/dialog-store/lookup.test.ts',
   'tests/foundation/messaging/notify-claw.test.ts',
-  'tests/foundation/snapshot/git-output-channels.test.ts',
 ];
 
 const ISOLATED_FILES = [...new Set([

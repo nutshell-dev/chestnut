@@ -116,7 +116,7 @@ export function observeSnapshotEngineDiagnostic(
         JSON.stringify({ type: 'snapshot_git_stderr_audit_failed', dir, stderr, error: formatErr(err) }) + '\n',
       );
     } catch {
-      // Best-effort diagnostics never overturn a completed VersionEngine operation.
+      // silent: terminal diagnostic fallback is best-effort and must not overturn a completed engine operation.
     }
   }
 }

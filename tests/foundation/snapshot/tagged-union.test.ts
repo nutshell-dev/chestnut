@@ -1,175 +1,147 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import * as fsp from 'fs/promises';
-import * as fsSync from 'fs';
-import { execSync } from 'child_process';
-import * as path from 'path';
-import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { Snapshot } from '../../../src/foundation/snapshot/index.js';
-import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fsp from 'node:fs/promises';
+import * as fsSync from 'node:fs';
+import * as path from 'node:path';
 import { SNAPSHOT_AUDIT_EVENTS } from '../../../src/foundation/snapshot/audit-events.js';
-import { makeMockAudit } from '../../helpers/audit.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { VersionEngineError } from '../../../src/foundation/version-engine/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
+import { createSnapshotFixture, wrapEngine, type SnapshotFixture } from './helpers/fixture.js';
 
-let gitAvailable = false;
-try { execSync('which git', { stdio: 'ignore' }); gitAvailable = true; } catch { /* git not found */ }
-
-describe.skipIf(!gitAvailable)('snapshot SnapshotState tagged union (phase 285 Step A)', () => {
-  let tmpDir: string;
+describe('SnapshotState tagged union with memory VersionEngine', () => {
+  let fixture: SnapshotFixture;
+  const statePath = () => path.join(fixture.dir, 'snapshot', 'state.json');
 
   beforeEach(async () => {
-    tmpDir = await createTrackedTempDir('snap-tagged-union-');
+    fixture = await createSnapshotFixture('snap-tagged-union-');
   });
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    await cleanupTempDir(tmpDir);
+    await fixture.cleanup();
   });
 
-  it('persists tagged-union shape after commit failures', async () => {
-    const audit = makeMockAudit();
-    const fs = createNoFsyncFileSystem(tmpDir);
+  function failingEngine() {
+    let armed = false;
+    const engineProvider = wrapEngine(fixture.world, engine => ({
+      ...engine,
+      appendVersion: async input => {
+        if (armed) throw new VersionEngineError('engine_failure', 'injected state failure', { stage: 'append_version' });
+        return engine.appendVersion(input);
+      },
+    }));
+    return { engineProvider, arm: (value: boolean) => { armed = value; } };
+  }
 
-    const snapshot = new Snapshot(tmpDir, fs, audit, []);
+  it('persists the tagged-union shape after a commit failure', async () => {
+    const failing = failingEngine();
+    const snapshot = fixture.makeSnapshot({ engineProvider: failing.engineProvider });
     await snapshot.init();
-    await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-    await fsp.rm(path.join(tmpDir, '.git', 'HEAD'));
-
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
+    failing.arm(true);
     await snapshot.commit('fail-1');
-
-    const persistPath = path.join(tmpDir, '.git', '.snapshot-state.json');
-    expect(fsSync.existsSync(persistPath)).toBe(true);
-
-    const raw = await fsp.readFile(persistPath, 'utf-8');
-    const state = JSON.parse(raw);
-    expect(state).toEqual({
-      kind: 'degraded',
-      failures: 1,
-      degradedAt: expect.any(Number),
+    expect(JSON.parse(await fsp.readFile(statePath(), 'utf8'))).toEqual({
+      kind: 'degraded', failures: 1, degradedAt: expect.any(Number),
     });
   });
 
-  it('resets to ok branch after successful commit', async () => {
-    const audit = makeMockAudit();
-    const fs = createNoFsyncFileSystem(tmpDir);
-
-    const snapshot = new Snapshot(tmpDir, fs, audit, []);
+  it('clears persisted state after a successful commit', async () => {
+    const failing = failingEngine();
+    const snapshot = fixture.makeSnapshot({ engineProvider: failing.engineProvider });
     await snapshot.init();
-    await fsp.rm(path.join(tmpDir, '.git', 'HEAD'));
-
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
+    failing.arm(true);
     await snapshot.commit('fail-1');
-    expect(fsSync.existsSync(path.join(tmpDir, '.git', '.snapshot-state.json'))).toBe(true);
-
-    // restore HEAD so next commit succeeds and clears persist
-    await fsp.writeFile(path.join(tmpDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
-    await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-
-    await snapshot.commit('success');
-    expect(fsSync.existsSync(path.join(tmpDir, '.git', '.snapshot-state.json'))).toBe(false);
+    expect(fsSync.existsSync(statePath())).toBe(true);
+    failing.arm(false);
+    expect((await snapshot.commit('success')).ok).toBe(true);
+    expect(fsSync.existsSync(statePath())).toBe(false);
   });
 
-  it('migrates legacy schema on load and emits audit', async () => {
-    const audit = makeMockAudit();
-    const fs = createNoFsyncFileSystem(tmpDir);
-
-    // pre-seed a git repo + legacy persist file
-    const snapshot0 = new Snapshot(tmpDir, fs, audit, []);
-    await snapshot0.init();
-
-    const persistPath = path.join(tmpDir, '.git', '.snapshot-state.json');
-    await fsp.writeFile(persistPath, JSON.stringify({ consecutiveFailures: 2, degradedAt: 4242 }));
-
-    const audit2 = makeMockAudit();
-    const snapshot1 = new Snapshot(tmpDir, fs, audit2, []);
-    await snapshot1.init();
-
-    expect(audit2.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.LEGACY_SCHEMA_MIGRATED,
-      'failures=2',
-      'degradedAt=4242',
-    );
-
-    await fsp.rm(path.join(tmpDir, '.git', 'HEAD'));
-    await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-
-    // only 1 more failure needed to trigger DEGRADED because legacy failures=2 was preserved
-    await snapshot1.commit('fail-3');
-    expect(audit2.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.DEGRADED,
-      expect.stringContaining('dir='),
-      expect.stringContaining('consecutive=3'),
-    );
+  it('migrates legacy schema, preserves its count and emits audit', async () => {
+    const failing = failingEngine();
+    await fixture.makeSnapshot().init();
+    await fsp.writeFile(statePath(), JSON.stringify({ consecutiveFailures: 2, degradedAt: 4242 }));
+    const snapshot = fixture.makeSnapshot({ engineProvider: failing.engineProvider });
+    await snapshot.init();
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
+    failing.arm(true);
+    await snapshot.commit('fail-3');
+    const events = await fixture.readEvents();
+    expect(events).toContainEqual([SNAPSHOT_AUDIT_EVENTS.LEGACY_SCHEMA_MIGRATED, 'failures=2', 'degradedAt=4242']);
+    expect(events).toContainEqual([SNAPSHOT_AUDIT_EVENTS.DEGRADED, `dir=${fixture.dir}`, 'consecutive=3']);
   });
 
-  it('migrates legacy partial-failure state (no degradedAt) with fallback timestamp', async () => {
-    const audit = makeMockAudit();
-    const fs = createNoFsyncFileSystem(tmpDir);
-
-    const snapshot0 = new Snapshot(tmpDir, fs, audit, []);
-    await snapshot0.init();
-
-    const persistPath = path.join(tmpDir, '.git', '.snapshot-state.json');
-    await fsp.writeFile(persistPath, JSON.stringify({ consecutiveFailures: 1 }));
-
+  it('migrates legacy partial state with a bounded fallback timestamp', async () => {
+    const failing = failingEngine();
+    await fixture.makeSnapshot().init();
+    await fsp.writeFile(statePath(), JSON.stringify({ consecutiveFailures: 1 }));
     const before = Date.now();
-    const audit2 = makeMockAudit();
-    const snapshot1 = new Snapshot(tmpDir, fs, audit2, []);
-    await snapshot1.init();
-
-    expect(audit2.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.LEGACY_SCHEMA_MIGRATED,
-      'failures=1',
-    );
-
-    // state_restored_from_disk audit should report preserved failure count
-    expect(audit2.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.COMMIT_FAILED,
-      expect.stringContaining('dir='),
-      'context=state_restored_from_disk',
-      'consecutive=1',
-    );
-
-    // trigger one commit failure to persist the migrated state
-    await fsp.rm(path.join(tmpDir, '.git', 'HEAD'));
-    await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-    await snapshot1.commit('fail-2');
-
+    const snapshot = fixture.makeSnapshot({ engineProvider: failing.engineProvider });
+    await snapshot.init();
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
+    failing.arm(true);
+    await snapshot.commit('fail-2');
     const after = Date.now();
-
-    const raw = await fsp.readFile(persistPath, 'utf-8');
-    const state = JSON.parse(raw);
+    const state = JSON.parse(await fsp.readFile(statePath(), 'utf8'));
     expect(state.kind).toBe('degraded');
     expect(state.failures).toBe(2);
     expect(state.degradedAt).toBeGreaterThanOrEqual(before);
     expect(state.degradedAt).toBeLessThanOrEqual(after);
+    expect(await fixture.readEvents()).toContainEqual([
+      SNAPSHOT_AUDIT_EVENTS.COMMIT_FAILED,
+      `dir=${fixture.dir}`,
+      'context=state_restored_from_disk',
+      'consecutive=1',
+    ]);
   });
 
-  it('DEGRADED still fires only on the 3rd consecutive failure', async () => {
-    const audit = makeMockAudit();
-    const fs = createNoFsyncFileSystem(tmpDir);
-
-    const snapshot = new Snapshot(tmpDir, fs, audit, []);
+  it('emits DEGRADED only on the third consecutive failure', async () => {
+    const failing = failingEngine();
+    const snapshot = fixture.makeSnapshot({ engineProvider: failing.engineProvider });
     await snapshot.init();
-    await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-    await fsp.rm(path.join(tmpDir, '.git', 'HEAD'));
-
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
+    failing.arm(true);
     await snapshot.commit('fail-1');
-    expect(audit.write).not.toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.DEGRADED,
-      expect.anything(),
-      expect.anything(),
-    );
-
     await snapshot.commit('fail-2');
-    expect(audit.write).not.toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.DEGRADED,
-      expect.anything(),
-      expect.anything(),
-    );
-
+    expect((await fixture.readEvents()).filter(event => event[0] === SNAPSHOT_AUDIT_EVENTS.DEGRADED)).toHaveLength(0);
     await snapshot.commit('fail-3');
-    expect(audit.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.DEGRADED,
-      expect.stringContaining('dir='),
-      expect.stringContaining('consecutive=3'),
-    );
+    await snapshot.commit('fail-4');
+    expect((await fixture.readEvents()).filter(event => event[0] === SNAPSHOT_AUDIT_EVENTS.DEGRADED)).toHaveLength(1);
+  });
+
+  it('reports persistFailed when the atomic state write is not durable', async () => {
+    const failing = failingEngine();
+    const baseFs = createNoFsyncFileSystem(fixture.dir);
+    const failingFs = Object.create(baseFs) as FileSystem;
+    let durabilityHits = 0;
+    failingFs.writeAtomic = async (relativePath, content) => {
+      if (relativePath === path.join('snapshot', 'state.json')) {
+        durabilityHits++;
+        await baseFs.writeAtomic(relativePath, content);
+        return {
+          kind: 'committed_durability_unknown',
+          error: Object.assign(new Error('injected fsync uncertainty'), { code: 'EIO' }),
+        };
+      }
+      return baseFs.writeAtomic(relativePath, content);
+    };
+    const snapshot = fixture.makeSnapshot({ fs: failingFs, engineProvider: failing.engineProvider });
+    await snapshot.init();
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
+    failing.arm(true);
+    const result = await snapshot.commit('fail-persistence');
+    expect(result).toMatchObject({ ok: false, error: { persistFailed: true } });
+    expect(durabilityHits).toBe(1);
+    const events = await fixture.readEvents();
+    expect(events.some(event => event[0] === SNAPSHOT_AUDIT_EVENTS.PERSIST_FAILED
+      && event.some(col => col.includes('committed_durability_unknown')))).toBe(true);
+    expect(events).toContainEqual([
+      SNAPSHOT_AUDIT_EVENTS.COMMIT_FAILED,
+      `dir=${fixture.dir}`,
+      'context=persist_failed',
+      'kind=uncategorized',
+      'consecutive=1',
+    ]);
   });
 });

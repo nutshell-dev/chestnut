@@ -1,94 +1,77 @@
-/**
- * Reverse tests for consecutiveFailures module-level singleton + persist
- *
- * Case 1: cross-reassemble accumulation (same dir, new instance)
- * Case 2: DEGRADED trigger + persist file verify
- * Case 3: persist file load on init
- */
-
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import * as fsp from 'fs/promises';
-import * as fsSync from 'fs';
-import { execSync } from 'child_process';
-import * as path from 'path';
-import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { Snapshot } from '../../../src/foundation/snapshot/index.js';
-import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import * as fsp from 'node:fs/promises';
+import * as fsSync from 'node:fs';
+import * as path from 'node:path';
 import { SNAPSHOT_AUDIT_EVENTS } from '../../../src/foundation/snapshot/audit-events.js';
-import { makeMockAudit } from '../../helpers/audit.js';
+import { VersionEngineError } from '../../../src/foundation/version-engine/index.js';
+import { createSnapshotFixture, wrapEngine, type SnapshotFixture } from './helpers/fixture.js';
 
-// git 必须可用才能跑这些测试
-let gitAvailable = false;
-try { execSync('which git', { stdio: 'ignore' }); gitAvailable = true; } catch { /* git not found */ }
-
-describe.skipIf(!gitAvailable)('consecutiveFailures singleton', () => {
-  let tmpDir: string;
+describe('Snapshot consecutive failure persistence with memory VersionEngine', () => {
+  let fixture: SnapshotFixture;
 
   beforeEach(async () => {
-    tmpDir = await createTrackedTempDir('snap-singleton-');
+    fixture = await createSnapshotFixture('snap-singleton-');
   });
 
   afterEach(async () => {
-    vi.restoreAllMocks();
-    await cleanupTempDir(tmpDir);
+    await fixture.cleanup();
   });
 
-  it('Case 2: DEGRADED trigger writes persist file with degradedAt', async () => {
-    const audit = makeMockAudit();
-    const fs = createNoFsyncFileSystem(tmpDir);
+  function failingEngine() {
+    let armed = false;
+    let hits = 0;
+    const engineProvider = wrapEngine(fixture.world, engine => ({
+      ...engine,
+      appendVersion: async input => {
+        if (armed) {
+          hits++;
+          throw new VersionEngineError('engine_failure', 'injected consecutive failure', { stage: 'append_version' });
+        }
+        return engine.appendVersion(input);
+      },
+    }));
+    return { engineProvider, arm: () => { armed = true; }, hits: () => hits };
+  }
 
-    const snapshot = new Snapshot(tmpDir, fs, audit, []);
+  it('persists degraded tagged state after three failures', async () => {
+    const failing = failingEngine();
+    const snapshot = fixture.makeSnapshot({ engineProvider: failing.engineProvider });
     await snapshot.init();
-    await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-    await fsp.rm(path.join(tmpDir, '.git', 'HEAD'));
-
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
+    failing.arm();
     await snapshot.commit('fail-1');
     await snapshot.commit('fail-2');
     await snapshot.commit('fail-3');
-
-    const persistPath = path.join(tmpDir, '.git', '.snapshot-state.json');
+    const persistPath = path.join(fixture.dir, 'snapshot', 'state.json');
     expect(fsSync.existsSync(persistPath)).toBe(true);
-
-    const raw = await fsp.readFile(persistPath, 'utf-8');
-    const state = JSON.parse(raw);
-    expect(state.kind).toBe('degraded');
-    expect(state.failures).toBe(3);
-    expect(typeof state.degradedAt).toBe('number');
-    expect(state.degradedAt).toBeGreaterThan(0);
+    expect(JSON.parse(await fsp.readFile(persistPath, 'utf8'))).toEqual({
+      kind: 'degraded',
+      failures: 3,
+      degradedAt: expect.any(Number),
+    });
+    expect(failing.hits()).toBe(3);
   });
 
-  it('Case 3: persist file loaded on init, leading to faster DEGRADED', async () => {
-    const audit = makeMockAudit();
-    const fs = createNoFsyncFileSystem(tmpDir);
-
-    // pre-seed a git repo + persist file with 2 prior failures
-    const snapshot0 = new Snapshot(tmpDir, fs, audit, []);
-    await snapshot0.init();
-    await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
-    await fsp.rm(path.join(tmpDir, '.git', 'HEAD'));
-    await snapshot0.commit('fail-1');
-    await snapshot0.commit('fail-2');
-
-    // persist file should exist now
-    const persistPath = path.join(tmpDir, '.git', '.snapshot-state.json');
-    expect(fsSync.existsSync(persistPath)).toBe(true);
-
-    // simulate process restart: NEW instance, init loads persist
-    const audit2 = makeMockAudit();
-    const snapshot1 = new Snapshot(tmpDir, fs, audit2, []);
-    await snapshot1.init();
-
-    // init re-initializes incomplete repo (HEAD was deleted above);
-    // re-delete HEAD so commit fails as intended for this test
-    await fsp.rm(path.join(tmpDir, '.git', 'HEAD'));
-
-    // only 1 more failure needed to trigger DEGRADED
-    await snapshot1.commit('fail-3');
-
-    expect(audit2.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.DEGRADED,
-      expect.stringContaining('dir='),
-      expect.stringContaining('consecutive=3'),
-    );
+  it('restores two prior failures in a new instance and degrades on the next failure', async () => {
+    const failing = failingEngine();
+    const first = fixture.makeSnapshot({ engineProvider: failing.engineProvider });
+    await first.init();
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello');
+    failing.arm();
+    await first.commit('fail-1');
+    await first.commit('fail-2');
+    const reopened = fixture.makeSnapshot({ engineProvider: failing.engineProvider });
+    await reopened.init();
+    await reopened.commit('fail-3');
+    const events = await fixture.readEvents();
+    expect(events).toContainEqual([
+      SNAPSHOT_AUDIT_EVENTS.COMMIT_FAILED,
+      `dir=${fixture.dir}`,
+      'context=state_restored_from_disk',
+      'consecutive=2',
+    ]);
+    expect(events.filter(event => event[0] === SNAPSHOT_AUDIT_EVENTS.DEGRADED))
+      .toEqual([[SNAPSHOT_AUDIT_EVENTS.DEGRADED, `dir=${fixture.dir}`, 'consecutive=3']]);
+    expect(failing.hits()).toBe(3);
   });
 });
