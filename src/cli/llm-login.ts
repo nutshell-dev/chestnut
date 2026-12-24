@@ -12,31 +12,37 @@
  */
 
 import * as readline from 'readline';
-import type * as PiAi from '@earendil-works/pi-ai';
 import { llmProviderCredentialRuntime } from '../foundation/llm-provider/index.js';
-const { loadPiAiRuntime } = llmProviderCredentialRuntime;
 import type { AuthenticationSetupCapability } from '../core/llm-configuration/setup.js';
 import { CliError } from './errors.js';
 import { passwordQuestion } from './utils/password-prompt.js';
 
-export type ProviderLoginType = 'oauth' | 'api_key';
+const {
+  listProviderLoginTypes,
+  loginProvider,
+  logoutProvider,
+  ProviderAuthError,
+} = llmProviderCredentialRuntime;
+
+export type ProviderLoginType = llmProviderCredentialRuntime.ProviderLoginType;
+type ProviderAuthInteraction = llmProviderCredentialRuntime.ProviderAuthInteraction;
+
+function rethrowAuthError(error: unknown): never {
+  if (error instanceof ProviderAuthError) throw new CliError(error.message);
+  throw error;
+}
 
 /** 解析目标 provider 的可用登录方式（CLI 提示与 --type 校验共用）。 */
 export async function providerLoginTypes(piAiProvider: string): Promise<ProviderLoginType[]> {
-  const runtime = await loadPiAiRuntime();
-  const provider = runtime.builtinProviders().find((p) => p.id === piAiProvider);
-  if (!provider) {
-    throw new CliError(`Unknown pi-ai provider "${piAiProvider}" (not in builtin catalog)`);
+  try {
+    return await listProviderLoginTypes(piAiProvider);
+  } catch (error) {
+    rethrowAuthError(error);
   }
-  const types: ProviderLoginType[] = [];
-  if (provider.auth.oauth) types.push('oauth');
-  // ambient-only provider（无 login 的 apiKey auth，如纯环境解析）不提供 api_key 登录
-  if (provider.auth.apiKey?.login) types.push('api_key');
-  return types;
 }
 
 /** readline 上的 AuthInteraction（prompt 四型 + notify 事件呈现；不含 secret 回显）。 */
-function createReadlineInteraction(rl: readline.Interface): PiAi.AuthInteraction {
+function createReadlineInteraction(rl: readline.Interface): ProviderAuthInteraction {
   const question = (prompt: string): Promise<string> =>
     new Promise((resolve) => rl.question(prompt, (ans) => resolve(ans.trim())));
   return {
@@ -98,28 +104,17 @@ export async function runProviderLogin(opts: {
   /** 测试/调用方注入 readline（缺省自建并负责关闭）。 */
   rl?: readline.Interface;
 }): Promise<void> {
-  const runtime = await loadPiAiRuntime();
-  const provider = runtime.builtinProviders().find((p) => p.id === opts.piAiProvider);
-  if (!provider) {
-    throw new CliError(`Unknown pi-ai provider "${opts.piAiProvider}" (not in builtin catalog)`);
-  }
-  if (opts.type === 'oauth' && !provider.auth.oauth) {
-    throw new CliError(`Provider "${opts.piAiProvider}" has no OAuth login (api_key only)`);
-  }
-  if (opts.type === 'api_key' && !provider.auth.apiKey?.login) {
-    throw new CliError(
-      `Provider "${opts.piAiProvider}" has no interactive api_key login ` +
-      `(ambient-only: configure environment per its auth hint instead)`,
-    );
-  }
-
   const ownRl = opts.rl ?? readline.createInterface({ input: process.stdin, output: process.stdout });
   try {
-    const credentials = llmProviderCredentialRuntime.createStore(opts.authentication);
-    const models = runtime.createModels({ credentials });
-    models.setProvider(provider);
-    await models.login(opts.piAiProvider, opts.type, createReadlineInteraction(ownRl));
-    console.log(`✓ Logged in to ${provider.name} (${opts.type}); credential stored in workspace credentials file`);
+    const { providerName } = await loginProvider({
+      providerId: opts.piAiProvider,
+      type: opts.type,
+      backend: opts.authentication,
+      interaction: createReadlineInteraction(ownRl),
+    });
+    console.log(`✓ Logged in to ${providerName} (${opts.type}); credential stored in workspace credentials file`);
+  } catch (error) {
+    rethrowAuthError(error);
   } finally {
     if (!opts.rl) ownRl.close();
   }
@@ -131,14 +126,13 @@ export async function runProviderLogout(opts: {
   /** 显式 setup；Models login 的 raw store 仅在本函数组合闭包内创建。 */
   authentication: AuthenticationSetupCapability;
 }): Promise<void> {
-  const runtime = await loadPiAiRuntime();
-  const credentials = llmProviderCredentialRuntime.createStore(opts.authentication);
-  const models = runtime.createModels({ credentials });
-  const provider = runtime.builtinProviders().find((p) => p.id === opts.piAiProvider);
-  if (!provider) {
-    throw new CliError(`Unknown pi-ai provider "${opts.piAiProvider}" (not in builtin catalog)`);
+  try {
+    const { providerName } = await logoutProvider({
+      providerId: opts.piAiProvider,
+      backend: opts.authentication,
+    });
+    console.log(`✓ Logged out from ${providerName} (stored credential removed)`);
+  } catch (error) {
+    rethrowAuthError(error);
   }
-  models.setProvider(provider);
-  await models.logout(opts.piAiProvider);
-  console.log(`✓ Logged out from ${provider.name} (stored credential removed)`);
 }

@@ -1,14 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   llmProviderCall,
-  llmProviderCredentialRuntime,
   llmProviderModelMeasurement,
 } from '../../../src/foundation/llm-provider/index.js';
 const { DEFAULT_LLM_TIMEOUT_MS } = llmProviderCall;
 import { createLLMProvider } from '../../../src/foundation/llm-provider/provider-factory.js';
+import { loadPiAiRuntime } from '../../../src/foundation/llm-provider/pi-ai-runtime.js';
 import type { InputMeasurement } from '../../../src/foundation/llm-provider/input-meter-types.js';
 
-const { loadPiAiRuntime } = llmProviderCredentialRuntime;
 type InputMeasurementObservation = llmProviderModelMeasurement.InputMeasurementObservation;
 type InputMeasurementUsage = llmProviderModelMeasurement.InputMeasurementUsage;
 type LLMResponse = llmProviderCall.LLMResponse;

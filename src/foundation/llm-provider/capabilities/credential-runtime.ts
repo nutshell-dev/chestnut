@@ -1,9 +1,8 @@
-/** Explicit credential-store, owner-bound factory and pi-ai runtime support for auth/assembly paths. */
+/** Explicit credential-store, owner-bound factory and neutral provider auth paths. */
 import type {
   PiAiCredentialBackend,
   PiAiCredentialStore,
 } from '../pi-ai-credentials.js';
-import type { PiAiRuntime } from '../pi-ai-support.js';
 import { createPiAiCredentialStore } from '../pi-ai-credentials.js';
 
 /** setup/assembly 专用：把显式 setup 的 read/modify 组合为固定生命周期 raw store。 */
@@ -16,13 +15,21 @@ export interface LLMProviderCredentialCapability {
   readonly credentialRef: (providerOrModel: string) => string;
 }
 
-export interface LLMProviderRuntimeCapability {
-  readonly loadRuntime: () => Promise<PiAiRuntime>;
-}
-
 export { createProviderInputFactory } from '../provider-factory.js';
 export type { ProviderFactoryCapabilities } from '../provider-factory.js';
 export { piAiCredentialRef } from '../pi-ai-credentials.js';
 export type { PiAiCredentialBackend, PiAiCredentialStore } from '../pi-ai-credentials.js';
-export { loadPiAiRuntime } from '../pi-ai-support.js';
-export type { PiAiRuntime } from '../pi-ai-support.js';
+export {
+  listProviderLoginTypes,
+  loginProvider,
+  logoutProvider,
+  ProviderAuthError,
+} from '../provider-auth.js';
+export type {
+  ProviderAuthErrorCode,
+  ProviderAuthInteraction,
+  ProviderAuthNotice,
+  ProviderAuthPrompt,
+  ProviderAuthSelectOption,
+  ProviderLoginType,
+} from '../provider-auth.js';
