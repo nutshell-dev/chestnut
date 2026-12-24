@@ -1,4 +1,3 @@
-import { VersionEngineError } from './errors.js';
 import type {
   InspectVersionStoreInput,
   OpenReadonlyVersionEngineInput,
@@ -7,30 +6,22 @@ import type {
   StoreInspection,
   VersionEngine,
 } from './types.js';
+import {
+  inspectGitVersionStore,
+  openGitVersionEngine,
+  openReadonlyGitVersionEngine,
+} from './git-backend/index.js';
 
-export async function inspectVersionStore(
-  _input: InspectVersionStoreInput,
-): Promise<StoreInspection> {
-  throw new VersionEngineError('engine_failure', 'VersionEngine backend is not yet wired', {
-    stage: 'inspect',
-    outcome: 'not_applied',
-  });
+export function inspectVersionStore(input: InspectVersionStoreInput): Promise<StoreInspection> {
+  return inspectGitVersionStore(input);
 }
 
-export async function openVersionEngine(
-  _input: OpenVersionEngineInput,
-): Promise<VersionEngine> {
-  throw new VersionEngineError('engine_failure', 'VersionEngine backend is not yet wired', {
-    stage: 'open',
-    outcome: 'not_applied',
-  });
+export function openVersionEngine(input: OpenVersionEngineInput): Promise<VersionEngine> {
+  return openGitVersionEngine(input);
 }
 
-export async function openReadonlyVersionEngine(
-  _input: OpenReadonlyVersionEngineInput,
+export function openReadonlyVersionEngine(
+  input: OpenReadonlyVersionEngineInput,
 ): Promise<ReadonlyVersionEngine> {
-  throw new VersionEngineError('engine_failure', 'VersionEngine backend is not yet wired', {
-    stage: 'open_readonly',
-    outcome: 'not_applied',
-  });
+  return openReadonlyGitVersionEngine(input);
 }
