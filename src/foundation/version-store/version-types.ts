@@ -61,8 +61,9 @@ export interface DeleteLibraryOptions extends LibraryInspectionOptions {
 export interface ResolvedVersionStoreOptions extends RepositoryInspectionOptions {
   storeDir: string;
   workspaceParent: string;
-  /** L1 may materialize exports elsewhere under ownerRoot. */
+  /** L1 uses this owner-rooted filesystem for workspaces and ordinary queries. */
   engineFs: FileSystem;
+  fsFactory(baseDir: string): FileSystem;
   audit: AuditLog;
   openMode: 'existing' | 'create-if-absent';
   engineProvider: VersionEngineProvider;

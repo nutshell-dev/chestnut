@@ -639,8 +639,17 @@ class EngineVersionStore implements VersionStore {
       throw failure('invalid_input', `destination must be absolute: ${destination}`, context('validate'));
     }
     try {
-      const content = await resolveContent(this.readonlyEngine, version);
-      await this.readonlyEngine.materializeTree({ tree: content.tree, prefix, destination });
+      const exportEngine = await this.options.engineProvider.openReadonlyVersionEngine({
+        storeDir: this.options.storeDir,
+        fs: this.options.fsFactory(path.parse(destination).root),
+        onDiagnostic: diagnostic => emitVersionStoreBackendDiagnostic(this.options.audit, {
+          dir: this.options.repositoryDir,
+          stage: diagnostic.stage,
+          message: diagnostic.message,
+        }),
+      });
+      const content = await resolveContent(exportEngine, version);
+      await exportEngine.materializeTree({ tree: content.tree, prefix, destination });
       await this.audited('snapshot_version_exported', { version, prefix, destination }, context('export'), () =>
         emitVersionStoreExported(this.options.audit, {
           dir: this.options.repositoryDir, version, prefix, destination,
@@ -697,6 +706,7 @@ export async function createVersionStore(options: VersionStoreOptions): Promise<
     workspaceParent: lib.workspaceParent,
     fs: lib.fs,
     engineFs: options.fsFactory(options.ownerRoot),
+    fsFactory: options.fsFactory,
     audit: options.audit,
     openMode: options.openMode,
     engineProvider: options.engineProvider ?? DEFAULT_VERSION_ENGINE_PROVIDER,
