@@ -66,6 +66,21 @@ describe('Phase 2319 Step B: VersionStore ownership boundary', () => {
     expect(offenders).toEqual([]);
   });
 
+  it('VersionStore consumes VersionEngine without process execution or private store probing', () => {
+    const offenders: string[] = [];
+    for (const file of tsFiles(VERSION_STORE)) {
+      const source = fs.readFileSync(file, 'utf8');
+      for (const specifier of specifiers(file)) {
+        if (specifier.includes('process-exec')) offenders.push(`${relative(file)} -> ${specifier}`);
+      }
+      if (/(?:exec|execute|spawn|spawnSync|execFile|execFileSync)\s*\(\s*['"]git['"]/i.test(source)
+        || /['"][^'"]*\.git(?:\/|['"])/i.test(source)) {
+        offenders.push(`${relative(file)} contains a direct command or private-store probe`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
   it('SkillSystem no longer imports Snapshot', () => {
     const offenders: string[] = [];
     for (const file of tsFiles(SKILL_SYSTEM)) {

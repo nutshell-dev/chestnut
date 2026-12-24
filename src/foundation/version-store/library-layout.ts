@@ -4,12 +4,12 @@ import { VersionStoreError, type LibraryInspectionOptions } from './version-type
 
 export const VERSION_STORE_DIR = 'version-store' as const;
 export const VERSION_STORE_DELETING_DIR = '.deleting' as const;
-export const LIBRARY_REPOSITORY_DIR = 'repository' as const;
+export const LIBRARY_STORE_DIR = 'store' as const;
 export const LIBRARY_WORKSPACES_DIR = 'workspaces' as const;
 export const LIBRARY_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 
 function invalid(message: string, evidence: string[]): VersionStoreError {
-  return new VersionStoreError('invalid_argument', message, {
+  return new VersionStoreError('invalid_input', message, {
     context: { stage: 'validate', evidence, commit: { kind: 'not_applied' } },
   });
 }
@@ -23,20 +23,22 @@ export function assertLibraryAddress(ownerRoot: string, libraryId: string): void
 
 export interface ResolvedLibrary {
   libraryDir: string;
+  /** Library root retained under the existing internal option name. */
   repositoryDir: string;
+  storeDir: string;
   workspaceParent: string;
-  /** baseDir 为 repositoryDir，与既有「fs.baseDir 等于 repositoryDir」约束一致。 */
+  /** FileSystem rooted at the library, never inside the L1 store. */
   fs: FileSystem;
 }
 
 export function resolveLibrary(address: LibraryInspectionOptions): ResolvedLibrary {
   assertLibraryAddress(address.ownerRoot, address.libraryId);
   const libraryDir = path.join(address.ownerRoot, VERSION_STORE_DIR, address.libraryId);
-  const repositoryDir = path.join(libraryDir, LIBRARY_REPOSITORY_DIR);
   return {
     libraryDir,
-    repositoryDir,
+    repositoryDir: libraryDir,
+    storeDir: path.join(libraryDir, LIBRARY_STORE_DIR),
     workspaceParent: path.join(libraryDir, LIBRARY_WORKSPACES_DIR),
-    fs: address.fsFactory(repositoryDir),
+    fs: address.fsFactory(libraryDir),
   };
 }

@@ -7,7 +7,7 @@ import {
   type VersionFailureContext,
 } from './version-types.js';
 
-const DIAGNOSTICS_DIR = '.git/version-store/diagnostics';
+const DIAGNOSTICS_DIR = 'workspaces/.diagnostics';
 
 export interface VersionStoreAuditDiagnostic {
   event: string;
@@ -101,7 +101,7 @@ export async function createVersionStoreAuditFailure(
     ? reasons[0]
     : new AggregateError(reasons, 'version-store business/audit/diagnostic preservation failure');
   return new VersionStoreError(
-    diskError === undefined ? 'backend_failure' : 'persistence_unconfirmed',
+    diskError === undefined ? 'engine_failure' : 'durability_unconfirmed',
     `version-store audit failed; diagnostic ${diagnosticId} ${receiptKind}`,
     {
       cause,
@@ -137,12 +137,18 @@ export async function emitVersionStoreAuditChecked(
 }
 
 // === BACKEND_DIAGNOSTIC ===
-// 成功 Git 调用的诊断（仅 dir/stderr；不写 argv/stdin/env）。
+// L1 technical diagnostics contain no external-tool commands or private layout.
 export function emitVersionStoreBackendDiagnostic(audit: AuditLog, opts: {
   dir: string;
-  stderr: string;
+  stage: string;
+  message: string;
 }): void {
-  audit.write(VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC, `dir=${opts.dir}`, `stderr=${opts.stderr}`);
+  audit.write(
+    VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC,
+    `dir=${opts.dir}`,
+    `stage=${audit.message(opts.stage)}`,
+    `message=${audit.message(opts.message)}`,
+  );
 }
 
 // === VERSION_INIT_FAILED (phase 1918 Step B) ===
@@ -161,7 +167,7 @@ export function emitVersionStoreWorkspaceBegan(audit: AuditLog, opts: {
   dir: string;
   workspace: string;
   base: string;
-  branch: string;
+  path: string;
   operationId: string;
 }): void {
   audit.write(
@@ -169,7 +175,7 @@ export function emitVersionStoreWorkspaceBegan(audit: AuditLog, opts: {
     `dir=${opts.dir}`,
     `workspace=${opts.workspace}`,
     `base=${opts.base}`,
-    `branch=${opts.branch}`,
+    `path=${opts.path}`,
     `operationId=${audit.message(opts.operationId)}`,
   );
 }
@@ -208,17 +214,13 @@ export function emitVersionStoreSaveFailed(audit: AuditLog, opts: {
 // === VERSION_PUBLISHED (phase 1918 Step C) ===
 export function emitVersionStorePublished(audit: AuditLog, opts: {
   dir: string;
-  prefix?: string;
   version: string;
   operationId: string;
-  operationKind?: 'root_publish';
   /** recovered = CAS 已成功但回执丢失，按 ref 历史识别已提交（未再次发布） */
   outcome?: 'recovered';
 }): void {
   const cols: (string | number)[] = [`dir=${opts.dir}`];
-  if (opts.prefix !== undefined) cols.push(`prefix=${opts.prefix}`);
   cols.push(`version=${opts.version}`, `operationId=${audit.message(opts.operationId)}`);
-  if (opts.operationKind !== undefined) cols.push(`operationKind=${opts.operationKind}`);
   if (opts.outcome !== undefined) cols.push(`outcome=${opts.outcome}`);
   audit.write(VERSION_STORE_AUDIT_EVENTS.VERSION_PUBLISHED, ...cols);
 }
@@ -226,35 +228,27 @@ export function emitVersionStorePublished(audit: AuditLog, opts: {
 // === VERSION_PUBLISH_CONFLICT (phase 1918 Step C) ===
 export function emitVersionStorePublishConflict(audit: AuditLog, opts: {
   dir: string;
-  prefix?: string;
   current: string;
   candidate: string;
   operationId: string;
-  operationKind?: 'root_publish';
 }): void {
   const cols: (string | number)[] = [`dir=${opts.dir}`];
-  if (opts.prefix !== undefined) cols.push(`prefix=${opts.prefix}`);
   cols.push(
     `current=${opts.current}`,
     `candidate=${opts.candidate}`,
     `operationId=${audit.message(opts.operationId)}`,
   );
-  if (opts.operationKind !== undefined) cols.push(`operationKind=${opts.operationKind}`);
   audit.write(VERSION_STORE_AUDIT_EVENTS.VERSION_PUBLISH_CONFLICT, ...cols);
 }
 
 // === VERSION_PUBLISH_BUSY (phase 1918 Step C) ===
 export function emitVersionStorePublishBusy(audit: AuditLog, opts: {
   dir: string;
-  prefix?: string;
   operationId: string;
   attempts: number;
-  operationKind?: 'root_publish';
 }): void {
   const cols: (string | number)[] = [`dir=${opts.dir}`];
-  if (opts.prefix !== undefined) cols.push(`prefix=${opts.prefix}`);
   cols.push(`operationId=${audit.message(opts.operationId)}`, `attempts=${opts.attempts}`);
-  if (opts.operationKind !== undefined) cols.push(`operationKind=${opts.operationKind}`);
   audit.write(VERSION_STORE_AUDIT_EVENTS.VERSION_PUBLISH_BUSY, ...cols);
 }
 
@@ -262,14 +256,10 @@ export function emitVersionStorePublishBusy(audit: AuditLog, opts: {
 export function emitVersionStorePublishFailed(audit: AuditLog, opts: {
   dir: string;
   reason: string;
-  prefix?: string;
   operationId?: string;
-  operationKind?: 'root_publish';
 }): void {
   const cols: (string | number)[] = [`dir=${opts.dir}`, `reason=${audit.message(opts.reason)}`];
-  if (opts.prefix !== undefined) cols.push(`prefix=${opts.prefix}`);
   if (opts.operationId !== undefined) cols.push(`operationId=${audit.message(opts.operationId)}`);
-  if (opts.operationKind !== undefined) cols.push(`operationKind=${opts.operationKind}`);
   audit.write(VERSION_STORE_AUDIT_EVENTS.VERSION_PUBLISH_FAILED, ...cols);
 }
 

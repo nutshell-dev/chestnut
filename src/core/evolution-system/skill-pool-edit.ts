@@ -121,11 +121,11 @@ export function createSkillPoolEdit(deps: {
       }
 
       const published = await lib.store.inspectOperation(publishOp(editId));
-      if (published.kind === 'root_publish' && published.status === 'completed'
+      if (published.kind === 'publish' && published.status === 'completed'
           && published.result !== undefined) {
         return toSubmit(editId, begun.base, published.result);
       }
-      if (published.kind !== 'unknown' && published.kind !== 'root_publish') {
+      if (published.kind !== 'unknown' && published.kind !== 'publish') {
         throw new SkillVersionError(
           'store_error', `edit ${editId} publish operation has wrong kind: ${published.kind}`,
         );
@@ -139,29 +139,22 @@ export function createSkillPoolEdit(deps: {
       await validateCandidate({ store: lib.store, skillDir: lib.skillDir }, candidate, skillName, deps);
 
       let result: PublishResult;
-      if (candidate === begun.base) {
-        const current = await lib.store.readPublished();
-        result = current === begun.base
-          ? { kind: 'published', version: current }
-          : { kind: 'conflict', current, retainedCandidate: candidate };
-      } else {
-        try {
-          result = await lib.store.publishRoot({
-            operationId: publishOp(editId),
-            candidate,
-            expected: begun.base,
-            metadata: note ?? '',
-          });
-        } catch (error) {
-          if (error instanceof VersionStoreError) {
-            throw new SkillVersionError(
-              'store_error',
-              `edit ${editId} publish outcome is unconfirmed; query status before retrying: ${error.message}`,
-              { cause: error },
-            );
-          }
-          throw error;
+      try {
+        result = await lib.store.publish({
+          operationId: publishOp(editId),
+          candidate,
+          expected: begun.base,
+          metadata: note ?? '',
+        });
+      } catch (error) {
+        if (error instanceof VersionStoreError) {
+          throw new SkillVersionError(
+            'store_error',
+            `edit ${editId} publish outcome is unconfirmed; query status before retrying: ${error.message}`,
+            { cause: error },
+          );
         }
+        throw error;
       }
       const submitted = toSubmit(editId, begun.base, result);
       auditResult(editId, skillName, submitted);
@@ -178,7 +171,7 @@ export function createSkillPoolEdit(deps: {
       const save = await lib.store.inspectOperation(saveOp(editId));
       const publish = await lib.store.inspectOperation(publishOp(editId));
       const base = begun.base as string;
-      if (publish.kind === 'root_publish') {
+      if (publish.kind === 'publish') {
         if (publish.status === 'prepared') {
           return editInfo(editId, skillName, base, 'unconfirmed', { candidate: savedCandidate(save) });
         }
@@ -207,13 +200,13 @@ export function createSkillPoolEdit(deps: {
 
     async skillHistory(name) {
       const lib = await deps.pool.openMember(name);
-      const entries = await lib.store.history(SKILL_CONTENT_PREFIX);
+      const entries = await lib.store.history();
       const history: SkillHistoryEntry[] = [];
       for (const entry of entries) {
         let note: string | null = null;
         if (entry.operationId !== null) {
           const operation = await lib.store.inspectOperation(entry.operationId);
-          if (operation.kind === 'root_publish' && operation.status === 'completed') {
+          if (operation.kind === 'publish' && operation.status === 'completed') {
             note = operation.metadata !== null && operation.metadata.length > 0
               ? operation.metadata
               : null;

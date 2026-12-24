@@ -31,10 +31,6 @@ const GROUPS = [
     files: [`${FIXTURES}/termination-step-boundary-surface.ts`],
   },
   {
-    name: 'version-store-archive-surface',
-    files: [`${FIXTURES}/version-store-archive-surface.ts`],
-  },
-  {
     name: 'version-engine-readonly-surface',
     files: [`${FIXTURES}/version-engine-readonly-surface.ts`],
   },

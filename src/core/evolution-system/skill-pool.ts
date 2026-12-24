@@ -128,7 +128,7 @@ function isAlreadyExists(error: unknown): boolean {
 async function assertPoolRoot(options: SkillPoolOptions): Promise<void> {
   const poolFs = options.fsFactory(options.poolDir);
   if (!(await poolFs.exists('.'))) return;
-  if (await poolFs.exists('.git') || await poolFs.exists('.version-store-repository.json')) {
+  if (await poolFs.exists('.version-store-repository.json')) {
     throw new SkillVersionError(
       'store_error',
       `skill pool root is a version repository, not a pool directory (unsupported legacy layout): ${options.poolDir}`,
@@ -282,7 +282,7 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
           message: `create skill ${name}`,
         });
         await validateCandidate({ store, skillDir: paths.skillDir }, candidate, name, options);
-        const result = await store.publishRoot({
+        const result = await store.publish({
           operationId: `create-publish-${newUuid()}`,
           candidate,
           expected: base,
