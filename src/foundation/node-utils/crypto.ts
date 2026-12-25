@@ -15,7 +15,7 @@ import { createHash } from 'node:crypto';
  * 用作：与外部协议/存储格式对齐的确定性内容指纹（如 Git SHA-1 对象校验）。
  * 不用于安全签名或密码学认证场景。
  */
-export function sha1Hex(content: string | Buffer): string {
+export function sha1Hex(content: string | Uint8Array): string {
   return createHash('sha1').update(content).digest('hex');
 }
 
@@ -25,7 +25,7 @@ export function sha1Hex(content: string | Buffer): string {
  * 用作：内容指纹（如 AGENTS.md prompt hash、content hash）。
  * 字符串内容按 utf8 编码（Node createHash.update 默认）。
  */
-export function sha256Hex(content: string | Buffer): string {
+export function sha256Hex(content: string | Uint8Array): string {
   return createHash('sha256').update(content).digest('hex');
 }
 
@@ -36,7 +36,7 @@ export function sha256Hex(content: string | Buffer): string {
  *
  * @param len 短指纹长度
  */
-export function sha256ShortHex(content: string | Buffer, len: number): string {
+export function sha256ShortHex(content: string | Uint8Array, len: number): string {
   return sha256Hex(content).slice(0, len);
 }
 
@@ -47,7 +47,7 @@ export function sha256ShortHex(content: string | Buffer, len: number): string {
  *
  * 用作：outbox summary streaming hash、文件集合 hash 等。
  */
-export function createSha256Hasher(): { update: (data: string | Buffer) => void; digest: () => string } {
+export function createSha256Hasher(): { update: (data: string | Uint8Array) => void; digest: () => string } {
   const h = createHash('sha256');
   return {
     update: (data) => { h.update(data); },

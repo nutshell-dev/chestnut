@@ -16,6 +16,7 @@ import { randomUUID } from 'crypto';
 import { spawn } from 'child_process';
 
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { decodeUtf8Bytes } from '../../../src/foundation/node-utils/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { executeToolTask } from '../../../src/core/async-task-system/tool-executor.js';
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
@@ -1290,7 +1291,7 @@ describe('createAsyncExecWrapper', () => {
         let unsubscribe: (() => void) | undefined;
         let readyObserved = false;
         unsubscribe = handle.subscribeOutput(chunk => {
-          output += chunk.toString('utf8');
+          output += decodeUtf8Bytes(chunk);
           if (!readyObserved && output.includes('READY')) {
             readyObserved = true;
             ready.resolve();
@@ -1335,7 +1336,7 @@ describe('createAsyncExecWrapper', () => {
         let unsubscribe: (() => void) | undefined;
         let readyObserved = false;
         unsubscribe = handle.subscribeOutput(chunk => {
-          output += chunk.toString('utf8');
+          output += decodeUtf8Bytes(chunk);
           if (!readyObserved && output.includes('READY')) {
             readyObserved = true;
             ready.resolve();

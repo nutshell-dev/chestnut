@@ -127,6 +127,7 @@ export {
   subscribeHostSignals,
   subscribeHostFatalErrors,
   subscribeHostProcessExit,
+  writeHostStderr,
 } from './host-lifecycle.js';
 export type { HostSignal, HostFatalErrorHandlers } from './host-lifecycle.js';
 export { createSpawnEnvironment } from './spawn-environment.js';

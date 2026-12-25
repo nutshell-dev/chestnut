@@ -89,10 +89,17 @@ export interface StatInfo {
  * rename 前（temp 写入、文件 fsync、rename 本身）失败仍抛原异常，不返回本类型。
  * async（Promise<AtomicWriteResult>）与 sync（AtomicWriteResult）字段完全对称。
  */
+export interface SystemError extends Error {
+  readonly code?: string;
+  readonly errno?: number;
+  readonly syscall?: string;
+  readonly path?: string;
+}
+
 export type AtomicWriteResult =
   | { kind: 'durable' }
-  | { kind: 'committed_platform_limited'; error: NodeJS.ErrnoException }
-  | { kind: 'committed_durability_unknown'; error: NodeJS.ErrnoException };
+  | { kind: 'committed_platform_limited'; error: SystemError }
+  | { kind: 'committed_durability_unknown'; error: SystemError };
 
 /**
  * Options for FileSystem.list / FileSystem.listSync.

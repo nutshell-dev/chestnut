@@ -4,7 +4,7 @@ export interface HostExitEvent {
   /** Sequence is local to this subscription. */
   readonly sequence: number;
   readonly observedAt: number;
-  readonly evidence: { readonly signal: 'SIGINT' | 'SIGTERM'; readonly platform: NodeJS.Platform };
+  readonly evidence: { readonly signal: 'SIGINT' | 'SIGTERM'; readonly platform: string };
 }
 
 export class HostExitSubscriptionError extends AggregateError {

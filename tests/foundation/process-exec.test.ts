@@ -24,6 +24,7 @@ import {
   type ExecHandle,
 } from '../../src/foundation/process-exec/index.js';
 import { PROCESS_EXEC_DEFAULT_TIMEOUT_MS, PROCESS_EXEC_TIMEOUT_MIN_MS } from '../../src/foundation/process-exec/constants.js';
+import { decodeUtf8Bytes } from '../../src/foundation/node-utils/index.js';
 import { isProcessGroupAlive } from '../../src/foundation/process-exec/execution-group.js';
 import { isAlive } from '../../src/foundation/process-exec/process-control.js';
 import { DEAD_PID } from '../helpers/dead-pid.js';
@@ -551,7 +552,7 @@ function waitForProcessOutput(handle: ExecHandle, pattern: RegExp): Promise<stri
     let output = '';
     let matched = false;
     const unsubscribe = handle.subscribeOutput((chunk) => {
-      output += chunk.toString('utf8');
+      output += decodeUtf8Bytes(chunk);
       const match = output.match(pattern);
       if (!match || matched) return;
       matched = true;

@@ -16,7 +16,7 @@ export function resolveHostCommand(command: string): ResolvedHostCommand {
 /** Module-internal test seam; deliberately not exported through the barrel. */
 export function resolveHostCommandForPlatform(
   command: string,
-  platform: NodeJS.Platform,
+  platform: string,
 ): ResolvedHostCommand {
   if (platform === 'win32') {
     return {

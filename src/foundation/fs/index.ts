@@ -14,6 +14,7 @@ export type {
   FileSystem,
   StatInfo,
   FileStatOptions,
+  SystemError,
 } from './types.js';
 export { FileNotFoundError, isFileNotFound, PathGuardError } from './types.js';
 

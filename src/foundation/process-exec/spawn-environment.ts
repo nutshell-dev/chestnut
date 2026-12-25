@@ -9,7 +9,7 @@ export type SpawnEnvironmentOutcome =
 
 function findPathKey(
   env: Readonly<Record<string, string | undefined>>,
-  platform: NodeJS.Platform,
+  platform: string,
 ): string | undefined {
   if (platform !== 'win32') return Object.hasOwn(env, 'PATH') ? 'PATH' : undefined;
   return Object.keys(env).find(key => key.toLowerCase() === 'path');
@@ -18,7 +18,7 @@ function findPathKey(
 /** Collapse Windows' case-insensitive Path entries without executing caller hooks twice. */
 function mergeWindowsPathVariants(
   env: Readonly<Record<string, string | undefined>>,
-  platform: NodeJS.Platform,
+  platform: string,
   canonicalize = false,
 ): Readonly<Record<string, string | undefined>> {
   if (platform !== 'win32') return env;
@@ -42,8 +42,8 @@ function mergeWindowsPathVariants(
 export function augmentNodePath(
   baseEnv: Readonly<Record<string, string | undefined>>,
   nodeBinDir: string,
-  hostEnv: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
+  hostEnv: Readonly<Record<string, string | undefined>> = process.env,
+  platform: string = process.platform,
 ): Record<string, string | undefined> {
   const base = mergeWindowsPathVariants(baseEnv, platform);
   const host = mergeWindowsPathVariants(hostEnv, platform);
@@ -70,8 +70,8 @@ export function augmentNodePath(
  */
 export function createSpawnEnvironment(
   authorizedEnv: Readonly<Record<string, string | undefined>> = {},
-  hostEnv: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
+  hostEnv: Readonly<Record<string, string | undefined>> = process.env,
+  platform: string = process.platform,
 ): SpawnEnvironmentOutcome {
   try {
     // Canonicalize host Path before scrubbing so every Windows casing remains

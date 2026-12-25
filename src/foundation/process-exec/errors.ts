@@ -59,13 +59,13 @@ export class ProcessExecError extends Error {
 /** Thrown when the current host has no supported interpreter for a script file. */
 export class UnsupportedHostScriptError extends Error {
   readonly code = 'HOST_SCRIPT_UNSUPPORTED' as const;
-  readonly platform: NodeJS.Platform;
+  readonly platform: string;
   readonly scriptPath: string;
   readonly extension: string;
   readonly allowedExtensions: readonly string[];
 
   constructor(options: {
-    platform: NodeJS.Platform;
+    platform: string;
     scriptPath: string;
     extension: string;
     allowedExtensions: readonly string[];
@@ -101,7 +101,7 @@ export interface ProcessListEvidence {
   readonly operation: ProcessListOperation;
   readonly classification: ProcessListFailureClassification | 'available';
   readonly status: number | null;
-  readonly signal: NodeJS.Signals | null;
+  readonly signal: string | null;
   readonly stderr: string;
   /** Original errno-style code (ENOENT, ENOBUFS, ABORT_ERR, ...), when known. */
   readonly code?: string;
@@ -123,7 +123,7 @@ export class ProcessListUnavailable extends Error {
   readonly operation: ProcessListOperation;
   readonly classification: ProcessListFailureClassification;
   readonly status: number | null;
-  readonly signal: NodeJS.Signals | null;
+  readonly signal: string | null;
   readonly stderr: string;
   readonly causeCode?: string;
   readonly evidence: ProcessListErrorEvidence;

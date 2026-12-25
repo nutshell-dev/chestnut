@@ -195,7 +195,7 @@ export interface ExecHandle {
    * collected, then delivers future chunks exactly once to this subscription.
    */
   subscribeOutput(
-    listener: (chunk: Buffer) => void,
+    listener: (chunk: Uint8Array) => void,
     options?: { replay?: boolean },
   ): () => void;
   /** Allow the child to outlive the caller without exposing ChildProcess.unref. */

@@ -87,3 +87,13 @@ export function decodeUtf8Bytes(bytes: Uint8Array): string {
 export function decodeHexUtf8(hex: string): string {
   return Buffer.from(hex, 'hex').toString('utf8');
 }
+
+/** Encode a string into UTF-8 bytes as a plain Uint8Array (non-Buffer copy/view safe for L2-L5). */
+export function encodeUtf8Bytes(input: string): Uint8Array {
+  return new TextEncoder().encode(input);
+}
+
+/** Strictly decode UTF-8 bytes; throws TypeError on invalid UTF-8 byte sequences instead of U+FFFD replacement. */
+export function decodeUtf8BytesStrict(bytes: Uint8Array): string {
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+}

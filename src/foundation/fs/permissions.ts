@@ -23,7 +23,7 @@ export function restrictToOwnerSync(
   fs: FileSystem,
   targetPath: string,
   kind: OwnerOnlyTargetKind,
-  platform: NodeJS.Platform = process.platform,
+  platform: string = process.platform,
 ): void {
   if (platform === 'win32') return;
   fs.chmodSync(targetPath, OWNER_ONLY_MODES[kind]);
@@ -32,7 +32,7 @@ export function restrictToOwnerSync(
 export function inspectOwnerOnlyMode(
   fs: FileSystem,
   targetPath: string,
-  platform: NodeJS.Platform = process.platform,
+  platform: string = process.platform,
 ): OwnerOnlyModeInspection {
   if (platform === 'win32') return { supported: false };
   const rawMode = fs.statSync(targetPath).mode;

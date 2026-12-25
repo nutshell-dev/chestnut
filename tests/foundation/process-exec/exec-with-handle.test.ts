@@ -21,6 +21,7 @@ import {
   PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
 } from '../../../src/foundation/process-exec/index.js';
 import { getProcessStartTime } from '../../../src/foundation/process-exec/process-starttime.js';
+import { decodeUtf8Bytes } from '../../../src/foundation/node-utils/index.js';
 import { isProcessGroupAlive } from '../../../src/foundation/process-exec/execution-group.js';
 import * as os from 'os';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
@@ -74,7 +75,7 @@ describe('execWithHandle', () => {
     });
     await expect(handle.promise).resolves.toMatchObject({ exitCode: 0 });
 
-    const chunks: Buffer[] = [];
+    const chunks: Uint8Array[] = [];
     const unsubscribe = handle.subscribeOutput(chunk => chunks.push(chunk));
     expect(chunks).toEqual([]);
     unsubscribe();
@@ -100,7 +101,7 @@ describe('execWithHandle', () => {
     try {
       await waitForMatch(handle, /EARLY/);
 
-      const chunks: Buffer[] = [];
+      const chunks: Uint8Array[] = [];
       unsubscribe = handle.subscribeOutput(
         chunk => chunks.push(chunk),
         { replay: true },
@@ -290,7 +291,7 @@ function waitForMatch(handle: ExecHandle, pattern: RegExp): Promise<string> {
     let buf = '';
     let matched = false;
     const unsubscribe = handle.subscribeOutput((chunk) => {
-      buf += chunk.toString('utf8');
+      buf += decodeUtf8Bytes(chunk);
       const match = buf.match(pattern);
       if (!match || matched) return;
       matched = true;

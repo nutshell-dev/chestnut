@@ -83,7 +83,7 @@ interface ScrubEnvOptions {
  * env key names (some are themselves secrets / identifiers).
  */
 export function scrubEnv(
-  env: NodeJS.ProcessEnv,
+  env: Readonly<Record<string, string | undefined>>,
   options: ScrubEnvOptions = {},
 ): Record<string, string | undefined> {
   const extras = new Set(options.allowExtra ?? []);

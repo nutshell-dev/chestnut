@@ -83,3 +83,11 @@ export function subscribeHostProcessExit(listener: (code: number) => void): () =
 export function getCurrentProcessId(): number {
   return process.pid;
 }
+
+/**
+ * Write raw diagnostic text directly to host stderr without buffering,
+ * formatting, or callback recursion.
+ */
+export function writeHostStderr(message: string): void {
+  process.stderr.write(message);
+}

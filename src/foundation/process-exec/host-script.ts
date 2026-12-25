@@ -17,7 +17,7 @@ export function resolveHostScript(scriptPath: string): ResolvedHostScript {
 /** Module-internal test seam; deliberately not exported through the barrel. */
 export function resolveHostScriptForPlatform(
   scriptPath: string,
-  platform: NodeJS.Platform,
+  platform: string,
 ): ResolvedHostScript {
   const extension = extname(scriptPath).toLowerCase();
   const allowedExtensions = platform === 'win32' ? ['.cmd', '.bat'] : ['.sh'];
