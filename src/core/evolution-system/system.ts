@@ -10,7 +10,7 @@ import {
   type PrepareRetroSubagentInput,
 } from './retro-scheduler.js';
 import { RETRO_AUDIT_EVENTS } from './retro-audit-events.js';
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 
 import { type ContractId } from '../contract/index.js';
 import type { ClawId } from '../../foundation/claw-identity/index.js';
@@ -407,7 +407,7 @@ export class EvolutionSystem {
   ): Promise<RetrospectiveContractObservation> {
     const contractId = item.contract_id;
     const executorId = executorIdOf(item);
-    const clawDir = path.join(ctx.clawsBaseDir, executorId);
+    const clawDir = hostPath.join(ctx.clawsBaseDir, executorId);
     const clawFs = ctx.clawFsFactory(clawDir);
 
     let terminal;
@@ -478,7 +478,7 @@ export class EvolutionSystem {
     // Phase 1396 Step M: retro task payload 只用 target executor + contract YAML；
     // v1 的 mining/shadow source task id 无行为消费者，v2 已不保存。
     const executorId = executorIdOf(item);
-    const clawDir = path.join(ctx.clawsBaseDir, executorId);
+    const clawDir = hostPath.join(ctx.clawsBaseDir, executorId);
     const clawFs = ctx.clawFsFactory(clawDir);
     const clawContractManager = await ctx.clawContractManagerFactory(clawDir, executorId, clawFs);
 
@@ -517,7 +517,7 @@ export class EvolutionSystem {
     ctx: MotionReviewContext,
   ): Promise<boolean> {
     const executorId = executorIdOf(item);
-    const clawDir = path.join(ctx.clawsBaseDir, executorId);
+    const clawDir = hostPath.join(ctx.clawsBaseDir, executorId);
     const clawFs = ctx.clawFsFactory(clawDir);
     const clawContractManager = await ctx.clawContractManagerFactory(clawDir, executorId, clawFs);
     try {

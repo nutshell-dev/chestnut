@@ -6,7 +6,7 @@
  * only layer that interprets the private execution record schema. Querying
  * replays committed records and never acquires a claim, starts or resumes work.
  */
-import * as path from 'node:path';
+import { hostPath } from '../../foundation/fs/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
@@ -107,7 +107,7 @@ export async function querySubagentExecution(
       };
     }
 
-    const executionDir = path.join(location.resultDir, SUBAGENT_EXECUTION_DIR);
+    const executionDir = hostPath.join(location.resultDir, SUBAGENT_EXECUTION_DIR);
     if (await store.exists(executionDir)) {
       // A requested attempt may legitimately be absent. A latest-attempt query
       // reaching this branch means execution metadata exists but is incomplete.
@@ -124,7 +124,7 @@ export async function querySubagentExecution(
     const candidates = ['recovery/cursor.json', 'messages.json', 'result.txt', 'stream.jsonl', 'audit.tsv'];
     const artifacts: string[] = [];
     for (const candidate of candidates) {
-      if (await store.exists(path.join(location.resultDir, candidate))) artifacts.push(candidate);
+      if (await store.exists(hostPath.join(location.resultDir, candidate))) artifacts.push(candidate);
     }
     // An existing old result directory is legacy even if no known artifact remains.
     return { kind: 'legacy', ...location, artifacts };
@@ -170,7 +170,7 @@ export async function readSubagentLog(
       return { kind: 'unknown', evidence: JSON.stringify({ kind: 'attempt_identity_mismatch', expected: queryAttemptId, observed: observed.identity.attemptId }) };
     }
   }
-  const logPath = path.join(location.resultDir, 'daemon.log');
+  const logPath = hostPath.join(location.resultDir, 'daemon.log');
   try {
     return { kind: 'found', text: await fs.read(logPath) };
   } catch (error) {

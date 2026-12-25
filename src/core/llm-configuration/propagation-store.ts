@@ -4,7 +4,7 @@
  * 配置保存之后的通知/应用事实。配置文档 revision 是 saved 权威；inbox 仅是
  * 加速提示，应用记录允许 daemon 在通知丢失、失败或已 ack 后于重启时恢复。
  */
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import { z } from 'zod';
 import {
   configExists,
@@ -47,7 +47,7 @@ export interface LLMApplicationStore {
 }
 
 function applicationPath(clawId: string, chestnutRoot?: string): string {
-  return path.join(chestnutRoot ?? getChestnutRoot(), 'llm', 'applications', `${sha256Hex(clawId)}.yaml`);
+  return hostPath.join(chestnutRoot ?? getChestnutRoot(), 'llm', 'applications', `${sha256Hex(clawId)}.yaml`);
 }
 
 export function createLLMApplicationStore(deps: {
@@ -122,7 +122,7 @@ export interface LLMNotificationStore {
 
 function notificationPath(revision: string, target: string, chestnutRoot?: string): string {
   const id = sha256Hex(`${revision}\0${target}`);
-  return path.join(chestnutRoot ?? getChestnutRoot(), 'llm', 'notifications', `${id}.yaml`);
+  return hostPath.join(chestnutRoot ?? getChestnutRoot(), 'llm', 'notifications', `${id}.yaml`);
 }
 
 export function createLLMNotificationStore(deps: {

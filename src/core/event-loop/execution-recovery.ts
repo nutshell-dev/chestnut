@@ -54,7 +54,7 @@
  * progress，不会永远重置计数。
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
 import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
@@ -273,7 +273,7 @@ export function createExecutionRecoveryStore(deps: {
 }): ExecutionRecoveryStore {
   const { agentFs, audit } = deps;
   const recordPath = (contractId: string): string =>
-    path.join(EXECUTION_RECOVERY_DIR, recordFileName(contractId));
+    hostPath.join(EXECUTION_RECOVERY_DIR, recordFileName(contractId));
 
   const auditFailure = (...cols: string[]): void => {
     audit.write(EVENTLOOP_AUDIT_EVENTS.FATAL, `context=executionRecoveryRecord`, ...cols);

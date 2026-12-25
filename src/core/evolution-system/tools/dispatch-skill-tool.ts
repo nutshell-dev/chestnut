@@ -1,4 +1,4 @@
-import * as path from 'path';
+import { hostPath } from '../../../foundation/fs/index.js';
 import type { Tool, ExecContext } from '../../../foundation/tools/index.js';
 import type { ToolResult } from '../../../foundation/tool-protocol/index.js';
 import { formatErr } from '../../../foundation/node-utils/index.js';
@@ -26,7 +26,7 @@ export function createDispatchSkillTool(base: Tool, deps: DispatchSkillToolDeps)
           type: 'string',
           enum: ['self', 'dispatch'],
           default: 'self',
-          description: "'self' (default) = your own skill library. 'dispatch' = Motion's dispatch skill pool: exports the published version and returns its access path.",
+          description: "'self' (default) = your own skill library. 'dispatch' = Motion's dispatch skill pool: exports the published version and returns its access hostPath.",
         },
       },
     },
@@ -39,13 +39,13 @@ export function createDispatchSkillTool(base: Tool, deps: DispatchSkillToolDeps)
       const name = String(args.name);
       try {
         const { sourceVersion } = await deps.skillVersions.readPublished(name);
-        const skillDirRel = path.join(DISPATCH_SKILLS_PATH, name);
+        const skillDirRel = hostPath.join(DISPATCH_SKILLS_PATH, name);
         if (await deps.fs.exists(skillDirRel)) {
           for (const entry of await deps.fs.list(skillDirRel, { includeDirs: true })) {
-            if (entry.isDirectory) await deps.fs.removeDir(path.join(skillDirRel, entry.name));
+            if (entry.isDirectory) await deps.fs.removeDir(hostPath.join(skillDirRel, entry.name));
           }
         }
-        const versionRel = path.join(skillDirRel, sourceVersion);
+        const versionRel = hostPath.join(skillDirRel, sourceVersion);
         await deps.fs.ensureDir(versionRel);
         const destination = deps.fs.resolve(versionRel);
         await deps.skillVersions.exportSkillVersion({ name, version: sourceVersion, destination });

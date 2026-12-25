@@ -6,7 +6,7 @@
  */
 
 import { getCurrentProcessId } from '../../foundation/process-exec/index.js';
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import { randomHex, sha256Hex } from '../../foundation/node-utils/index.js';
 
 import type { LLMOrchestrator, LLMRuntimeCapability, LLMFailureDisposition, LLMOrchestratorConfig, LLMRecoveryFacts } from '../../foundation/llm-orchestrator/index.js';
@@ -511,8 +511,8 @@ export class Runtime implements RuntimeStopPort {
       clawId: this.options.clawId,
       access: deps.access,
       clawDir: this.options.clawDir,
-      workspaceDir: path.join(this.options.clawDir, CLAWSPACE_DIR),
-      syncDir: path.join(this.options.clawDir, TASKS_SYNC_DIR),
+      workspaceDir: hostPath.join(this.options.clawDir, CLAWSPACE_DIR),
+      syncDir: hostPath.join(this.options.clawDir, TASKS_SYNC_DIR),
       profile: this.options.toolProfile ?? 'full',
       permissionChecker: deps.permissionChecker,  // NEW phase 1273
       fs: this.systemFs,
@@ -1804,7 +1804,7 @@ export class Runtime implements RuntimeStopPort {
     for (const { message, filePath } of unaddressed) {
       this.auditWriter.write(
         RUNTIME_AUDIT_EVENTS.INBOX_UNADDRESSED,
-        `file=${path.basename(filePath)}`,
+        `file=${hostPath.basename(filePath)}`,
         `type=${message.extraMeta?.__original_type ?? message.type}`,
         `from=${message.from}`,
         `to=${message.to}`,

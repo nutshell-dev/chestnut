@@ -4,7 +4,7 @@
  * Disk is authoritative; in-memory writer/reference state is only a projection.
  */
 
-import * as path from 'node:path';
+import { hostPath, posixPath } from '../../foundation/fs/index.js';
 import { z } from 'zod';
 import {
   isFileNotFound,
@@ -200,9 +200,9 @@ export function normalizeSubagentLocation(location: SubagentExecutionLocation): 
   if (typeof location.resultDir !== 'string' || location.resultDir.trim() === '') {
     throw new SubagentExecutionStoreError('conflict', 'subagent resultDir must be a non-empty string');
   }
-  const normalizedDir = path.posix.normalize(location.resultDir.trim());
+  const normalizedDir = posixPath.normalize(location.resultDir.trim());
   const resultDir = normalizedDir.replace(/\/+$/, '');
-  if (path.posix.isAbsolute(normalizedDir) || resultDir === '' || resultDir === '.' || resultDir === '..'
+  if (posixPath.isAbsolute(normalizedDir) || resultDir === '' || resultDir === '.' || resultDir === '..'
       || resultDir.startsWith('../') || location.resultDir.includes('\\') || location.resultDir.includes('\0')) {
     throw new SubagentExecutionStoreError('conflict', `invalid subagent resultDir: ${JSON.stringify(location.resultDir)}`);
   }
@@ -281,7 +281,7 @@ export class SubagentExecutionStore {
 
   constructor(options: StoreOptions) {
     this.resultDir = normalizeSubagentLocation({ runId: 'store', resultDir: options.resultDir }).resultDir;
-    this.executionDir = path.join(this.resultDir, SUBAGENT_EXECUTION_DIR);
+    this.executionDir = hostPath.join(this.resultDir, SUBAGENT_EXECUTION_DIR);
     this.fs = options.fs;
     this.process = options.process ?? { captureCurrentProcessRef, inspectProcessRef };
     this.now = options.now ?? Date.now;
@@ -289,42 +289,42 @@ export class SubagentExecutionStore {
     this.auditWriter = options.auditWriter;
   }
 
-  get inputPath(): string { return path.join(this.executionDir, 'input.json'); }
+  get inputPath(): string { return hostPath.join(this.executionDir, 'input.json'); }
 
   /** Phase 2302: owner record paths used by the stop-request protocol. */
   attemptDirPath(ordinal: number): string { return this.attemptDir(ordinal); }
 
   outcomeRecordPath(ordinal: number): string { return this.outcomePath(ordinal); }
 
-  stopRequestsDir(ordinal: number): string { return path.join(this.attemptDir(ordinal), 'stop-requests'); }
+  stopRequestsDir(ordinal: number): string { return hostPath.join(this.attemptDir(ordinal), 'stop-requests'); }
 
   stopRequestPath(ordinal: number, requestId: string): string {
-    return path.join(this.stopRequestsDir(ordinal), `${requestId}.json`);
+    return hostPath.join(this.stopRequestsDir(ordinal), `${requestId}.json`);
   }
 
   stopAcknowledgementsDir(ordinal: number): string {
-    return path.join(this.attemptDir(ordinal), 'stop-acknowledgements');
+    return hostPath.join(this.attemptDir(ordinal), 'stop-acknowledgements');
   }
 
   stopAcknowledgementPath(ordinal: number, requestId: string): string {
-    return path.join(this.stopAcknowledgementsDir(ordinal), `${requestId}.json`);
+    return hostPath.join(this.stopAcknowledgementsDir(ordinal), `${requestId}.json`);
   }
 
   stopRequestConflictsDir(ordinal: number): string {
-    return path.join(this.attemptDir(ordinal), 'stop-request-conflicts');
+    return hostPath.join(this.attemptDir(ordinal), 'stop-request-conflicts');
   }
 
   exists(recordPath: string): Promise<boolean> { return this.fs.exists(recordPath); }
-  private get attemptsDir(): string { return path.join(this.executionDir, 'attempts'); }
-  private attemptDir(ordinal: number): string { return path.join(this.attemptsDir, String(ordinal)); }
-  private claimPath(ordinal: number): string { return path.join(this.attemptDir(ordinal), 'claim.json'); }
-  private outcomePath(ordinal: number): string { return path.join(this.attemptDir(ordinal), 'outcome.json'); }
-  private statePath(ordinal: number): string { return path.join(this.attemptDir(ordinal), 'state.json'); }
+  private get attemptsDir(): string { return hostPath.join(this.executionDir, 'attempts'); }
+  private attemptDir(ordinal: number): string { return hostPath.join(this.attemptsDir, String(ordinal)); }
+  private claimPath(ordinal: number): string { return hostPath.join(this.attemptDir(ordinal), 'claim.json'); }
+  private outcomePath(ordinal: number): string { return hostPath.join(this.attemptDir(ordinal), 'outcome.json'); }
+  private statePath(ordinal: number): string { return hostPath.join(this.attemptDir(ordinal), 'state.json'); }
   private eventPath(ordinal: number, sequence: number): string {
-    return path.join(this.attemptDir(ordinal), 'events', `${sequence}.json`);
+    return hostPath.join(this.attemptDir(ordinal), 'events', `${sequence}.json`);
   }
   private stopPath(ordinal: number, sequence: number): string {
-    return path.join(this.attemptDir(ordinal), 'stops', `${sequence}.json`);
+    return hostPath.join(this.attemptDir(ordinal), 'stops', `${sequence}.json`);
   }
 
   private listenerKey(identity: SubagentExecutionIdentity): string {
@@ -429,7 +429,7 @@ export class SubagentExecutionStore {
 
   /** Complete staging is fsynced before the destination first becomes visible. */
   private async publishExclusive(recordPath: string, value: unknown): Promise<PublishResult> {
-    const stagingPath = path.join(path.dirname(recordPath), `.${path.basename(recordPath)}.staging-${newUuid()}`);
+    const stagingPath = hostPath.join(hostPath.dirname(recordPath), `.${hostPath.basename(recordPath)}.staging-${newUuid()}`);
     let stagingResult: AtomicWriteResult;
     try {
       stagingResult = await this.fs.writeAtomic(stagingPath, json(value));
@@ -445,7 +445,7 @@ export class SubagentExecutionStore {
       }
       let evidence = this.evidence(recordPath, stagingResult);
       try {
-        this.fs.syncSync(path.dirname(recordPath));
+        this.fs.syncSync(hostPath.dirname(recordPath));
         if (stagingResult.kind === 'durable') evidence = this.evidence(recordPath, { kind: 'durable' });
       } catch (error) {
         evidence = {
@@ -566,7 +566,7 @@ export class SubagentExecutionStore {
     let state: SubagentExecutionState = 'prepared';
     let reason: unknown;
     let entries: FileEntry[];
-    const eventsDir = path.join(this.attemptDir(claim.ordinal), 'events');
+    const eventsDir = hostPath.join(this.attemptDir(claim.ordinal), 'events');
     try {
       entries = await this.fs.list(eventsDir);
     } catch (error) {
@@ -581,7 +581,7 @@ export class SubagentExecutionStore {
       const entry = eventFiles[index];
       const eventSequence = Number(entry.name.slice(0, -5));
       if (eventSequence !== index + 1) throw this.corrupt(eventsDir, new Error(`event sequence gap at ${index + 1}`));
-      const eventPath = path.join(eventsDir, entry.name);
+      const eventPath = hostPath.join(eventsDir, entry.name);
       const event = this.parse(eventPath, await this.readRequired(eventPath), eventSchema);
       if (event.runId !== claim.runId || event.resultDir !== claim.resultDir
           || event.attemptId !== claim.attemptId || event.ordinal !== claim.ordinal
@@ -938,7 +938,7 @@ export class SubagentAttemptWriter {
           persisted: false,
           durable: false,
           persistence: {
-            path: path.join(this.store.executionDir, 'stops'),
+            path: hostPath.join(this.store.executionDir, 'stops'),
             kind: 'unavailable',
             persisted: false,
             durable: false,

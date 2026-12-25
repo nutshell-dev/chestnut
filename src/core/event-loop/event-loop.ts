@@ -9,7 +9,7 @@
  * 决定下一步调度什么动作。
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
@@ -122,7 +122,7 @@ export class EventLoop {
     this.runtime = options.runtime;
     this.clawId = options.clawId;
     this.audit = options.audit;
-    this.loopFs = options.fsFactory(path.join(options.agentDir, '..'));
+    this.loopFs = options.fsFactory(hostPath.join(options.agentDir, '..'));
     this.agentFs = options.fsFactory(options.agentDir);
     this.rootFs = this._resolveRootFs(options.fsFactory, options.agentDir);
     this.inboxClawRoot = options.inbox.clawRoot;
@@ -1311,7 +1311,7 @@ export class EventLoop {
     let raw: string | undefined;
 
     try {
-      raw = this.agentFs.readSync(path.join(STATUS_SUBDIR, LLM_REQUEST_BLOCKED_STATE_FILE));
+      raw = this.agentFs.readSync(hostPath.join(STATUS_SUBDIR, LLM_REQUEST_BLOCKED_STATE_FILE));
     } catch (e) {
       if (!isFileNotFound(e)) {
         this.audit.write(
@@ -1457,7 +1457,7 @@ export class EventLoop {
     try {
       this.agentFs.ensureDirSync(STATUS_SUBDIR);
       this.agentFs.writeAtomicSync(
-        path.join(STATUS_SUBDIR, LLM_REQUEST_BLOCKED_STATE_FILE),
+        hostPath.join(STATUS_SUBDIR, LLM_REQUEST_BLOCKED_STATE_FILE),
         JSON.stringify(state),
       );
     } catch (error) {
@@ -1482,7 +1482,7 @@ export class EventLoop {
     }
 
     try {
-      this.agentFs.deleteSync(path.join(STATUS_SUBDIR, LLM_REQUEST_BLOCKED_STATE_FILE));
+      this.agentFs.deleteSync(hostPath.join(STATUS_SUBDIR, LLM_REQUEST_BLOCKED_STATE_FILE));
     } catch (error) {
       if (!isFileNotFound(error)) {
         this.audit.write(
@@ -1507,10 +1507,10 @@ export class EventLoop {
     fsFactory: (baseDir: string) => FileSystem,
     agentDir: string,
   ): FileSystem {
-    // 用 path.resolve 而非 path.dirname 避免 no-clawdir-path-anti-pattern。
-    const parentDir = path.resolve(agentDir, '..');
-    const rootDir = path.basename(parentDir) === 'claws'
-      ? path.resolve(parentDir, '..')
+    // 用 hostPath.resolveFrom 而非 path.dirname 避免 no-clawdir-path-anti-pattern。
+    const parentDir = hostPath.resolveFrom(agentDir, '..');
+    const rootDir = hostPath.basename(parentDir) === 'claws'
+      ? hostPath.resolveFrom(parentDir, '..')
       : parentDir;
     return fsFactory(rootDir);
   }

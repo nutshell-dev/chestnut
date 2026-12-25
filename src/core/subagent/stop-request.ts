@@ -7,7 +7,7 @@
  * It never acquires a claim, starts/resumes execution, or writes receiver facts.
  */
 
-import * as path from 'node:path';
+import { hostPath } from '../../foundation/fs/index.js';
 import { z } from 'zod';
 import { isFileNotFound, type AtomicWriteResult, type FileSystem } from '../../foundation/fs/index.js';
 import { formatErr, newUuid, sha256Hex } from '../../foundation/node-utils/index.js';
@@ -210,7 +210,7 @@ async function writeConflictCandidate(
   candidate: unknown,
 ): Promise<string | undefined> {
   const directory = deps.store.stopRequestConflictsDir(claim.ordinal);
-  const pathname = path.join(directory, `${requestId}-${newUuid()}.json`);
+  const pathname = hostPath.join(directory, `${requestId}-${newUuid()}.json`);
   try {
     // writeAtomic creates the parent atomically; no separate ensureDir needed.
     const receipt = await deps.fs.writeAtomic(pathname, canonicalJson(candidate));
@@ -340,7 +340,7 @@ async function publishRequest(
     }
     try {
       deps.fs.syncSync(existing.path);
-      deps.fs.syncSync(path.dirname(existing.path));
+      deps.fs.syncSync(hostPath.dirname(existing.path));
     } catch (error) {
       return {
         kind: 'unknown', identity, requestId,
@@ -353,7 +353,7 @@ async function publishRequest(
       durability: durability(existing.path, 'durable') };
   }
 
-  const stagingPath = path.join(directory, `.${requestId}.staging-${newUuid()}`);
+  const stagingPath = hostPath.join(directory, `.${requestId}.staging-${newUuid()}`);
   let stagingReceipt: AtomicWriteResult | undefined;
   let keepStaging = false;
   try {
@@ -398,7 +398,7 @@ async function publishRequest(
       if (winner.kind === 'found' && winner.document.requestDigest === requestDigest) {
         try {
           deps.fs.syncSync(winner.path);
-          deps.fs.syncSync(path.dirname(winner.path));
+          deps.fs.syncSync(hostPath.dirname(winner.path));
         } catch (confirmError) {
           return {
             kind: 'unknown', identity, requestId,
@@ -462,7 +462,7 @@ function settledFromRequest(
   if (confirm) {
     try {
       deps.fs.syncSync(pathname);
-      deps.fs.syncSync(path.dirname(pathname));
+      deps.fs.syncSync(hostPath.dirname(pathname));
     } catch (error) {
       return {
         kind: 'unknown', identity, requestId,
@@ -581,7 +581,7 @@ export async function submitSubagentStopRequest(
   return observation;
 }
 
-/** Pure read path. It never creates directories/files or confirms durability. */
+/** Pure read hostPath. It never creates directories/files or confirms durability. */
 export async function querySubagentStopRequest(
   deps: StopDeps,
   query: SubagentStopQuery,

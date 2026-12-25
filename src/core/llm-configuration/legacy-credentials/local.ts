@@ -18,7 +18,7 @@
  * describe 永不返回 secret 值。
  */
 
-import * as path from 'path';
+import { hostPath } from '../../../foundation/fs/index.js';
 import * as yaml from 'js-yaml';
 import { inspectOwnerOnlyMode, restrictToOwnerSync, type FileSystem } from '../../../foundation/fs/index.js';
 import { withYamlConfigLock, withYamlConfigLockAsync } from '../../../foundation/config-store/index.js';
@@ -73,18 +73,18 @@ export function createLocalCredentials(deps: LocalCredentialsDeps): CredentialsO
   const env = deps.env ?? {};
   const credentialsFilePath = (): string => (
     deps.chestnutRoot !== undefined
-      ? workspaceCredentialsPaths(path.dirname(path.resolve(deps.chestnutRoot))).credentialsFile
+      ? workspaceCredentialsPaths(hostPath.dirname(hostPath.resolveFrom(deps.chestnutRoot))).credentialsFile
       : getCredentialsFilePath()
   );
   const projectDotEnvPath = (): string => (
     deps.chestnutRoot !== undefined
-      ? workspaceCredentialsPaths(path.dirname(path.resolve(deps.chestnutRoot))).workspaceDotEnv
+      ? workspaceCredentialsPaths(hostPath.dirname(hostPath.resolveFrom(deps.chestnutRoot))).workspaceDotEnv
       : getProjectDotEnvPath()
   );
 
   /** 绝对路径 → 该目录 scoped FileSystem + basename（path guard 兼容）。 */
   function fsFor(absPath: string): { fs: FileSystem; basename: string } {
-    return { fs: deps.fsFactory(path.dirname(absPath)), basename: path.basename(absPath) };
+    return { fs: deps.fsFactory(hostPath.dirname(absPath)), basename: hostPath.basename(absPath) };
   }
 
   /**
@@ -217,8 +217,8 @@ export function createLocalCredentials(deps: LocalCredentialsDeps): CredentialsO
       const refs = readRefs();
       mutator(refs);
       const content = yaml.dump({ version: CREDENTIALS_FILE_VERSION, refs });
-      fs.writeAtomicSync(path.basename(credentialsPath), content);
-      restrictToOwnerSync(fs, path.basename(credentialsPath), 'file');
+      fs.writeAtomicSync(hostPath.basename(credentialsPath), content);
+      restrictToOwnerSync(fs, hostPath.basename(credentialsPath), 'file');
     });
   }
 
@@ -319,8 +319,8 @@ export function createLocalCredentials(deps: LocalCredentialsDeps): CredentialsO
           refs[ref] = next;
         }
         const content = yaml.dump({ version: CREDENTIALS_FILE_VERSION, refs });
-        fs.writeAtomicSync(path.basename(credentialsPath), content);
-        restrictToOwnerSync(fs, path.basename(credentialsPath), 'file');
+        fs.writeAtomicSync(hostPath.basename(credentialsPath), content);
+        restrictToOwnerSync(fs, hostPath.basename(credentialsPath), 'file');
         return next;
       });
     },

@@ -30,7 +30,7 @@
  *   （对齐 handleToolUseStop 的 toolCallsToExecute 过滤语义）。
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
 import type {
@@ -247,19 +247,19 @@ export class SubAgentRecoveryStore implements RecoveryDelivery {
   }
 
   private get recoveryDir(): string {
-    return path.join(this.resultDir, 'recovery');
+    return hostPath.join(this.resultDir, 'recovery');
   }
   private get cursorPath(): string {
-    return path.join(this.recoveryDir, 'cursor.json');
+    return hostPath.join(this.recoveryDir, 'cursor.json');
   }
   private get toolResultsDir(): string {
-    return path.join(this.recoveryDir, 'tool-results');
+    return hostPath.join(this.recoveryDir, 'tool-results');
   }
   private responsePath(responseId: string): string {
-    return path.join(this.recoveryDir, 'responses', `${encodeFileKey(responseId)}.json`);
+    return hostPath.join(this.recoveryDir, 'responses', `${encodeFileKey(responseId)}.json`);
   }
   private toolResultPath(toolUseId: string): string {
-    return path.join(this.toolResultsDir, `${encodeFileKey(toolUseId)}.json`);
+    return hostPath.join(this.toolResultsDir, `${encodeFileKey(toolUseId)}.json`);
   }
 
   // ── RecoveryDelivery 写路径（全部原子写；失败 throw 阻断副作用） ──────────
@@ -508,7 +508,7 @@ export class SubAgentRecoveryStore implements RecoveryDelivery {
     }
     for (const entry of entries) {
       if (!entry.isFile || !entry.name.endsWith('.json')) continue;
-      const p = path.join(this.toolResultsDir, entry.name);
+      const p = hostPath.join(this.toolResultsDir, entry.name);
       let raw: string;
       try {
         raw = await this.fs.read(p);

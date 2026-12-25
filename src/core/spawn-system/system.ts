@@ -5,7 +5,7 @@
  * async 路径走 AsyncTaskSystem.schedule（phase 1332 inlined）。
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import { formatErr, newShortUuid } from '../../foundation/node-utils/index.js';
 import { createCanonicalToolManifest, type ExecContext } from '../../foundation/tools/index.js';
 import type { ToolResult } from '../../foundation/tool-protocol/index.js';
@@ -167,7 +167,7 @@ export async function runSpawnSync(opts: RunSpawnSyncOptions): Promise<ToolResul
       if (final.kind !== 'completed') return fail(final.cause ?? new Error(final.content));
       content = displayCompletedResult(final);
     } else {
-      const resultDir = path.join(opts.ctx.clawDir, TASKS_SYNC_SPAWN_DIR, id);
+      const resultDir = hostPath.join(opts.ctx.clawDir, TASKS_SYNC_SPAWN_DIR, id);
       const subagentRegistry = createPerTaskRegistry(baseRegistry, 'subagent');
       const { text, capturedResult } = await (opts.runSubagent ?? defaultRunSubagent)({
         agentId: id,

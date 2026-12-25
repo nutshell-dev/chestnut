@@ -4,7 +4,7 @@
  * 工作区共享 LLM 配置的唯一持久化 owner。根 config.yaml 的非 LLM 字段仍归
  * Assembly；本模块只拥有 .chestnut/llm/config.yaml、修订与迁移证据。
  */
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import { z } from 'zod';
 import {
   configExists,
@@ -460,13 +460,13 @@ type LLMConfigurationStoreDeps = {
 };
 
 export function getLLMConfigurationPath(chestnutRoot?: string): string {
-  return path.join(chestnutRoot ?? getChestnutRoot(), 'llm', 'config.yaml');
+  return hostPath.join(chestnutRoot ?? getChestnutRoot(), 'llm', 'config.yaml');
 }
 
 function getMigrationRecordPath(migrationId: string, chestnutRoot?: string): string {
   // migrationId 只作为文件名；digest 派生的 id 与 newShortUuid 均不含路径分隔符。
   if (!/^[A-Za-z0-9_-]+$/.test(migrationId)) throw new Error('Invalid LLM migration id');
-  return path.join(chestnutRoot ?? getChestnutRoot(), 'llm', 'migration', `${migrationId}.yaml`);
+  return hostPath.join(chestnutRoot ?? getChestnutRoot(), 'llm', 'migration', `${migrationId}.yaml`);
 }
 
 export function readLLMMigrationRecord(
@@ -564,13 +564,13 @@ export function createLLMConfigurationDocumentStore(deps: LLMConfigurationStoreD
   const confirmTargetDurability = (barrierId: string, targetDigest: string): AtomicWriteResult => {
     const targetBarrier = writeYamlConfig(
       deps,
-      path.join(resolveRoot(), 'llm', `.${barrierId}.target`),
+      hostPath.join(resolveRoot(), 'llm', `.${barrierId}.target`),
       { migration_id: barrierId, target_digest: targetDigest },
     );
     const parentBarrier = targetBarrier.kind === 'durable'
       ? writeYamlConfig(
         deps,
-        path.join(resolveRoot(), `.${barrierId}.llm-dir`),
+        hostPath.join(resolveRoot(), `.${barrierId}.llm-dir`),
         { migration_id: barrierId },
       )
       : targetBarrier;
@@ -581,7 +581,7 @@ export function createLLMConfigurationDocumentStore(deps: LLMConfigurationStoreD
     metadata: z.infer<typeof documentMetadataSchema>,
     targetDigest: string,
   ): LLMConfigurationDocumentMigrationResult | undefined => {
-    const migrationDir = path.join(resolveRoot(), 'llm', 'migration');
+    const migrationDir = hostPath.join(resolveRoot(), 'llm', 'migration');
     const migrationFs = deps.fsFactory(migrationDir);
     if (!migrationFs.existsSync('.')) return undefined;
     const matches: MigrationRecord[] = [];
@@ -645,7 +645,7 @@ export function createLLMConfigurationDocumentStore(deps: LLMConfigurationStoreD
         let sourceDigest = '';
         try {
           sourceDigest = sha256Hex(
-            deps.fsFactory(path.dirname(configPath)).readSync(path.basename(configPath)),
+            deps.fsFactory(hostPath.dirname(configPath)).readSync(hostPath.basename(configPath)),
           );
         } catch {
           // silent: the original read error remains authoritative.

@@ -22,7 +22,7 @@
  * 仍 resolveAndCheck + caller 自读。
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import {
   PathNotInClawSpaceError,
   WriteOperationForbiddenError,
@@ -232,11 +232,8 @@ function getRelativeToClaw(
     const resolvedClaw = fs.resolve(clawDir);
     const resolvedTarget = fs.resolve(targetPath);
 
-    if (
-      resolvedTarget === resolvedClaw ||
-      resolvedTarget.startsWith(resolvedClaw + path.sep)
-    ) {
-      return path.relative(resolvedClaw, resolvedTarget);
+    if (hostPath.isWithin(resolvedClaw, resolvedTarget)) {
+      return hostPath.relative(resolvedClaw, resolvedTarget);
     }
 
     return null;
@@ -379,12 +376,12 @@ async function canonicalizeTarget(
   for (;;) {
     try {
       const real = await fs.realpath(current);
-      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+      return tail.length > 0 ? hostPath.join(real, ...tail.reverse()) : real;
     } catch (err) {
       if (isFileNotFound(err)) {
-        const parent = path.dirname(current);
+        const parent = hostPath.dirname(current);
         if (parent === current) throw err;
-        tail.push(path.basename(current));
+        tail.push(hostPath.basename(current));
         current = parent;
         continue;
       }
@@ -438,7 +435,7 @@ export function createClawPermissionChecker(
       // phase 427 Step B (review medium permissions invariant): 始终经 owner fs
       // canonical resolve（phase 1818: 无 path.resolve fallback）、virtual FS /
       // rooted-fs 统一。
-      const joined = path.join(options.clawDir, relativePath);
+      const joined = hostPath.join(options.clawDir, relativePath);
       let absolute: string;
       try {
         absolute = options.fs.resolve(joined);
@@ -471,7 +468,7 @@ export function createClawPermissionChecker(
     async prepareWrite(relativePath: string): Promise<GuardedWrite> {
       const fs = options.fs;
       const { clawDir, audit } = options;
-      const joined = path.join(clawDir, relativePath);
+      const joined = hostPath.join(clawDir, relativePath);
 
       // FileSystem I/O 只接受 baseDir-relative path（absolute 一律 PathGuardError）——
       // capability 绑 canonical target 的 claw-root-relative 形态；canonicalRel 是
@@ -516,8 +513,8 @@ export function createClawPermissionChecker(
       }
 
       const canonicalRel =
-        canonical.startsWith(canonicalClaw + path.sep)
-          ? path.relative(canonicalClaw, canonical)
+        canonical !== canonicalClaw && hostPath.isWithin(canonicalClaw, canonical)
+          ? hostPath.relative(canonicalClaw, canonical)
           : null;
 
       if (canonicalRel === null) {

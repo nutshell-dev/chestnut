@@ -6,7 +6,7 @@
  * outcome commit, writer close and completion are deliberately separate steps.
  */
 
-import * as path from 'node:path';
+import { hostPath } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
 import { ToolTimeoutError } from '../../foundation/tools/index.js';
 import { llmProviderAbort } from '../../foundation/llm-provider/index.js';
@@ -311,7 +311,7 @@ export class SubagentExecutionRunner implements SubagentRunner {
     const attempt = getAttempt();
     const late = result === undefined && interrupted ? attempt?.lateResult?.() : undefined;
     const presented = result ?? late;
-    const evidenceRef = path.join(
+    const evidenceRef = hostPath.join(
       ref.identity.resultDir,
       'execution',
       'attempts',

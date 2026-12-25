@@ -4,7 +4,7 @@
  * No LLM/tool runner is constructed or invoked by this module (Step D scope).
  */
 
-import * as path from 'node:path';
+import { hostPath } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
 import { SUBAGENT_EXECUTION_DIR } from './constants.js';
 import { inspectSubagentInputAccess } from './access-binding.js';
@@ -134,7 +134,7 @@ export class SubagentExecutionReference implements SubagentExecutionRef, Subagen
         persisted: false,
         durable: false,
         persistence: {
-          path: path.join(this.store.executionDir, 'stops'),
+          path: hostPath.join(this.store.executionDir, 'stops'),
           kind: 'unavailable',
           persisted: false,
           durable: false,
@@ -462,7 +462,7 @@ export class SubagentRunnerImpl implements SubagentRunner {
       return {
         kind: 'blocked',
         reason: inspected.error.reason,
-        evidenceRef: read.view.outcome?.evidenceRef ?? path.join(
+        evidenceRef: read.view.outcome?.evidenceRef ?? hostPath.join(
           normalized.location.resultDir,
           SUBAGENT_EXECUTION_DIR,
           'attempts',
@@ -550,14 +550,14 @@ export class SubagentRunnerImpl implements SubagentRunner {
 
   private async openMissing(store: SubagentExecutionStore, location: SubagentExecutionLocation): Promise<SubagentObservation> {
     try {
-      if (await store.exists(path.join(location.resultDir, SUBAGENT_EXECUTION_DIR))) {
+      if (await store.exists(hostPath.join(location.resultDir, SUBAGENT_EXECUTION_DIR))) {
         return { kind: 'not_found', ...location };
       }
       if (!(await store.exists(location.resultDir))) return { kind: 'not_found', ...location };
       const candidates = ['recovery/cursor.json', 'messages.json', 'result.txt', 'stream.jsonl', 'audit.tsv'];
       const artifacts: string[] = [];
       for (const candidate of candidates) {
-        if (await store.exists(path.join(location.resultDir, candidate))) artifacts.push(candidate);
+        if (await store.exists(hostPath.join(location.resultDir, candidate))) artifacts.push(candidate);
       }
       // An existing old result directory is legacy even when no known artifact remains;
       // absence of execution/ is never evidence that no execution happened.

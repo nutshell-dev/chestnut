@@ -4,7 +4,7 @@
  * Resource assembly lives in the fixed driver; this module has no second run loop.
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { createAuditWriter } from '../../foundation/audit/index.js';
 import { makeTraceId, type TraceId } from '../../foundation/audit/index.js';
@@ -279,15 +279,13 @@ function resolveInput(
 }
 
 function executionResultDir(opts: RunSubagentOptions): string {
-  if (!path.isAbsolute(opts.resultDir)) return opts.resultDir;
+  if (!hostPath.isAbsolute(opts.resultDir)) return opts.resultDir;
   const bases = [opts.clawDir];
   if (typeof opts.fs.resolve === 'function') bases.unshift(opts.fs.resolve('.'));
   for (const base of bases) {
-    if (!path.isAbsolute(base)) continue;
-    const relative = path.relative(base, opts.resultDir);
-    if (relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
-      return relative.split(path.sep).join(path.posix.sep);
-    }
+    if (!hostPath.isAbsolute(base)) continue;
+    const relative = hostPath.toPortableRelative(base, opts.resultDir);
+    if (relative !== null && relative !== '') return relative;
   }
   throw new Error(`runSubagent resultDir must be inside clawDir: ${opts.resultDir}`);
 }
@@ -359,7 +357,7 @@ function createRunDriver(opts: SubagentRunDriverOptions): SubagentExecutionDrive
         defaultTimeoutMs: input.toolTimeoutMs ?? opts.toolTimeoutMs,
         clawDir: input.clawDir,
         syncDir: input.syncDir,
-        workspaceDir: path.join(input.clawDir, CLAWSPACE_DIR),
+        workspaceDir: hostPath.join(input.clawDir, CLAWSPACE_DIR),
         fs: opts.fs,
         fsFactory: opts.fsFactory,
         llm: opts.llm,

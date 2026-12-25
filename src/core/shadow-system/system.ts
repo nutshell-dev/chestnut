@@ -4,7 +4,7 @@
  * mirror verifier-job phase 750 加 spawn-system runSpawnSync phase 766 模板
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
 import {
   createCanonicalToolManifestFromDefinitions,
@@ -197,7 +197,7 @@ export async function runShadow(opts: RunShadowOptions): Promise<ToolResult> {
   // phase 1865 (SH-D3)：单一身份上下文（isShadow 事实派生自此，不再硬编码）。
   const identity = createShadowIdentity({ originClawId: opts.ctx.clawId });
   const shadowId = identity.shadowId;
-  const resultDir = path.join(opts.ctx.clawDir, TASKS_SYNC_SHADOW_DIR, shadowId);
+  const resultDir = hostPath.join(opts.ctx.clawDir, TASKS_SYNC_SHADOW_DIR, shadowId);
   const spawnedAt = new Date().toISOString();
 
   emitShadowStarted(opts.ctx.auditWriter, shadowId, opts.task);

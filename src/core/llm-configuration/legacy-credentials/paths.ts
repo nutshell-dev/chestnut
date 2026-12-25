@@ -7,7 +7,7 @@
  * `getChestnutRoot()`，不读取任何用户级凭据或旧 home override。
  */
 
-import * as path from 'path';
+import { hostPath } from '../../../foundation/fs/index.js';
 import { getChestnutRoot } from '../../../foundation/claw-identity/index.js';
 
 export interface WorkspaceCredentialsPaths {
@@ -19,18 +19,18 @@ export interface WorkspaceCredentialsPaths {
 
 /** 从显式 workspace root 派生全部凭据路径；不读取进程环境或 cwd。 */
 export function workspaceCredentialsPaths(workspaceRoot: string): WorkspaceCredentialsPaths {
-  const root = path.resolve(workspaceRoot);
-  const dir = path.join(root, '.chestnut', 'llm');
+  const root = hostPath.resolveFrom(workspaceRoot);
+  const dir = hostPath.join(root, '.chestnut', 'llm');
   return {
     workspaceRoot: root,
-    credentialsFile: path.join(dir, 'credentials.yaml'),
-    lockFile: path.join(dir, 'credentials.yaml.lock'),
-    workspaceDotEnv: path.join(root, '.env'),
+    credentialsFile: hostPath.join(dir, 'credentials.yaml'),
+    lockFile: hostPath.join(dir, 'credentials.yaml.lock'),
+    workspaceDotEnv: hostPath.join(root, '.env'),
   };
 }
 
 function currentWorkspaceCredentialsPaths(): WorkspaceCredentialsPaths {
-  return workspaceCredentialsPaths(path.dirname(getChestnutRoot()));
+  return workspaceCredentialsPaths(hostPath.dirname(getChestnutRoot()));
 }
 
 /** 当前 workspace 的唯一可写凭据文件。 */

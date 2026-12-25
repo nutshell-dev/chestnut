@@ -1,4 +1,4 @@
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { newUuid } from '../../foundation/node-utils/index.js';
@@ -108,7 +108,7 @@ export function createSkillPoolEdit(deps: {
       );
       return {
         editId, skillName, base,
-        path: path.join(workspace.path, SKILL_CONTENT_PREFIX),
+        path: hostPath.join(workspace.path, SKILL_CONTENT_PREFIX),
       };
     },
 

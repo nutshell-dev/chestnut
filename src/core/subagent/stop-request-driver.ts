@@ -10,7 +10,7 @@
  * attempt and its outcome.
  */
 
-import * as path from 'node:path';
+import { hostPath } from '../../foundation/fs/index.js';
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import type { Watcher, WatcherFactory } from '../../foundation/file-watcher/index.js';
 import { createWatcher } from '../../foundation/file-watcher/index.js';
@@ -401,7 +401,7 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
   private confirmRequest(requestPath: string): void {
     try {
       this.fs.syncSync(requestPath);
-      this.fs.syncSync(path.dirname(requestPath));
+      this.fs.syncSync(hostPath.dirname(requestPath));
     } catch (error) {
       throw new Error(`stop request could not be confirmed by the receiver: ${formatErr(error)}`);
     }
@@ -410,7 +410,7 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
   private confirmAcknowledgement(pathname: string): void {
     try {
       this.fs.syncSync(pathname);
-      this.fs.syncSync(path.dirname(pathname));
+      this.fs.syncSync(hostPath.dirname(pathname));
     } catch (error) {
       throw new Error(`stop acknowledgement could not be confirmed durable: ${formatErr(error)}`);
     }
@@ -423,7 +423,7 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
     // writeAtomic creates the parent; only the watched request directory needs
     // an explicit ensureDir before watch registration.
     const recordPath = this.store.stopAcknowledgementPath(this.claim.ordinal, document.requestId);
-    const stagingPath = path.join(directory, `.${document.requestId}.staging-${newUuid()}`);
+    const stagingPath = hostPath.join(directory, `.${document.requestId}.staging-${newUuid()}`);
     const receipt = await this.fs.writeAtomic(stagingPath, JSON.stringify(document));
     if (receipt.kind !== 'durable') {
       throw new Error(`stop acknowledgement staging write was not durable (${receipt.kind})`);

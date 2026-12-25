@@ -1,4 +1,4 @@
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { copyDirectoryConfirmed, type FileSystem } from '../../foundation/fs/index.js';
 import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
@@ -74,7 +74,7 @@ export async function validateCandidate(
   deps: CandidateValidationDependencies,
 ): Promise<void> {
   const tmpRel = `${SKILL_TMP_DIR}/validate-${newUuid()}`;
-  const tmpAbs = path.join(lib.skillDir, tmpRel);
+  const tmpAbs = hostPath.join(lib.skillDir, tmpRel);
   let failure: string | null = null;
   try {
     const prefixes = await lib.store.listPrefixes(candidate as VersionId);
@@ -97,7 +97,7 @@ export async function validateCandidate(
 }
 
 function skillPaths(options: SkillPoolOptions, name: string) {
-  return { skillDir: path.join(options.poolDir, name) };
+  return { skillDir: hostPath.join(options.poolDir, name) };
 }
 
 function libraryRef(options: SkillPoolOptions, name: string) {
@@ -138,8 +138,8 @@ async function assertPoolRoot(options: SkillPoolOptions): Promise<void> {
 }
 
 async function readRoster(options: SkillPoolOptions): Promise<string[]> {
-  const dir = path.dirname(options.rosterPath);
-  const file = path.basename(options.rosterPath);
+  const dir = hostPath.dirname(options.rosterPath);
+  const file = hostPath.basename(options.rosterPath);
   const fs = options.fsFactory(dir);
   if (!(await fs.exists(file))) return [];
   let parsed: unknown;
@@ -163,10 +163,10 @@ async function readRoster(options: SkillPoolOptions): Promise<string[]> {
 }
 
 async function writeRoster(options: SkillPoolOptions, names: readonly string[]): Promise<void> {
-  const fs = options.fsFactory(path.dirname(options.rosterPath));
+  const fs = options.fsFactory(hostPath.dirname(options.rosterPath));
   await fs.ensureDir('.');
   await fs.writeAtomic(
-    path.basename(options.rosterPath),
+    hostPath.basename(options.rosterPath),
     JSON.stringify([...new Set(names)].sort((a, b) => a.localeCompare(b))),
   );
 }
@@ -236,7 +236,7 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
         throw new SkillVersionError(
           'invalid_argument',
           `source SKILL.md is invalid: ${sourceDir}: ${formatErr(error)}`,
-          { cause: error, evidence: [path.join(sourceDir, 'SKILL.md')] },
+          { cause: error, evidence: [hostPath.join(sourceDir, 'SKILL.md')] },
         );
       }
       if (await sourceFs.exists('.git')) {
@@ -275,7 +275,7 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
         const base = await store.readPublished();
         const ws = await store.begin({ operationId: `create-begin-${newUuid()}`, base });
         await copyDirectoryConfirmed({ fsFactory: options.fsFactory }, sourceDir,
-          path.join(ws.path, SKILL_CONTENT_PREFIX));
+          hostPath.join(ws.path, SKILL_CONTENT_PREFIX));
         const candidate = await store.save({
           workspaceId: ws.id,
           operationId: `create-save-${newUuid()}`,
@@ -310,7 +310,7 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
               cause: primary,
               evidence: [
                 paths.skillDir,
-                path.join(options.versionStoreRoot, 'version-store', name),
+                hostPath.join(options.versionStoreRoot, 'version-store', name),
                 `cleanup_cause=${formatErr(cleanupFailure)}`,
               ],
             },
@@ -330,7 +330,7 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
       const lib = await openMember(options, name);
       const version = await lib.store.readPublished();
       const tmpRel = `${SKILL_TMP_DIR}/read-${newUuid()}`;
-      const tmp = path.join(lib.skillDir, tmpRel);
+      const tmp = hostPath.join(lib.skillDir, tmpRel);
       try {
         await lib.store.exportVersion(version, SKILL_CONTENT_PREFIX, tmp);
         try {
@@ -339,7 +339,7 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
           throw new SkillVersionError(
             'store_error',
             `published skill "${name}" has no readable SKILL.md`,
-            { cause, evidence: [path.join(tmp, 'SKILL.md')] },
+            { cause, evidence: [hostPath.join(tmp, 'SKILL.md')] },
           );
         }
       } finally {
@@ -373,14 +373,14 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
 
     async formatForContext() {
       const names = await this.list();
-      const root = path.join(options.poolDir, `${POOL_TMP_PREFIX}${newUuid()}`);
+      const root = hostPath.join(options.poolDir, `${POOL_TMP_PREFIX}${newUuid()}`);
       try {
         await options.fsFactory(root).ensureDir('.');
         for (const name of names) {
           try {
             const lib = await openMember(options, name);
             const version = await lib.store.readPublished();
-            await lib.store.exportVersion(version, SKILL_CONTENT_PREFIX, path.join(root, name));
+            await lib.store.exportVersion(version, SKILL_CONTENT_PREFIX, hostPath.join(root, name));
           } catch (error) {
             options.audit.write(DISPATCH_SKILL_AUDIT_EVENTS.LOAD_FAILED,
               `skill=${name}`, `reason=${formatErr(error)}`);
@@ -390,7 +390,7 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
         await registry.loadAll();
         return registry.formatForContext();
       } finally {
-        await options.fsFactory(options.poolDir).removeDir(path.basename(root));
+        await options.fsFactory(options.poolDir).removeDir(hostPath.basename(root));
       }
     },
 
@@ -401,7 +401,7 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
       const dirExists = await poolFs.exists(name);
       const libraryPresent = (await access(options).inspectRepository(libraryRef(options, name))).kind !== 'absent';
       if (!dirExists && !libraryPresent) {
-        throw new SkillVersionError('not_found', `skill "${name}" does not exist in the pool: ${path.join(options.poolDir, name)}`);
+        throw new SkillVersionError('not_found', `skill "${name}" does not exist in the pool: ${hostPath.join(options.poolDir, name)}`);
       }
       try {
         await deleteLibraryIgnoringAbsent(options, name);
@@ -411,8 +411,8 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
       } catch (cause) {
         throw new SkillVersionError(
           'store_error',
-          `skill "${name}" delete incomplete: ${path.join(options.poolDir, name)}`,
-          { cause, evidence: [path.join(options.poolDir, name)] },
+          `skill "${name}" delete incomplete: ${hostPath.join(options.poolDir, name)}`,
+          { cause, evidence: [hostPath.join(options.poolDir, name)] },
         );
       }
     },
