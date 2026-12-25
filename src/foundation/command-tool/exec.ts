@@ -8,11 +8,11 @@
  * `preExecGuard` 回调注入。具体 guard 实现见 L6 assembly/anti-self-kill.ts。
  */
 
+import { hostPath } from '../fs/index.js';
 import type { ExecContext } from '../tools/index.js';
 import type { ToolResult, ToolResultArtifact } from '../tool-protocol/index.js';
 import type { Tool } from '../tools/index.js';
 import { newShortUuid } from  '../node-utils/index.js';
-import * as path from 'path';
 import {
   COMMAND_TOOL_DEFAULT_TIMEOUT_MS,
   EXEC_MAX_OUTPUT,
@@ -93,7 +93,7 @@ function resolveExecArgs(
   ctx: ExecContext,
 ): ResolvedExecArgs {
   const cwd = args.cwd
-    ? (path.isAbsolute(args.cwd) ? args.cwd : path.resolve(ctx.workspaceDir, args.cwd))
+    ? (hostPath.isAbsolute(args.cwd) ? args.cwd : hostPath.resolveFrom(ctx.workspaceDir, args.cwd))
     : ctx.workspaceDir;
   const timeoutMs = toSafeNumber(args.timeoutMs);
   const deadlineAtMs = toSafeNumber(args.deadlineAtMs);
@@ -275,8 +275,8 @@ async function persistOverflow(
     const frontmatter = `---\nsource: exec_overflow\ncontent_length: ${output.length}\ncreated_at: ${new Date().toISOString()}\n---\n`;
     const writeResult = await writeSide.fs.writeAtomic(relativePath, frontmatter + output);
     // Keep B7's baseDir-relative write; display/audit must resolve that same fixed artifact.
-    const fullPath = path.join(ctx.toolOutput?.baseDir ?? ctx.clawDir, relativePath);
-    const relPath = path.relative(writeSide.workspaceDir, fullPath);
+    const fullPath = hostPath.join(ctx.toolOutput?.baseDir ?? ctx.clawDir, relativePath);
+    const relPath = hostPath.relative(writeSide.workspaceDir, fullPath);
     if (writeResult.kind !== 'durable') {
       ctx.auditWriter?.write(
         COMMAND_TOOL_AUDIT_EVENTS.OVERFLOW_PERSIST_FAILED,

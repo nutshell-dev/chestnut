@@ -19,7 +19,7 @@
  * 不构造 DialogStore 实例；subagent messages.json 等非 claw dialog 路径同样适用
  * （filePath 任意——归档协议只看同目录 archive/ 子目录）。
  */
-import * as path from 'path';
+import { hostPath } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { DIALOG_ARCHIVE_SUBDIR } from './dirs.js';
 import { parseSessionData } from './validate.js';
@@ -39,17 +39,17 @@ export type SessionFileLoadOutcome =
  */
 export function loadSessionFile(fs: FileSystem, filePath: string): SessionFileLoadOutcome {
   if (fs.existsSync(filePath)) {
-    const outcome = parseSessionData(JSON.parse(fs.readSync(filePath)), path.basename(filePath));
+    const outcome = parseSessionData(JSON.parse(fs.readSync(filePath)), hostPath.basename(filePath));
     if (outcome.kind !== 'ok') return { kind: 'rejected', source: 'current' };
     return { kind: 'ok', session: outcome.session, source: 'current' };
   }
 
-  const archiveDir = path.join(path.dirname(filePath), DIALOG_ARCHIVE_SUBDIR);
+  const archiveDir = hostPath.join(hostPath.dirname(filePath), DIALOG_ARCHIVE_SUBDIR);
   if (!fs.existsSync(archiveDir)) return { kind: 'not_found', archiveDirExists: false };
   const latestArchive = findLatestArchive(fs, archiveDir);
   if (latestArchive === null) return { kind: 'not_found', archiveDirExists: true };
 
-  const outcome = parseSessionData(JSON.parse(fs.readSync(path.join(archiveDir, latestArchive))), latestArchive);
+  const outcome = parseSessionData(JSON.parse(fs.readSync(hostPath.join(archiveDir, latestArchive))), latestArchive);
   if (outcome.kind !== 'ok') return { kind: 'rejected', source: 'archive', archiveName: latestArchive };
   return { kind: 'ok', session: outcome.session, source: 'archive', archiveName: latestArchive };
 }

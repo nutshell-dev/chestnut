@@ -7,9 +7,8 @@
  */
 
 import { newShortUuid, truncateUtf8Prefix, utf8ByteLength } from '../node-utils/index.js';
-import * as nodePath from 'path';
 import { z } from 'zod';
-import { isFileNotFound, type FileSystem } from '../fs/index.js';
+import { isFileNotFound, type FileSystem, hostPath } from '../fs/index.js';
 import type { Tool, ExecContext } from '../tools/index.js';
 import type { ToolResult, ToolResultArtifact } from '../tool-protocol/index.js';
 
@@ -99,7 +98,7 @@ async function walk(
   signal?: AbortSignal,
 ): Promise<void> {
   if (signal?.aborted) return;
-  const dirAbs = relPrefix ? nodePath.join(baseDir, relPrefix) : baseDir;
+  const dirAbs = relPrefix ? hostPath.join(baseDir, relPrefix) : baseDir;
   let dirents;
   try {
     dirents = await fs.list(dirAbs, { includeDirs: true });
@@ -116,7 +115,7 @@ async function walk(
     const childRel = normalizedPrefix ? `${normalizedPrefix}/${d.name}` : d.name;
 
     // Exclude default scaffolding dirs unless user's searchRoot already dived in.
-    if (d.isDirectory && isExcludedName(d.name) && !searchRoot.split(nodePath.sep).includes(d.name)) continue;
+    if (d.isDirectory && isExcludedName(d.name) && !hostPath.splitSegments(searchRoot).includes(d.name)) continue;
 
     if (d.isDirectory) {
       await walk(fs, baseDir, searchRoot, pattern, caseSensitive, result, childRel, signal);
@@ -127,7 +126,7 @@ async function walk(
       result.filenameMatches.push({ path: childRel });
     }
 
-    const fileAbs = nodePath.join(baseDir, childRel);
+    const fileAbs = hostPath.join(baseDir, childRel);
     let stat;
     try {
       stat = await fs.stat(fileAbs);
@@ -367,8 +366,8 @@ async function persistOverflow(ctx: ExecContext, fullContent: string): Promise<O
     const relativePath = `${TASKS_SYNC_SEARCH_DIR}/${id}.md`;
     const frontmatter = `---\nsource: search_overflow\ncontent_length: ${fullContent.length}\ncreated_at: ${new Date().toISOString()}\n---\n`;
     const written = await writeSide.fs.writeAtomic(relativePath, frontmatter + fullContent);
-    const fullPath = nodePath.join(ctx.toolOutput?.baseDir ?? ctx.clawDir, relativePath);
-    const relPath = nodePath.relative(writeSide.workspaceDir, fullPath);
+    const fullPath = hostPath.join(ctx.toolOutput?.baseDir ?? ctx.clawDir, relativePath);
+    const relPath = hostPath.relative(writeSide.workspaceDir, fullPath);
     if (written.kind === 'durable') return { kind: 'durable', relPath };
     // 已提交但耐久性未确认：artifact 已在 relPath 可见 → 不重写、不删除，只显式交付状态
     const error = formatErr(written.error);
@@ -560,7 +559,7 @@ export const searchTool: Tool = {
     const result: WalkResult = { filenameMatches: [], contentMatches: [], skips: [] };
     await walk(ctx.fs, searchPath, searchPath, pattern, caseSensitive, result, '', ctx.signal);
 
-    const workspaceClawDirRel = nodePath.relative(ctx.clawDir, ctx.workspaceDir);
+    const workspaceClawDirRel = hostPath.relative(ctx.clawDir, ctx.workspaceDir);
     const remapped = remapToWorkspace(result, searchPath);
     return await finalize(ctx, pattern, remapped, workspaceClawDirRel);
   },

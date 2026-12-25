@@ -10,7 +10,7 @@
  * constructs (M#1: independent-responsibility-per-module).
  */
 
-import * as path from 'path';
+import { hostPath } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
 import type { AuditLog } from './types.js';
 import { AuditWriter, AUDIT_FILE } from './writer.js';
@@ -41,6 +41,6 @@ export function createDirContext(
   dir: string,
 ): { fs: FileSystem; audit: AuditLog } {
   const fs = deps.fsFactory(dir);
-  const audit = new AuditWriter(fs, path.join(dir, AUDIT_FILE));
+  const audit = new AuditWriter(fs, hostPath.join(dir, AUDIT_FILE));
   return { fs, audit };
 }

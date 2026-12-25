@@ -1,6 +1,5 @@
-import * as path from 'path';
 import { formatErr, sha256Hex } from '../node-utils/index.js';
-import { isFileNotFound } from '../fs/index.js';
+import { isFileNotFound, hostPath } from '../fs/index.js';
 import type { LLMEvent, LLMEventSink, LLMInstanceLifecycle } from './types.js';
 import {
   createEmptyConfigurationEvidence,
@@ -212,7 +211,7 @@ export class LLMInstanceStateStore implements InstanceStateStore {
       const sources: EvidenceSource[] = [];
       if (loaded.kind === 'legacy') {
         sources.push(this.evidenceSource(
-          path.join(this.options.stateDir ?? 'status', LLM_INSTANCE_STATE_FILE),
+          hostPath.join(this.options.stateDir ?? 'status', LLM_INSTANCE_STATE_FILE),
           loaded.raw,
         ));
       }
@@ -430,7 +429,7 @@ export class LLMInstanceStateStore implements InstanceStateStore {
     // attempt is retried with different credentials/candidates, it gets a new
     // evidence artifact instead of permanently conflicting with the first one.
     const evidenceDigest = sha256Hex(JSON.stringify(evidence));
-    const evidencePath = path.join(
+    const evidencePath = hostPath.join(
       this.options.stateDir ?? 'status',
       `llm-instance-state-migration-${evidenceDigest}.json`,
     );

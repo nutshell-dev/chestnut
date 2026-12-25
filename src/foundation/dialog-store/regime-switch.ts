@@ -17,9 +17,8 @@
  * 实质逻辑、Runtime 自承担「dialog 资源重组」违反 M#2/#3。
  */
 
-import * as path from 'node:path';
 import type { FileSystem } from '../fs/index.js';
-import { isFileNotFound } from '../fs/index.js';
+import { isFileNotFound, hostPath } from '../fs/index.js';
 import type { DialogStoreAuditSink } from './audit-sink.js';
 import type { llmProviderProtocol } from '../llm-provider/index.js';
 type ToolDefinition = llmProviderProtocol.ToolDefinition;
@@ -158,7 +157,7 @@ export async function performRegimeSwitch(
     });
   } catch (saveErr) {
     // catch recovery dump (D1+D5 兜底 / 类 phase 586 audit fallback dump 模板)
-    const recoveryPath = path.join(currentStore.dialogDir, `regime-switch-recovery-${Date.now()}.json`);
+    const recoveryPath = hostPath.join(currentStore.dialogDir, `regime-switch-recovery-${Date.now()}.json`);
     try {
       const recoveryData = JSON.stringify({
         systemPrompt: newSystemPrompt,

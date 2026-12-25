@@ -27,7 +27,6 @@
  * （依赖 AuditLog 的其他 L2 模块不得效仿）。
  */
 
-import * as path from 'node:path';
 import { systemClock, type TimerHandle } from '../clock/index.js';
 import { newShortUuid } from  '../node-utils/index.js';
 import { getCurrentProcessId, subscribeHostProcessExit } from '../process-exec/index.js';
@@ -42,16 +41,7 @@ import type {
 } from './types.js';
 import type { AuditArtifactRef, AuditLossRecord } from './types.js';
 import { encodeAuditArtifact, encodeAuditLoss } from './artifact.js';
-import {
-  deleteHostTempFileSync,
-  FileNotFoundError,
-  fsyncHostTempFileSync,
-  getHostTempDirectory,
-  listHostTempEntriesSync,
-  readHostTempFileSync,
-  replaceHostTempFile,
-  writeHostTempFileSync,
-} from '../fs/index.js';
+import { deleteHostTempFileSync, FileNotFoundError, fsyncHostTempFileSync, getHostTempDirectory, listHostTempEntriesSync, readHostTempFileSync, replaceHostTempFile, writeHostTempFileSync, hostPath } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { esc, clipPreview, clipMessage, clipSummary } from './_helpers.js';
 
@@ -366,7 +356,7 @@ export async function reconcileFallbackDumps(
   for (const name of names) {
     if (!pattern.test(name)) continue;
     result.scanned += 1;
-    const dumpPath = path.join(tmp, name);
+    const dumpPath = hostPath.join(tmp, name);
     try {
       const content = readHostTempFileSync(name);
       const allLines = content.split('\n');
@@ -679,8 +669,8 @@ export class AuditWriter implements AuditLog {
 
   /** Apply age and count bounds to daily and size-rotation archives. */
   private pruneOldArchives(today: string, failures: AuditRetentionFailure[]): void {
-    const dir = path.dirname(this.filePath);
-    const base = path.basename(this.filePath);
+    const dir = hostPath.dirname(this.filePath);
+    const base = hostPath.basename(this.filePath);
     const stem = base.replace(/\.tsv$/, '');
     const dailyArchiveRe = new RegExp(`^${stem}\\.(\\d{8})\\.tsv$`);
     const sizeArchiveRe = new RegExp(`^${base}\\..+\\.bak$`);
@@ -708,11 +698,11 @@ export class AuditWriter implements AuditLog {
     const retained: import('../fs/index.js').FileEntry[] = [];
     const deleteArchive = (entry: import('../fs/index.js').FileEntry, reason: string): void => {
       try {
-        this.fs.deleteSync(path.join(dir, entry.name));
+        this.fs.deleteSync(hostPath.join(dir, entry.name));
         console.error(`[AUDIT WARNING] archive pruned: path=${entry.name} reason=${reason}`);
       } catch (delErr) {
         console.error(`[AUDIT WARNING] prune archive failed: path=${entry.name} reason=${formatErr(delErr)}`);
-        failures.push({ stage: 'archive_delete', path: path.join(dir, entry.name), error: delErr });
+        failures.push({ stage: 'archive_delete', path: hostPath.join(dir, entry.name), error: delErr });
         retained.push(entry);
       }
     };

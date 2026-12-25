@@ -6,9 +6,8 @@
  * 记录、接管或恢复；中断即失败，已交付目标保留其实际状态。
  */
 
-import * as path from 'path';
 import { formatErr, newShortUuid, sha256Hex } from '../node-utils/index.js';
-import { copyDirectoryConfirmed, isFileNotFound, type FileSystem } from '../fs/index.js';
+import { copyDirectoryConfirmed, isFileNotFound, type FileSystem, hostPath } from '../fs/index.js';
 import type { AuditLog } from '../audit/index.js';
 import { SKILL_AUDIT_EVENTS } from './audit-events.js';
 import { SKILL_PUBLISH_MARKER, SKILL_SOURCE_SNAPSHOT_PREFIX } from './skill-paths.js';
@@ -151,8 +150,8 @@ async function materializeSourceSnapshot(
   expectedManifest: SkillSourceManifestEntry[] | null,
   ctx: InstallProtocolContext,
 ): Promise<SkillSourceManifestEntry[]> {
-  const parentFs = deps.fsFactory(path.dirname(snapshotAbs));
-  const snapBase = path.basename(snapshotAbs);
+  const parentFs = deps.fsFactory(hostPath.dirname(snapshotAbs));
+  const snapBase = hostPath.basename(snapshotAbs);
   const sourceFs = deps.fsFactory(srcAbs);
   try {
     await parentFs.ensureDir('.');
@@ -160,8 +159,8 @@ async function materializeSourceSnapshot(
     throw installationError(
       ctx,
       'io_failed',
-      `Skill source snapshot parent "${path.dirname(snapshotAbs)}" is not writable (${formatErr(err)})`,
-      { cause: err, evidence: [path.dirname(snapshotAbs)] },
+      `Skill source snapshot parent "${hostPath.dirname(snapshotAbs)}" is not writable (${formatErr(err)})`,
+      { cause: err, evidence: [hostPath.dirname(snapshotAbs)] },
     );
   }
   let lastFailure: 'mid_publish' | 'unstable' = 'unstable';
@@ -317,12 +316,12 @@ async function createSkillDir(
   installId: string,
   ctx: InstallProtocolContext,
 ): Promise<void> {
-  const parent = path.dirname(destAbs);
-  const base = path.basename(destAbs);
+  const parent = hostPath.dirname(destAbs);
+  const base = hostPath.basename(destAbs);
   const parentFs = deps.fsFactory(parent);
   await parentFs.ensureDir('.');
   const stageName = `.skill-staging-${newShortUuid()}`;
-  await copyDirectoryConfirmed(deps, snapshotAbs, path.join(parent, stageName));
+  await copyDirectoryConfirmed(deps, snapshotAbs, hostPath.join(parent, stageName));
   try {
     parentFs.mkdirExclusiveSync(base);
   } catch (err) {
@@ -387,8 +386,8 @@ export async function runCreateInstall(
 
   const present: string[] = [];
   for (const target of opts.targets) {
-    const targetFs = deps.fsFactory(path.dirname(target.absPath));
-    if (await targetFs.exists(path.basename(target.absPath))) present.push(target.absPath);
+    const targetFs = deps.fsFactory(hostPath.dirname(target.absPath));
+    if (await targetFs.exists(hostPath.basename(target.absPath))) present.push(target.absPath);
   }
   if (present.length > 0) {
     throw installationError(ctx, 'target_exists',
@@ -397,7 +396,7 @@ export async function runCreateInstall(
   }
 
   const snapName = `${SKILL_SOURCE_SNAPSHOT_PREFIX}${operationId}`;
-  const snapAbs = path.join(opts.snapshotParentAbs, snapName);
+  const snapAbs = hostPath.join(opts.snapshotParentAbs, snapName);
   const manifest = await materializeSourceSnapshot(deps, opts.srcAbs, snapAbs, null, ctx);
   emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_SOURCE_FIXED, {
     source: opts.srcAbs,

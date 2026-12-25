@@ -16,7 +16,7 @@
  * Phase 1297 Step B: typed failure protocol；error 格式化改为模块私有
  *   formatUnknownError，最终依赖只剩 FileSystem 与通用库（path/js-yaml）。
  */
-import * as path from 'path';
+import { hostPath } from '../fs/index.js';
 import * as yaml from 'js-yaml';
 import { sleep, systemClock } from '../clock/index.js';
 import type { FileSystem } from '../fs/index.js';
@@ -105,8 +105,8 @@ export function readYamlDocument(
   deps: { fsFactory(baseDir: string): FileSystem },
   configPath: string,
 ): unknown {
-  const fs = deps.fsFactory(path.dirname(configPath));
-  const basename = path.basename(configPath);
+  const fs = deps.fsFactory(hostPath.dirname(configPath));
+  const basename = hostPath.basename(configPath);
 
   if (!fs.existsSync(basename)) {
     throw new ConfigStoreError('not_found', `Config not found: ${configPath}`);
@@ -168,9 +168,9 @@ export function writeYamlConfig(
   configPath: string,
   config: unknown,
 ): ReturnType<FileSystem['writeAtomicSync']> {
-  const dir = path.dirname(configPath);
+  const dir = hostPath.dirname(configPath);
   const fs = deps.fsFactory(dir);
-  const basename = path.basename(configPath);
+  const basename = hostPath.basename(configPath);
   const content = yaml.dump(config);
   return fs.writeAtomicSync(basename, content);
 }
@@ -188,9 +188,9 @@ export function patchYamlConfig(
   configPath: string,
   patcher: (cfg: Record<string, unknown>) => void,
 ): ReturnType<FileSystem['writeAtomicSync']> {
-  const dir = path.dirname(configPath);
+  const dir = hostPath.dirname(configPath);
   const fs = deps.fsFactory(dir);
-  const basename = path.basename(configPath);
+  const basename = hostPath.basename(configPath);
 
   let content: string;
   try {
@@ -219,9 +219,9 @@ export function patchYamlConfig(
  * Check if a config file exists at the given path.
  */
 export function configExists(deps: LoaderDeps, configPath: string): boolean {
-  const dir = path.dirname(configPath);
+  const dir = hostPath.dirname(configPath);
   const fs = deps.fsFactory(dir);
-  return fs.existsSync(path.basename(configPath));
+  return fs.existsSync(hostPath.basename(configPath));
 }
 
 /* ---------- Phase 1910 Step D: 并发提交协议 ---------- */
@@ -237,9 +237,9 @@ export function writeYamlConfigExclusive(
   configPath: string,
   config: unknown,
 ): void {
-  const dir = path.dirname(configPath);
+  const dir = hostPath.dirname(configPath);
   const fs = deps.fsFactory(dir);
-  const basename = path.basename(configPath);
+  const basename = hostPath.basename(configPath);
   const content = yaml.dump(config);
   try {
     fs.writeExclusiveSync(basename, content);
@@ -591,9 +591,9 @@ export async function withYamlConfigLock(
   fn: () => void,
   opts?: { acquireTimeoutMs?: number; staleMs?: number; pollMs?: number },
 ): Promise<void> {
-  const dir = path.dirname(configPath);
+  const dir = hostPath.dirname(configPath);
   const fs = deps.fsFactory(dir);
-  const configFileName = path.basename(configPath);
+  const configFileName = hostPath.basename(configPath);
   const lockName = `${configFileName}.lock`;
   const myToken = await acquireConfigLock(fs, lockName, configFileName, {
     acquireTimeoutMs: opts?.acquireTimeoutMs ?? CONFIG_LOCK_ACQUIRE_TIMEOUT_MS,
@@ -626,9 +626,9 @@ export async function withYamlConfigLockAsync<T>(
   fn: () => Promise<T>,
   opts?: { acquireTimeoutMs?: number; staleMs?: number; pollMs?: number },
 ): Promise<T> {
-  const dir = path.dirname(configPath);
+  const dir = hostPath.dirname(configPath);
   const fs = deps.fsFactory(dir);
-  const configFileName = path.basename(configPath);
+  const configFileName = hostPath.basename(configPath);
   const lockName = `${configFileName}.lock`;
   const myToken = await acquireConfigLock(fs, lockName, configFileName, {
     acquireTimeoutMs: opts?.acquireTimeoutMs ?? CONFIG_LOCK_ACQUIRE_TIMEOUT_MS,

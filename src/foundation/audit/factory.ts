@@ -1,4 +1,4 @@
-import * as path from 'path';
+import { hostPath } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { AuditWriter, AUDIT_FILE } from './writer.js';
 import { DispatchingAuditWriter } from './dispatching-writer.js';
@@ -22,7 +22,7 @@ export function createSystemAudit(
     });
   }
   // 向后兼容：无 spec → 单 AuditWriter to audit.tsv
-  return new AuditWriter(fs, path.join(baseDir, AUDIT_FILE), options?.maxSizeMb);
+  return new AuditWriter(fs, hostPath.join(baseDir, AUDIT_FILE), options?.maxSizeMb);
 }
 
 export function createAuditWriter(

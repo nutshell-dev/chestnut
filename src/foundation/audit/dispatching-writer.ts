@@ -14,7 +14,7 @@
  * - 未注册 type → 兜底 default 'audit' file（DP 不丢弃静默忽略）
  */
 
-import * as path from 'path';
+import { hostPath } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
 import type {
   AuditArtifactRef,
@@ -55,7 +55,7 @@ export class DispatchingAuditWriter implements AuditLog {
 
     this.writers = new Map();
     for (const name of fileNames) {
-      const filePath = path.join(baseDir, `${name}.tsv`);
+      const filePath = hostPath.join(baseDir, `${name}.tsv`);
       // phase 1318 Step A: tick.tsv 默认启用 30 天滚动；显式传 null 可关闭。
       const policy = options?.filePolicies?.get(name);
       const retentionDays = policy?.retentionDays !== undefined

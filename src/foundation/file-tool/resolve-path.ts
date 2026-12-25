@@ -1,4 +1,4 @@
-import * as path from 'path';
+import { hostPath } from '../fs/index.js';
 import type { ExecContext } from '../tools/index.js';
 
 type WorkspacePathContext = Pick<ExecContext, 'clawDir' | 'workspaceDir'>;
@@ -26,12 +26,12 @@ export function resolveWorkspacePath(
 ): string {
   // phase 519: cwd resolved against workspaceDir (unix shell cd 直觉)
   // claw root escape via cwd: '..' / claw root subdirs via cwd: '../memory' etc.
-  // path traversal escape claw root 由 caller path.relative + startsWith('..') 自检 reject
+  // path traversal escape claw root 由 caller hostPath.relative + startsWith('..') 自检 reject
   const baseDir = cwdArg
-    ? (path.isAbsolute(cwdArg) ? cwdArg : path.resolve(ctx.workspaceDir, cwdArg))
+    ? (hostPath.isAbsolute(cwdArg) ? cwdArg : hostPath.resolveFrom(ctx.workspaceDir, cwdArg))
     : ctx.workspaceDir;
-  const absolute = path.isAbsolute(relPath)
+  const absolute = hostPath.isAbsolute(relPath)
     ? relPath
-    : path.resolve(baseDir, relPath);
-  return path.relative(ctx.clawDir, absolute);
+    : hostPath.resolveFrom(baseDir, relPath);
+  return hostPath.relative(ctx.clawDir, absolute);
 }

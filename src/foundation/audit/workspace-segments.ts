@@ -19,7 +19,7 @@
  * 通用原语（reader.ts）保持路径中立、不知 segments 布局。
  */
 
-import * as path from 'path';
+import { hostPath } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { formatErr } from '../node-utils/index.js';
 import { AUDIT_PATHS, AUDIT_LEGACY_PATHS } from './layout.js';
@@ -98,7 +98,7 @@ export function listWorkspaceAuditSegments(
 ): WorkspaceAuditSegment[] {
   const fs = fsFactory(chestnutRoot);
   return SEGMENT_DEFS.map(({ origin, relPath }) => {
-    const segmentPath = path.join(chestnutRoot, relPath);
+    const segmentPath = hostPath.join(chestnutRoot, relPath);
     let exists: boolean;
     try {
       exists = fs.existsSync(segmentPath);

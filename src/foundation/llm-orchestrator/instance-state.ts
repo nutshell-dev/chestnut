@@ -2,9 +2,8 @@
  * LLMOrchestrator 实例的唯一持久事实：健康、选择基础、恢复历史与在途 invocation。
  * 旧 V1/V2/V3/V4 recovery/retry 文件只由 InstanceStateStore 构造期只读导入；V5 原子写入由 Store 调用本文件。
  */
-import * as path from 'path';
 import { formatErr, newUuid } from '../node-utils/index.js';
-import { isFileNotFound, type FileSystem } from '../fs/index.js';
+import { isFileNotFound, type FileSystem, hostPath } from '../fs/index.js';
 import type { LLMErrorClass } from './errors.js';
 import type { llmProviderCall } from '../llm-provider/index.js';
 import {
@@ -317,7 +316,7 @@ const ERROR_CLASSES = new Set<LLMErrorClass>([
 ]);
 
 function instanceStatePath(stateDir = 'status'): string {
-  return path.join(stateDir, LLM_INSTANCE_STATE_FILE);
+  return hostPath.join(stateDir, LLM_INSTANCE_STATE_FILE);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

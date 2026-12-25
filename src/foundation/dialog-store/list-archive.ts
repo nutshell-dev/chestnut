@@ -3,9 +3,8 @@
  * DialogStore archive file listing helper
  */
 
-import * as path from 'path';
 import type { FileSystem } from '../fs/index.js';
-import { isFileNotFound } from '../fs/index.js';
+import { isFileNotFound, hostPath } from '../fs/index.js';
 import { DIALOG_ARCHIVE_DIR } from './dirs.js';
 
 /** Lightweight reference to an archived dialog file. */
@@ -27,7 +26,7 @@ export async function listArchiveDialogFiles(
   fs: FileSystem,
   clawDir: string,
 ): Promise<ArchiveDialogRef[]> {
-  const archiveDir = path.join(clawDir, DIALOG_ARCHIVE_DIR);
+  const archiveDir = hostPath.join(clawDir, DIALOG_ARCHIVE_DIR);
   if (!fs.existsSync(archiveDir)) return [];
 
   // Phase 920: list() errors (EACCES/EIO etc.) must propagate — they should not
@@ -39,7 +38,7 @@ export async function listArchiveDialogFiles(
     if (!e.isFile || !e.name.endsWith('.json')) continue;
     let mtime = 0;
     try {
-      const s = await fs.stat(path.join(archiveDir, e.name));
+      const s = await fs.stat(hostPath.join(archiveDir, e.name));
       mtime = s.mtime.getTime();
     } catch (statErr) {
       // Phase 920: ENOENT from stat is a TOCTOU race — the file vanished between
@@ -47,7 +46,7 @@ export async function listArchiveDialogFiles(
       if (isFileNotFound(statErr)) continue;
       throw statErr;
     }
-    refs.push({ name: e.name, relPath: path.join(DIALOG_ARCHIVE_DIR, e.name), mtime });
+    refs.push({ name: e.name, relPath: hostPath.join(DIALOG_ARCHIVE_DIR, e.name), mtime });
   }
   return refs.sort((a, b) => {
     const aTs = parseInt(a.name.split('_')[0], 10);

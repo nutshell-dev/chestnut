@@ -3,7 +3,7 @@
  * ls tool - List directory contents
  */
 
-import * as nodePath from 'path';
+import { hostPath } from '../fs/index.js';
 import { z } from 'zod';
 import { formatErr } from "../node-utils/index.js";
 import type { Tool, ExecContext } from '../tools/index.js';
@@ -89,7 +89,7 @@ export const lsTool: Tool = {
         throwIfFileToolAborted(ctx.signal);
         const type = e.isDirectory ? '[DIR]' : '[FILE]';
         const size = e.isFile ? ` ${e.size} bytes` : '';
-        const displayPath = nodePath.relative(resolved, e.path) || '.';
+        const displayPath = hostPath.relative(resolved, e.path) || '.';
         return `${type} ${displayPath}${size}`;
       });
 

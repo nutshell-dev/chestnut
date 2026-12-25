@@ -17,7 +17,7 @@
  * 兼容期双段读取归 workspace-segments.ts（Step D）、monitor 校准归
  * jobs/audit-size-monitor.ts（Step D 收口三段常驻观察）。
  */
-import * as path from 'node:path';
+import { hostPath } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
 import type { AuditLog, AuditFileName } from './types.js';
 import { createSystemAudit } from './factory.js';
@@ -37,7 +37,7 @@ export function createWorkspaceAudit(
   const fs = fsFactory(chestnutRoot);
   const maxSizeMb = readWorkspaceAuditRetentionMaxSizeMb(fs);
   const typeToFile = new Map<string, AuditFileName>(Object.entries(routing ?? {}));
-  return createSystemAudit(fs, path.dirname(AUDIT_PATHS.audit), {
+  return createSystemAudit(fs, hostPath.dirname(AUDIT_PATHS.audit), {
     typeToFile,
     maxSizeMb,
   });

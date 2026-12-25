@@ -10,11 +10,10 @@
 const CORRUPTED_SUBDIR = 'corrupted';
 /** Sub-directory name for isolated corrupt dialog artifacts */
 
-import * as path from 'path';
 import { sleep, systemClock } from '../clock/index.js';
 import { formatErr } from "../node-utils/index.js";
 import type { FileSystem } from '../fs/index.js';
-import { isFileNotFound } from '../fs/index.js';
+import { isFileNotFound, hostPath } from '../fs/index.js';
 
 import type { llmProviderProtocol } from '../llm-provider/index.js';
 type ToolUseBlock = llmProviderProtocol.ToolUseBlock;
@@ -173,9 +172,9 @@ export class DialogStore implements DialogSessionLifecycle, TurnRecoveryPersiste
     archiveDir?: string,                              // phase 450: 可选 / 默认 'archive' subdir 保兼容
     blockIdIndex?: BlockIdIndex,
   ) {
-    this.currentPath = path.join(dialogDir, filename);
-    this.turnTransactionPath = path.join(dialogDir, TURN_TRANSACTION_FILE);
-    this.archiveDir = path.join(dialogDir, archiveDir ?? DIALOG_ARCHIVE_SUBDIR);
+    this.currentPath = hostPath.join(dialogDir, filename);
+    this.turnTransactionPath = hostPath.join(dialogDir, TURN_TRANSACTION_FILE);
+    this.archiveDir = hostPath.join(dialogDir, archiveDir ?? DIALOG_ARCHIVE_SUBDIR);
     this.blockIdIndex = blockIdIndex ?? new BlockIdIndex(this.fs, dialogDir);
     this.blockIdIndex.load(this.audit);
     this.turnRecovery = this;
@@ -915,7 +914,7 @@ export class DialogStore implements DialogSessionLifecycle, TurnRecoveryPersiste
 
     // Generate archive filename with timestamp and UUID suffix to avoid collisions
     const timestamp = Date.now();
-    const archivePath = path.join(this.archiveDir, `${timestamp}_${newShortUuid()}.json`);
+    const archivePath = hostPath.join(this.archiveDir, `${timestamp}_${newShortUuid()}.json`);
 
     // Move current.json to archive
     try {
@@ -982,13 +981,13 @@ export class DialogStore implements DialogSessionLifecycle, TurnRecoveryPersiste
    * @throws 读取 I/O 错误时抛 DialogIOError
    */
   async readArchive(filename: string): Promise<SessionData> {
-    const safeName = path.basename(filename); // strip any directory components
+    const safeName = hostPath.basename(filename); // strip any directory components
     if (safeName !== filename || safeName === '..' || safeName === '.') {
       throw new DialogStoreError(`Invalid archive filename: "${filename}"`);
     }
-    const filePath = path.join(this.archiveDir, safeName);
+    const filePath = hostPath.join(this.archiveDir, safeName);
     // Defensive: verify resolved path is within archiveDir
-    if (!filePath.startsWith(this.archiveDir + path.sep)) {
+    if (filePath === this.archiveDir || !hostPath.isWithin(this.archiveDir, filePath)) {
       throw new DialogStoreError(`Path traversal detected: "${filename}"`);
     }
 
@@ -1023,8 +1022,8 @@ export class DialogStore implements DialogSessionLifecycle, TurnRecoveryPersiste
         ? err
         : new CorruptionError(`Corrupted archive: ${formatErr(err)}`, err);
       try {
-        await this.fs.ensureDir(path.join(this.archiveDir, CORRUPTED_SUBDIR));
-        await this.fs.move(filePath, path.join(this.archiveDir, CORRUPTED_SUBDIR, safeName));
+        await this.fs.ensureDir(hostPath.join(this.archiveDir, CORRUPTED_SUBDIR));
+        await this.fs.move(filePath, hostPath.join(this.archiveDir, CORRUPTED_SUBDIR, safeName));
         this.audit.write(DIALOG_AUDIT_EVENTS.CORRUPTED, `file=${filename}`, `isolated=corrupted/${filename}`);
       } catch (moveErr) {
         this.audit.write(
@@ -1072,7 +1071,7 @@ export class DialogStore implements DialogSessionLifecycle, TurnRecoveryPersiste
       .sort((a, b) => this.parseArchiveTimestamp(b.name) - this.parseArchiveTimestamp(a.name)); // newest first
 
     for (const entry of files) {
-      const filePath = path.join(this.archiveDir, entry.name);
+      const filePath = hostPath.join(this.archiveDir, entry.name);
       let content: string;
       try {
         content = await this.fs.read(filePath);
@@ -1099,8 +1098,8 @@ export class DialogStore implements DialogSessionLifecycle, TurnRecoveryPersiste
       } catch (err) {
         // Data corruption in this archive: isolate and try the next older archive.
         try {
-          await this.fs.ensureDir(path.join(this.archiveDir, CORRUPTED_SUBDIR));
-          await this.fs.move(filePath, path.join(this.archiveDir, CORRUPTED_SUBDIR, entry.name));
+          await this.fs.ensureDir(hostPath.join(this.archiveDir, CORRUPTED_SUBDIR));
+          await this.fs.move(filePath, hostPath.join(this.archiveDir, CORRUPTED_SUBDIR, entry.name));
           this.audit.write(DIALOG_AUDIT_EVENTS.CORRUPTED, `file=${entry.name}`, `isolated=corrupted/${entry.name}`);
         } catch (moveErr) {
           this.audit.write(

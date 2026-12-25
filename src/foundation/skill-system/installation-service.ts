@@ -8,7 +8,7 @@
  * 构造零 I/O：不调用 fsFactory 或 ensureDir。
  */
 
-import * as path from 'path';
+import { hostPath } from '../fs/index.js';
 import type { AuditLog } from '../audit/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { newShortUuid } from '../node-utils/index.js';
@@ -67,7 +67,7 @@ class SkillInstallationService implements SkillInstallations {
   constructor(private readonly opts: InstallationOptions) {}
 
   async installFromDirectory(input: { sourceDirectory: string }): Promise<SkillInstallationResult> {
-    const name = path.basename(input.sourceDirectory);
+    const name = hostPath.basename(input.sourceDirectory);
     const requestId = newShortUuid();
     const diagnostics: SkillInstallationDiagnostic[] = [];
     emitInstallEvent({
@@ -96,7 +96,7 @@ class SkillInstallationService implements SkillInstallations {
     diagnostics: SkillInstallationDiagnostic[],
   ): Promise<SkillInstallationResult> {
     const sourceAbs = input.sourceDirectory;
-    const name = path.basename(sourceAbs);
+    const name = hostPath.basename(sourceAbs);
     if (!isSafeSkillName(name)) {
       throw serviceError(
         name,
@@ -113,7 +113,7 @@ class SkillInstallationService implements SkillInstallations {
     }
 
     const targetDefs: RunCreateInstallTarget[] = [
-      { id: 'user', absPath: path.join(this.opts.localSkillsDirectory, name), kind: 'directory' },
+      { id: 'user', absPath: hostPath.join(this.opts.localSkillsDirectory, name), kind: 'directory' },
     ];
 
     try {

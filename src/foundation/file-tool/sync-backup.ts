@@ -5,9 +5,9 @@
  * 复用 phase 485 syncDir 装配协议 + Snapshot commit hook generic clean。
  */
 
+import { hostPath } from '../fs/index.js';
 import { newShortUuid } from  '../node-utils/index.js';
 import { formatErr } from "../node-utils/index.js";
-import * as path from 'path';
 import type { ExecContext } from '../tools/index.js';
 import { FILE_TOOL_AUDIT_EVENTS } from './audit-events.js';
 import { TASKS_SYNC_WRITE_DIR } from './constants.js';
@@ -51,8 +51,8 @@ export async function backupToSync(
     const relativePath = `${TASKS_SYNC_WRITE_DIR}/${id}.md`;
     const frontmatter = `---\nsource: ${source}\noriginal_path: ${filePath}\ncontent_length: ${content.length}\ncreated_at: ${new Date().toISOString()}\n---\n`;
     const written = await writeSide.fs.writeAtomic(relativePath, frontmatter + content);
-    const fullPath = path.join(ctx.toolOutput?.baseDir ?? ctx.clawDir, relativePath);
-    const displayPath = path.relative(writeSide.workspaceDir, fullPath);
+    const fullPath = hostPath.join(ctx.toolOutput?.baseDir ?? ctx.clawDir, relativePath);
+    const displayPath = hostPath.relative(writeSide.workspaceDir, fullPath);
     switch (written.kind) {
       case 'durable':
         return { kind: 'created', path: displayPath, durability: 'durable' };

@@ -1,4 +1,4 @@
-import * as path from 'path';
+import { hostPath } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { parseFrontmatterFrame } from '../messaging/index.js';
 import { formatErr } from '../node-utils/index.js';
@@ -30,7 +30,7 @@ export async function validateSkillDirectory(
   } catch (parseErr) {
     throw new SkillParseError(directory, `failed to parse frontmatter: ${formatErr(parseErr)}`);
   }
-  const name = (rawMeta.name ?? '').replace(/^["']|["']$/g, '') || path.basename(directory);
+  const name = (rawMeta.name ?? '').replace(/^["']|["']$/g, '') || hostPath.basename(directory);
   if (!SKILL_NAME_NAMESPACE_PATTERN.test(name)) {
     throw new SkillParseError(
       directory,

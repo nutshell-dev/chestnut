@@ -7,10 +7,9 @@
  * 非法/未知版本/无法无损映射的输入拒绝启动并保留原文，不猜默认值继续发请求。
  */
 
-import * as path from 'path';
 import { formatErr } from '../node-utils/index.js';
 import type { FileSystem } from '../fs/index.js';
-import { isFileNotFound } from '../fs/index.js';
+import { isFileNotFound, hostPath } from '../fs/index.js';
 import {
   LLM_RECOVERY_QUOTA_INITIAL_DELAY_MS,
   LLM_RECOVERY_RETRY_INITIAL_DELAY_MS,
@@ -469,10 +468,10 @@ function recoveryStateLoaded(
 
 /** 相对 scope FileSystem base 的状态文件路径；缺省 status 仅作旧文件兼容。 */
 export function recoveryStateRelPath(stateDir = 'status'): string {
-  return path.join(stateDir, LLM_RECOVERY_STATE_FILE);
+  return hostPath.join(stateDir, LLM_RECOVERY_STATE_FILE);
 }
 
-const LEGACY_RETRY_STATE_REL_PATH = path.join('status', 'llm-retry-state.json');
+const LEGACY_RETRY_STATE_REL_PATH = hostPath.join('status', 'llm-retry-state.json');
 const LEGACY_RETRY_STATE_SOURCE = 'status/llm-retry-state.json#schema_version=2';
 const LEGACY_RETRY_STATE_KEYS = new Set([
   'schema_version',

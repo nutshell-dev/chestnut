@@ -6,10 +6,9 @@
  * Owner: dialog-store (M#3: dialog content 归 dialog-store SoT).
  */
 
-import * as path from 'node:path';
 import { sha256ShortHex } from  '../node-utils/index.js';
 import type { FileSystem } from '../fs/index.js';
-import { isFileNotFound } from '../fs/index.js';
+import { isFileNotFound, hostPath } from '../fs/index.js';
 import type { DialogStoreAuditSink } from './audit-sink.js';
 import type { llmProviderProtocol } from '../llm-provider/index.js';
 type ToolUseId = llmProviderProtocol.ToolUseId;
@@ -76,7 +75,7 @@ export function lookupContentByToolUseId(
   }
 
   // Level 1: current
-  const currentPath = path.join(dialogDir, filename);
+  const currentPath = hostPath.join(dialogDir, filename);
   let currentAccessible: boolean;
   try {
     currentAccessible = fs.existsSync(currentPath);
@@ -99,7 +98,7 @@ export function lookupContentByToolUseId(
   }
 
   // Level 2: archive 扫
-  const archiveResult = lookupInArchive(fs, path.join(dialogDir, archiveSubdir), archiveSubdir, idStr, audit);
+  const archiveResult = lookupInArchive(fs, hostPath.join(dialogDir, archiveSubdir), archiveSubdir, idStr, audit);
   if (archiveResult.found) {
     // Level 3: hash 核（若提供 contentHash）
     if (options?.contentHash) {
@@ -400,7 +399,7 @@ export function lookupContentByBlockId(
   const archiveSubdir = options?.archiveDir ?? DIALOG_ARCHIVE_SUBDIR;
   const archiveResult = lookupBlockIdInArchive(
     fs,
-    path.join(dialogDir, archiveSubdir),
+    hostPath.join(dialogDir, archiveSubdir),
     archiveSubdir,
     fullBlockId,
     audit,

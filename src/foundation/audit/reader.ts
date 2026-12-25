@@ -12,9 +12,8 @@
  * - follow rotation handover 不丢 row
  */
 
-import * as path from 'path';
 import { sleep as clockSleep, systemClock } from '../clock/index.js';
-import { getHostTempDirectory, listHostTempEntriesSync, statHostTempFileSync } from '../fs/index.js';
+import { getHostTempDirectory, listHostTempEntriesSync, statHostTempFileSync, hostPath } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
 
 export interface AuditReader {
@@ -136,8 +135,8 @@ export function createAuditReader(
 
       if (currentSize < lastSize) {
         // File shrunk or rotated: check for .bak
-        const dir = path.dirname(currentPath);
-        const base = path.basename(currentPath);
+        const dir = hostPath.dirname(currentPath);
+        const base = hostPath.basename(currentPath);
         const bakPrefix = `${base}.`;
         const bakSuffix = '.bak';
         let newestBakPath: string | null = null;
@@ -147,7 +146,7 @@ export function createAuditReader(
             const n = entry.name;
             // 接受两形：legacy ${base}.bak 与 phase 1+ ${base}.<uuid>.bak。
             if (!n.startsWith(bakPrefix) || !n.endsWith(bakSuffix)) continue;
-            const p = path.join(dir, n);
+            const p = hostPath.join(dir, n);
             const s = fs.statSync(p);
             const mt = s.mtime instanceof Date ? s.mtime.getTime() : 0;
             if (mt > newestBakMtimeMs) {
@@ -392,7 +391,7 @@ export function listAuditFiles(fs: FileSystem, baseDir: string): AuditFileInfo[]
     if (/\.\d{8}$/.test(name)) continue;
     results.push({
       name,
-      path: path.join(baseDir, e.name),
+      path: hostPath.join(baseDir, e.name),
       isBusinessMain: name === 'audit',
     });
   }
@@ -419,7 +418,7 @@ export function listPendingFallbackDumps(): PendingFallbackDump[] {
   for (const name of entries) {
     const m = name.match(pattern);
     if (!m) continue;
-    const fullPath = path.join(tmp, name);
+    const fullPath = hostPath.join(tmp, name);
     try {
       const stat = statHostTempFileSync(name);
       results.push({

@@ -15,7 +15,7 @@
  * 在 runtime 拒绝含 cwd 等未声明字段的输入。
  */
 
-import * as nodePath from 'path';
+import { hostPath } from '../fs/index.js';
 import { newShortUuid, truncateUtf8Prefix, utf8ByteLength } from '../node-utils/index.js';
 import { z } from 'zod';
 import type { Tool, ExecContext } from '../tools/index.js';
@@ -105,8 +105,8 @@ async function persistOverflow(ctx: ExecContext, output: string): Promise<ReadOv
     const relativePath = `${TASKS_SYNC_READ_DIR}/${id}.md`;
     const frontmatter = `---\nsource: read_overflow\ncontent_length: ${output.length}\ncreated_at: ${new Date().toISOString()}\n---\n`;
     const written = await writeSide.fs.writeAtomic(relativePath, frontmatter + output);
-    const fullPath = nodePath.join(ctx.toolOutput?.baseDir ?? ctx.clawDir, relativePath);
-    const relPath = nodePath.relative(writeSide.workspaceDir, fullPath);
+    const fullPath = hostPath.join(ctx.toolOutput?.baseDir ?? ctx.clawDir, relativePath);
+    const relPath = hostPath.relative(writeSide.workspaceDir, fullPath);
     switch (written.kind) {
       case 'durable':
         return { kind: written.kind, relPath };

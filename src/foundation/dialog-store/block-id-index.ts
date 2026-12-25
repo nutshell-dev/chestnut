@@ -15,8 +15,7 @@
  * - No delete (blocks are immutable)
  */
 
-import * as path from 'path';
-import { isFileNotFound } from '../fs/index.js';
+import { isFileNotFound, hostPath } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { DIALOG_AUDIT_EVENTS } from './audit-events.js';
 
@@ -40,7 +39,7 @@ export class BlockIdIndex {
   ) {}
 
   get indexPath(): string {
-    return path.join(this.dialogDir, INDEX_FILENAME);
+    return hostPath.join(this.dialogDir, INDEX_FILENAME);
   }
 
   load(auditWriter?: BlockIdIndexAuditWriter): void {

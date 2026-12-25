@@ -6,9 +6,8 @@
  * history, and all read-state.json I/O. There is deliberately no background writer.
  */
 
-import * as nodePath from 'path';
 import type { FileSystem } from '../fs/index.js';
-import { isFileNotFound } from '../fs/index.js';
+import { isFileNotFound, posixPath } from '../fs/index.js';
 import type { AuditLog } from '../audit/index.js';
 import type { ExecContext, FileState } from '../tools/index.js';
 import { formatErr } from '../node-utils/index.js';
@@ -47,9 +46,9 @@ function invalid(
 /** Only canonical, claw-root-relative file keys produced by resolveWorkspacePath are trusted. */
 function isValidStatePath(value: string): boolean {
   if (value.length === 0 || value.includes('\0')) return false;
-  if (nodePath.posix.isAbsolute(value) || nodePath.win32.isAbsolute(value)) return false;
+  if (posixPath.isAbsolute(value) || /^[A-Za-z]:[\\/]|^\\\\/.test(value)) return false;
   const portable = value.replace(/\\/g, '/');
-  const normalized = nodePath.posix.normalize(portable);
+  const normalized = posixPath.normalize(portable);
   return normalized === portable
     && normalized !== '.'
     && normalized !== '..'
