@@ -23,6 +23,7 @@ import {
 } from '../../foundation/audit/index.js';
 import type { AuditCommandDeps } from './audit-command-deps.js';
 import { DEFAULT_CLI_OUTPUT, type CliOutput } from '../output.js';
+import { subscribeHostSignals } from '../../foundation/process-exec/index.js';
 
 /**
  * Phase 1288 Step D: workspace 根 scope 保留 id（audit query/info 专用）。
@@ -130,8 +131,7 @@ export async function auditQueryCommand(
     matchedRows = result.matchedRows;
   } else if (opts.follow) {
     const reader = createAuditReader(fs, files[0].path);
-    const sigintHandler = () => { reader.close(); };
-    process.on('SIGINT', sigintHandler);
+    const unsubscribeSignals = subscribeHostSignals(['SIGINT'], () => { reader.close(); });
     try {
       for await (const rec of reader.follow(readOpts)) {
         scannedRows++;
@@ -139,7 +139,7 @@ export async function auditQueryCommand(
         emit(rec, files[0].name, opts.json ?? false, output.stdout);
       }
     } finally {
-      process.off('SIGINT', sigintHandler);
+      unsubscribeSignals();
     }
   } else {
     for (const f of files) {
@@ -225,8 +225,7 @@ async function auditQueryWorkspaceScope(
     const current = segments.find(s => s.origin === 'new');
     const fs = deps.fsFactory(chestnutRoot);
     const reader = createAuditReader(fs, current!.path);
-    const sigintHandler = () => { reader.close(); };
-    process.on('SIGINT', sigintHandler);
+    const unsubscribeSignals = subscribeHostSignals(['SIGINT'], () => { reader.close(); });
     try {
       for await (const rec of reader.follow(readOpts)) {
         scannedRows++;
@@ -234,7 +233,7 @@ async function auditQueryWorkspaceScope(
         emit(rec, 'audit', opts.json ?? false, output.stdout);
       }
     } finally {
-      process.off('SIGINT', sigintHandler);
+      unsubscribeSignals();
     }
     return { scannedRows, matchedRows };
   }

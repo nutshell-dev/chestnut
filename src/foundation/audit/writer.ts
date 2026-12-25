@@ -29,6 +29,7 @@
 
 import * as path from 'node:path';
 import { newShortUuid } from  '../node-utils/index.js';
+import { subscribeHostProcessExit } from '../process-exec/index.js';
 import { formatErr } from "../node-utils/index.js";
 import type {
   AuditDisposeOutcome,
@@ -78,10 +79,12 @@ let dropCountSinceLastDump = 0;    // reset after successful dump
 let firstDropTs: number | null = null;
 let lastDropTs: number | null = null;
 
+let unsubscribeExit: (() => void) | null = null;
+
 function ensureExitHandler(): void {
   if (exitHandlerInstalled) return;
   exitHandlerInstalled = true;
-  process.on('exit', dumpFallback);
+  unsubscribeExit = subscribeHostProcessExit(dumpFallback);
 }
 
 /**
@@ -750,6 +753,7 @@ export function _resetFallbackForTest(): void {
   }
   pendingFallback.length = 0;
   retainedDump = null;  // phase 1785: retention slot 同步复位
+  if (unsubscribeExit) { unsubscribeExit(); unsubscribeExit = null; }
   exitHandlerInstalled = false;
   overflowMetaEmitted = false;
   // phase 1380: reset drop counters for test isolation

@@ -1,6 +1,7 @@
 import { actionAuditFor } from '../action-scope.js';
 import { createStreamReader, STREAM_FILE } from '../../foundation/stream/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
+import { subscribeHostSignals } from '../../foundation/process-exec/index.js';
 import {
   createLauncherSequencer,
   makeLauncherV2Envelope,
@@ -54,7 +55,7 @@ export async function runLauncherStream(
 
   let interval: ReturnType<typeof setInterval> | undefined;
   let shutdownPromise: Promise<void> | undefined;
-  const signalHandler = () => { requestShutdown('stopped'); };
+  let unsubscribeSignals: (() => void) | undefined;
   const shutdown = (reason: 'stopped' | 'protocol_error', error?: unknown): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
     // Publish the latch before any output/cleanup can re-enter shutdown.
@@ -66,8 +67,8 @@ export async function runLauncherStream(
       };
       process.exitCode = reason === 'protocol_error' ? 1 : 0;
       if (interval !== undefined) clearInterval(interval);
-      process.removeListener('SIGINT', signalHandler);
-      process.removeListener('SIGTERM', signalHandler);
+      unsubscribeSignals?.();
+      unsubscribeSignals = undefined;
       if (error !== undefined) {
         try {
           writeLauncherV2Envelope(process.stdout, makeLauncherV2Envelope(nextSeq(), 'error', {
@@ -110,8 +111,7 @@ export async function runLauncherStream(
     await shutdown('protocol_error', err);
     return;
   }
-  process.on('SIGINT', signalHandler);
-  process.on('SIGTERM', signalHandler);
+  unsubscribeSignals = subscribeHostSignals(['SIGINT', 'SIGTERM'], () => { requestShutdown('stopped'); });
 
   interval = setInterval(() => {
     const previous = daemon;

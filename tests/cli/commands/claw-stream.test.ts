@@ -93,7 +93,8 @@ vi.mock('../../../src/foundation/process-manager/index.js', () => ({
   })),
 }));
 
-vi.mock('../../../src/foundation/process-exec/index.js', () => ({
+vi.mock('../../../src/foundation/process-exec/index.js', async (importOriginal) => ({
+  subscribeHostSignals: (await importOriginal<typeof import('../../../src/foundation/process-exec/index.js')>()).subscribeHostSignals,
   isAlive: (...args: unknown[]) => shutdownMocks.procExec.isAlive(...args as [number]),
   isPidArgvMatching: (...args: unknown[]) => shutdownMocks.procExec.isPidArgvMatching(...args as [number, string]),
   observeProcessTarget: (target: { pid: number; argvToken?: string }) => {

@@ -28,7 +28,7 @@ import { createShutdownCoordinator, type ShutdownBudget } from './shutdown.js';
 import { createSystemAudit, type AuditLog, AUDIT_FILE } from '../foundation/audit/index.js';
 import { summarizeLastExit } from './last-exit-summary.js';
 import { makeClawId } from '../foundation/claw-identity/index.js';
-import { captureCurrentProcessRef, subscribeHostExit } from '../foundation/process-exec/index.js';
+import { captureCurrentProcessRef, subscribeHostExit, subscribeHostFatalErrors } from '../foundation/process-exec/index.js';
 import { createInboxReader } from '../foundation/messaging/index.js';
 import type { FileSystem } from '../foundation/fs/index.js';
 
@@ -56,8 +56,7 @@ import { publishChildExit } from '../foundation/process-manager/index.js';
 
 // phase 175: idempotent signal handler refs（mirror watchdog.ts:60-61 pattern、防 test re-entry 累 listener）
 // phase 517 B2: handler 返 Promise（Node 忽略、但测试可 await 验 dispose + exit 时序）
-let uncaughtHandler: ((err: Error) => void | Promise<void>) | null = null;
-let unhandledRejectionHandler: ((reason: unknown) => void | Promise<void>) | null = null;
+let unsubscribeFatalErrors: (() => void) | null = null;
 let unsubscribeHostExit: (() => void) | null = null;
 
 /** Test-only: reset all 4 daemon signal handlers between tests (mirror watchdog `_resetShutdownGuard`) */
@@ -65,8 +64,7 @@ export function _resetDaemonSignalHandlers(): void {
   if (process.env.NODE_ENV !== 'test') {
     throw new Error('_resetDaemonSignalHandlers is for tests only');
   }
-  if (uncaughtHandler) { process.removeListener('uncaughtException', uncaughtHandler); uncaughtHandler = null; }
-  if (unhandledRejectionHandler) { process.removeListener('unhandledRejection', unhandledRejectionHandler); unhandledRejectionHandler = null; }
+  if (unsubscribeFatalErrors) { unsubscribeFatalErrors(); unsubscribeFatalErrors = null; }
   if (unsubscribeHostExit) { unsubscribeHostExit(); unsubscribeHostExit = null; }
 }
 
@@ -551,20 +549,18 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
     });
 
     // phase 175: idempotent install
-    if (uncaughtHandler) process.removeListener('uncaughtException', uncaughtHandler);
-    if (unhandledRejectionHandler) process.removeListener('unhandledRejection', unhandledRejectionHandler);
-    uncaughtHandler = (err) => {
+    unsubscribeFatalErrors?.();
+    const onUncaughtException = (err: Error): void | Promise<void> => {
       writeCrash(err);
       // phase 1124: crash 记录优先于 guard（独立 crash 均需留痕）
       return shutdownAndExit('uncaughtException', { kind: 'deadline', timeoutMs: DAEMON_CRASH_SHUTDOWN_DEADLINE_MS }, 1);
     };
-    unhandledRejectionHandler = (reason) => {
+    const onUnhandledRejection = (reason: unknown): void | Promise<void> => {
       writeCrash(reason);
       // phase 1124: crash 记录优先于 guard
       return shutdownAndExit('unhandledRejection', { kind: 'deadline', timeoutMs: DAEMON_CRASH_SHUTDOWN_DEADLINE_MS }, 1);
     };
-    process.on('uncaughtException', uncaughtHandler);
-    process.on('unhandledRejection', unhandledRejectionHandler);
+    unsubscribeFatalErrors = subscribeHostFatalErrors({ onUncaughtException, onUnhandledRejection });
     // phase 1873 Step F: 内层 graceful handler 已就绪（含 dispose→retire→exit 链）——
     // shim 让位（移除自身监听 + dispose shimAudit）；此后未捕获错误走内层、不再被 harsh exit 截断。
     deps.shimStandDown?.();

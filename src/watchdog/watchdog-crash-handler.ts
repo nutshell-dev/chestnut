@@ -13,6 +13,7 @@
 
 import type { FileSystem } from '../foundation/fs/index.js';
 import { formatErr } from '../foundation/node-utils/index.js';
+import { subscribeHostFatalErrors } from '../foundation/process-exec/index.js';
 import { getAuditWriter, getChestnutFs } from './watchdog-context.js';
 import { writeWatchdogRawFallback } from './watchdog-log.js';
 import {
@@ -136,11 +137,12 @@ function handleWatchdogCrash(
 export function registerWatchdogCrashHandlers(
   fsFactory: (baseDir: string) => FileSystem,
 ): void {
-  process.on('uncaughtException', (err) => {
-    handleWatchdogCrash(fsFactory, 'Uncaught exception', err);
-  });
-
-  process.on('unhandledRejection', (reason) => {
-    handleWatchdogCrash(fsFactory, 'Unhandled rejection', reason);
+  subscribeHostFatalErrors({
+    onUncaughtException: (err) => {
+      handleWatchdogCrash(fsFactory, 'Uncaught exception', err);
+    },
+    onUnhandledRejection: (reason) => {
+      handleWatchdogCrash(fsFactory, 'Unhandled rejection', reason);
+    },
   });
 }

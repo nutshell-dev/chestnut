@@ -28,6 +28,7 @@ import { createCliActionScope, setCurrentActionScope, registerActionResource, ty
 import { CLI_AUDIT_EVENTS } from './audit-events.js';
 import { cliExitCodeFor, cliErrorClassFor } from './errors.js';
 import { getChestnutRoot } from '../foundation/claw-identity/index.js';
+import { subscribeHostProcessExit } from '../foundation/process-exec/index.js';
 
 export type SupervisionPolicy =
   | 'required'
@@ -265,7 +266,7 @@ async function runWithActionScope(ctx: SupervisionContext, fn: () => Promise<voi
   // 显式 exit 豁免路径（§7.B）同样结算：handler 内 process.exit 使 wrapper finally 不再执行，
   // 由 exit 钩子在进程退出前同步补 settled（exit_code 取 process.exitCode）；不改变豁免语义本身。
   const onExit = (): void => { settle('ok', typeof process.exitCode === 'number' ? process.exitCode : 0); };
-  process.on('exit', onExit);
+  const unsubscribeExit = subscribeHostProcessExit(onExit);
 
   let ok = false;
   try {
@@ -275,7 +276,7 @@ async function runWithActionScope(ctx: SupervisionContext, fn: () => Promise<voi
     settle('error', cliExitCodeFor(err), cliErrorClassFor(err));
     throw err;
   } finally {
-    process.removeListener('exit', onExit);
+    unsubscribeExit();
     setCurrentActionScope(null);
     if (!settled) settle(ok ? 'ok' : 'error', ok ? 0 : 1);
     await scope.disposeAll(ok ? 'completed' : 'error');

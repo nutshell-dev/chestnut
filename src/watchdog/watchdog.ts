@@ -340,21 +340,11 @@ export function acquireWatchdogOwnership(
 
 /** Module-level guard: prevent reentrant shutdown when SIGTERM + SIGINT both fire */
 let shuttingDown = false;
-let sigtermHandler: (() => void) | null = null;
-let sigintHandler: (() => void) | null = null;
 let unsubscribeHostExit: (() => void) | null = null;
 
 /** Test-only: reset shutdown guard between tests */
 export function _resetShutdownGuard(): void {
   shuttingDown = false;
-  if (sigtermHandler) {
-    process.removeListener('SIGTERM', sigtermHandler);
-    sigtermHandler = null;
-  }
-  if (sigintHandler) {
-    process.removeListener('SIGINT', sigintHandler);
-    sigintHandler = null;
-  }
   if (unsubscribeHostExit) { unsubscribeHostExit(); unsubscribeHostExit = null; }
 }
 

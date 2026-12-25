@@ -122,5 +122,11 @@ export {
 
 export { subscribeHostExit, HostExitSubscriptionError } from './host-exit.js';
 export type { HostExitEvent } from './host-exit.js';
+export {
+  subscribeHostSignals,
+  subscribeHostFatalErrors,
+  subscribeHostProcessExit,
+} from './host-lifecycle.js';
+export type { HostSignal, HostFatalErrorHandlers } from './host-lifecycle.js';
 export { createSpawnEnvironment } from './spawn-environment.js';
 export type { SpawnEnvironmentOutcome } from './spawn-environment.js';

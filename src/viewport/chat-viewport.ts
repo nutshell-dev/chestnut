@@ -12,6 +12,7 @@ import { createLauncherUiSemantics, isUiActionEnabled } from '../cli-protocol/in
 
 import { createDirContext } from '../foundation/audit/index.js';
 import { createProcessManagerForCLI } from '../foundation/process-manager/index.js';
+import { subscribeHostFatalErrors, subscribeHostSignals } from '../foundation/process-exec/index.js';
 
 import {
   createDaemonLifecycleMonitor,
@@ -593,8 +594,7 @@ export async function runChatViewport(options: ChatViewportOptions): Promise<voi
     audit: options.audit,
     flushDraft: () => draftScheduler.flush('error'),
   });
-  process.on('uncaughtException', uncaughtHandler);
-  process.on('unhandledRejection', uncaughtHandler);
+  const unsubscribeFatalErrors = subscribeHostFatalErrors({ onUncaughtException: uncaughtHandler, onUnhandledRejection: uncaughtHandler });
 
   initOwnStateFromHistory({ isMotion, fs, fsFactory: options.fsFactory, streamPath, turnTracker, audit: options.audit });
 
@@ -636,18 +636,11 @@ export async function runChatViewport(options: ChatViewportOptions): Promise<voi
 
   // clawsDir rescan + refreshAllClawStatus 由上方 clawScanInterval 2s polling 驱动（phase 742）
 
-  // 兜底：SIGINT 退出（终端未进 raw mode 时 Ctrl+C 转为 SIGINT）
-  const sigintHandler = () => {
+  // 兜底：SIGINT / SIGTERM 退出（SIGTERM 供 chestnut stop kill viewport process）
+  const unsubscribeSignals = subscribeHostSignals(['SIGINT', 'SIGTERM'], () => {
     draftScheduler.flush('exit');
     resolveExit();
-  };
-  process.on('SIGINT', sigintHandler);
-  // SIGTERM 退出（chestnut stop 发送 / 让 stop 命令能 kill viewport process）
-  const sigtermHandler = () => {
-    draftScheduler.flush('exit');
-    resolveExit();
-  };
-  process.on('SIGTERM', sigtermHandler);
+  });
 
   try {
     await exitPromise;
@@ -656,10 +649,8 @@ export async function runChatViewport(options: ChatViewportOptions): Promise<voi
     // 清理（即使 exitPromise reject 也跑全 cleanup / 防 fd leak）
     turnTracker.destroy();
     process.stdout.off('resize', onResize);
-    process.removeListener('SIGINT', sigintHandler);
-    process.removeListener('SIGTERM', sigtermHandler);
-    process.removeListener('uncaughtException', uncaughtHandler);
-    process.removeListener('unhandledRejection', uncaughtHandler);
+    unsubscribeSignals();
+    unsubscribeFatalErrors();
     mainUI.flushThinking();
     mainUI.flushStreaming();
     mainUI.clearPreview();

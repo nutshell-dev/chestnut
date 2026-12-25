@@ -8,6 +8,7 @@ import type { ExecContext } from '../tools/index.js';
 import type { ToolResult } from '../tool-protocol/index.js';
 import { COMMAND_TOOL_AUDIT_EVENTS } from './audit-events.js';
 import { COMMAND_TOOL_DEFAULT_TIMEOUT_MS, EXEC_COMMAND_PLACEHOLDER_CHARS } from './constants.js';
+import { resolveHostCommand } from '../process-exec/index.js';
 
 export const EXEC_TURN_SYNC_LIMIT_MS = COMMAND_TOOL_DEFAULT_TIMEOUT_MS;
 export const EXEC_LONG_BLOCKING_REJECTED = 'exec_long_blocking_rejected' as const;
@@ -251,7 +252,7 @@ export function rejectLongBlockingExec(
   ctx: ExecContext,
 ): ToolResult | null {
   // Preserve the existing L1 abort outcome and do not apply POSIX rules to cmd/PowerShell.
-  if (ctx.signal?.aborted || process.platform === 'win32') return null;
+  if (ctx.signal?.aborted || resolveHostCommand(command).executable !== 'sh') return null;
   const match = evaluateLongBlockingExec(command, timeoutMs);
   if (match === null) return null;
 

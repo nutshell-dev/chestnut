@@ -1,4 +1,5 @@
 import { NodeFileSystem } from '../foundation/fs/index.js';
+import { subscribeHostFatalErrors } from '../foundation/process-exec/index.js';
 import type { FileSystem } from '../foundation/fs/index.js';
 import { createSystemAudit, type AuditLog } from '../foundation/audit/index.js';
 import { getClawDir, getNamedSubrootDir } from '../foundation/claw-identity/index.js';
@@ -70,16 +71,14 @@ export function registerShimHandlers(shimAudit: AuditLog | null): ShimHandle {
     process.exit(1);
   };
 
-  process.on('unhandledRejection', onUnhandledRejection);
-  process.on('uncaughtException', onUncaughtException);
+  const unsubscribeFatal = subscribeHostFatalErrors({ onUncaughtException, onUnhandledRejection });
 
   let stoodDown = false;
   return {
     standDown(): void {
       if (stoodDown) return;
       stoodDown = true;
-      process.removeListener('unhandledRejection', onUnhandledRejection);
-      process.removeListener('uncaughtException', onUncaughtException);
+      unsubscribeFatal();
       // phase 1873 Step E 协调：让位 = shim 职责段结束 → dispose shimAudit（flush）。
       shimAudit?.dispose?.();
     },

@@ -33,7 +33,7 @@ import {
 } from '../../cli-protocol/index.js';
 import { LauncherActivityMapper, LauncherEventMapper, makeLauncherSessionId } from '../launcher-envelope-producer.js';
 import { createProcessManagerForCLI } from '../../foundation/process-manager/index.js';
-import { observeProcessTarget } from '../../foundation/process-exec/index.js';
+import { observeProcessTarget, subscribeHostSignals } from '../../foundation/process-exec/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
 import type { ClawCommandDeps } from './claw-command-deps.js';
 import { getCapturedCliMotionAccess } from '../motion-cli-guard.js';
@@ -236,8 +236,7 @@ export async function streamCommand(
     return shutdownPromise;
   };
 
-  process.on('SIGINT', () => { void shutdown('sigint'); });
-  process.on('SIGTERM', () => { void shutdown('sigterm'); });
+  subscribeHostSignals(['SIGINT', 'SIGTERM'], (signal) => { void shutdown(signal === 'SIGINT' ? 'sigint' : 'sigterm'); });
 
   // daemon liveness polling — only when initial probe found a live daemon
   if (initialDaemonPid !== null) {
