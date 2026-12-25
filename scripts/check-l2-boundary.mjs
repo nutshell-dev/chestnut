@@ -24,7 +24,19 @@ export const FORBIDDEN_EXTERNAL_MODULES = new Set([
   '@earendil-works/pi-ai',
 ]);
 
-export const FORBIDDEN_PROCESS_MEMBERS = new Set([]);
+export const FORBIDDEN_PROCESS_MEMBERS = new Set([
+  'platform',
+  'on',
+  'once',
+  'off',
+  'addListener',
+  'removeListener',
+  'prependListener',
+  'prependOnceListener',
+  'removeAllListeners',
+]);
+
+const PROCESS_CANDIDATE_RE = /\bprocess\b/i;
 
 function toPosixRelative(repoRoot, fileName) {
   return path.relative(repoRoot, path.resolve(fileName)).split(path.sep).join('/');
@@ -87,16 +99,12 @@ export function collectProcessMemberViolations(sourceFile, relPath, checker, for
   if (!processSymbol) return violations;
   const processType = checker.getTypeOfSymbolAtLocation(processSymbol, sourceFile);
 
+  const processSymbolFqn = processType.symbol ? checker.getFullyQualifiedName(processType.symbol) : undefined;
   const isProcessType = (type, depth = 0) => {
     if (!type || depth > 4) return false;
     if (type === processType) return true;
-    if (type.symbol && processType.symbol
-      && type.symbol !== processType.symbol
-      && checker.getFullyQualifiedName(type.symbol) !== checker.getFullyQualifiedName(processType.symbol)) {
-      if (!type.target) return false;
-    }
-    if (type.symbol && processType.symbol
-      && checker.getFullyQualifiedName(type.symbol) === checker.getFullyQualifiedName(processType.symbol)) {
+    if (type.symbol && processSymbolFqn !== undefined
+      && checker.getFullyQualifiedName(type.symbol) === processSymbolFqn) {
       return true;
     }
     if (type.target) return isProcessType(type.target, depth + 1);
@@ -128,12 +136,14 @@ export function collectProcessMemberViolations(sourceFile, relPath, checker, for
 
   const visit = (node) => {
     if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.name)) {
-      if (isProcessType(checker.getTypeAtLocation(node.expression))) {
+      if (forbiddenMembers.has(node.name.text)
+        && isProcessType(checker.getTypeAtLocation(node.expression))) {
         record(node, node.name.text);
       }
     } else if (ts.isElementAccessExpression(node)
       && node.argumentExpression
-      && ts.isStringLiteral(node.argumentExpression)) {
+      && ts.isStringLiteral(node.argumentExpression)
+      && forbiddenMembers.has(node.argumentExpression.text)) {
       if (isProcessType(checker.getTypeAtLocation(node.expression))) {
         record(node, node.argumentExpression.text);
       }
@@ -161,6 +171,7 @@ export function checkL2Boundary({
   extraFiles,
   forbiddenModules = FORBIDDEN_EXTERNAL_MODULES,
   forbiddenProcessMembers = FORBIDDEN_PROCESS_MEMBERS,
+  onlyExtraFiles = false,
 } = {}) {
   const configPath = path.join(repoRoot, 'tsconfig.json');
   const config = ts.readConfigFile(configPath, ts.sys.readFile);
@@ -178,44 +189,72 @@ export function checkL2Boundary({
     extraMap.set(path.resolve(repoRoot, rel), content);
   }
 
-  const baseHost = ts.createCompilerHost(compilerOptions);
-  const virtualSourceCache = new Map();
-  const host = {
-    ...baseHost,
-    fileExists(fileName) {
-      if (extraMap.has(path.resolve(fileName))) return true;
-      return baseHost.fileExists(fileName);
-    },
-    readFile(fileName) {
-      if (extraMap.has(path.resolve(fileName))) return extraMap.get(path.resolve(fileName));
-      return baseHost.readFile(fileName);
-    },
-    getSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile) {
-      const abs = path.resolve(fileName);
-      if (extraMap.has(abs)) {
-        if (!shouldCreateNewSourceFile && virtualSourceCache.has(abs)) {
-          return virtualSourceCache.get(abs);
-        }
-        const sf = ts.createSourceFile(abs, extraMap.get(abs), languageVersion, true, ts.ScriptKind.TS);
-        virtualSourceCache.set(abs, sf);
-        return sf;
-      }
-      return baseHost.getSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile);
-    },
-  };
-
-  const rootNames = [...new Set([...parsed.fileNames, ...extraMap.keys()])];
-  const program = ts.createProgram({ rootNames, options: compilerOptions, host });
-  const checker = program.getTypeChecker();
+  const processMembersActive = Boolean(forbiddenProcessMembers && forbiddenProcessMembers.size > 0);
+  const targetFiles = onlyExtraFiles
+    ? [...extraMap.keys()]
+    : [...new Set([...parsed.fileNames, ...extraMap.keys()])];
 
   const violations = [];
   let checkedFiles = 0;
-  for (const sourceFile of program.getSourceFiles()) {
-    const rel = toPosixRelative(repoRoot, sourceFile.fileName);
+  const processCandidateFiles = [];
+
+  for (const abs of targetFiles) {
+    const rel = toPosixRelative(repoRoot, abs);
     if (!isCheckedL1OrProductionFile(rel)) continue;
+    const content = extraMap.has(abs) ? extraMap.get(abs) : ts.sys.readFile(abs);
+    if (content === undefined) continue;
     checkedFiles += 1;
+    const sourceFile = ts.createSourceFile(
+      abs,
+      content,
+      compilerOptions.target ?? ts.ScriptTarget.ES2022,
+      true,
+      ts.ScriptKind.TS,
+    );
     violations.push(...collectModuleViolations(sourceFile, rel, forbiddenModules));
-    if (forbiddenProcessMembers && forbiddenProcessMembers.size > 0) {
+    if (processMembersActive && PROCESS_CANDIDATE_RE.test(content)) {
+      processCandidateFiles.push(abs);
+    }
+  }
+
+  if (processMembersActive && processCandidateFiles.length > 0) {
+    const baseHost = ts.createCompilerHost(compilerOptions);
+    const virtualSourceCache = new Map();
+    const host = {
+      ...baseHost,
+      fileExists(fileName) {
+        if (extraMap.has(path.resolve(fileName))) return true;
+        return baseHost.fileExists(fileName);
+      },
+      readFile(fileName) {
+        if (extraMap.has(path.resolve(fileName))) return extraMap.get(path.resolve(fileName));
+        return baseHost.readFile(fileName);
+      },
+      getSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile) {
+        const abs = path.resolve(fileName);
+        if (extraMap.has(abs)) {
+          if (!shouldCreateNewSourceFile && virtualSourceCache.has(abs)) {
+            return virtualSourceCache.get(abs);
+          }
+          const sf = ts.createSourceFile(abs, extraMap.get(abs), languageVersion, true, ts.ScriptKind.TS);
+          virtualSourceCache.set(abs, sf);
+          return sf;
+        }
+        return baseHost.getSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile);
+      },
+    };
+
+    const program = ts.createProgram({
+      rootNames: processCandidateFiles,
+      options: { ...compilerOptions, noResolve: false },
+      host,
+    });
+    const checker = program.getTypeChecker();
+    const candidateSet = new Set(processCandidateFiles);
+
+    for (const sourceFile of program.getSourceFiles()) {
+      if (!candidateSet.has(path.resolve(sourceFile.fileName))) continue;
+      const rel = toPosixRelative(repoRoot, sourceFile.fileName);
       violations.push(...collectProcessMemberViolations(sourceFile, rel, checker, forbiddenProcessMembers));
     }
   }
