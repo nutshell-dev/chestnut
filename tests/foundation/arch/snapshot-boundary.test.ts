@@ -40,9 +40,9 @@ describe('Phase 2400 Step B: Snapshot VersionEngine boundary', () => {
     expect(fs.existsSync(path.join(SNAPSHOT, 'git-errors.ts'))).toBe(false);
     expect(fs.existsSync(path.join(SNAPSHOT, 'git-diagnostics.ts'))).toBe(false);
     const source = fs.readFileSync(path.join(SNAPSHOT, 'snapshot.ts'), 'utf8');
-    expect(source).toContain("path.join(SNAPSHOT_DIR, 'store')");
-    expect(source).toContain("path.join(SNAPSHOT_DIR, 'ignore-patterns.json')");
-    expect(source).toContain("path.join(SNAPSHOT_DIR, 'state.json')");
+    expect(source).toContain("hostPath.join(SNAPSHOT_DIR, 'store')");
+    expect(source).toContain("hostPath.join(SNAPSHOT_DIR, 'ignore-patterns.json')");
+    expect(source).toContain("hostPath.join(SNAPSHOT_DIR, 'state.json')");
     expect(source).toContain("'snapshot/'");
     expect(source).toContain("'snapshot/**'");
     expect(source).not.toMatch(/['"]\.git(?:\/|['"])/);

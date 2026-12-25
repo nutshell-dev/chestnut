@@ -10,8 +10,7 @@
  * PM 不再知 chestnut 拓扑（caller 经 L4 ClawTopology resolveClawDaemonDir 算）。
  */
 
-import * as path from 'path';
-import { isFileNotFound, type AtomicWriteResult, type FileSystem } from '../fs/index.js';
+import { isFileNotFound, type AtomicWriteResult, type FileSystem, hostPath } from '../fs/index.js';
 import type { DaemonDir } from './types.js';
 import type { ProcessManagerAuditSink } from './audit-sink.js';
 import { PROCESS_MANAGER_AUDIT_EVENTS } from './audit-events.js';
@@ -21,7 +20,7 @@ export async function signalCleanStop(
   daemonDir: DaemonDir,
   audit?: ProcessManagerAuditSink,
 ): Promise<AtomicWriteResult> {
-  const flagPath = path.join(daemonDir, 'clean-stop');
+  const flagPath = hostPath.join(daemonDir, 'clean-stop');
   const result = await fs.writeAtomic(flagPath, '');
   audit?.write(PROCESS_MANAGER_AUDIT_EVENTS.CLEAN_STOP_SIGNALED, `daemon_dir=${daemonDir}`);
   return result;
@@ -36,7 +35,7 @@ export async function clearCleanStop(
   daemonDir: DaemonDir,
   audit?: ProcessManagerAuditSink,
 ): Promise<void> {
-  const flagPath = path.join(daemonDir, 'clean-stop');
+  const flagPath = hostPath.join(daemonDir, 'clean-stop');
   await fs.delete(flagPath);
   audit?.write(PROCESS_MANAGER_AUDIT_EVENTS.CLEAN_STOP_CLEARED, `daemon_dir=${daemonDir}`);
 }
@@ -52,7 +51,7 @@ export async function clearCleanStop(
  * （makeDaemonDirFromLocation 恒等），同一路径语义。
  */
 export function hasCleanStopIntent(fs: FileSystem, daemonDir: DaemonDir): boolean {
-  const flagPath = path.join(daemonDir, 'clean-stop');
+  const flagPath = hostPath.join(daemonDir, 'clean-stop');
   return fs.existsSync(flagPath);
 }
 
@@ -66,7 +65,7 @@ export type CleanStopMarkerRead =
  * The production writer is retired in C02; no second intent writer is allowed.
  */
 export function readCleanStopMarker(fs: FileSystem, daemonDir: DaemonDir): CleanStopMarkerRead {
-  const flagPath = path.join(daemonDir, 'clean-stop');
+  const flagPath = hostPath.join(daemonDir, 'clean-stop');
   let content: string;
   try {
     content = fs.readSync(flagPath);

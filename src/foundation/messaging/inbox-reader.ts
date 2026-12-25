@@ -13,11 +13,10 @@
  * File-watching orchestration lives in Runtime (assembly layer).
  */
 
-import * as path from 'path';
 import { formatErr, decodeHexUtf8 } from "../node-utils/index.js";
 import { newShortUuid } from  '../node-utils/index.js';
 import type { FileSystem } from '../fs/index.js';
-import { isFileNotFound } from '../fs/index.js';
+import { isFileNotFound, hostPath } from '../fs/index.js';
 import type { InboxMessage, InboxHandle, InboxInitResult, InboxPeekResult } from '../messaging/types.js';
 import { PRIORITY_VALUES, type Priority } from '../messaging/types.js';
 import { decodeProcessRef, inspectProcessRef } from '../process-exec/index.js';
@@ -279,31 +278,20 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
    * Returns the safe, normalized source path.
    */
   private _validateHandle(handle: InboxHandle): string {
-    const normalized = path.normalize(handle.filePath);
-    const normalizedInflight = path.normalize(this.inflightDir);
+    const normalized = hostPath.normalize(handle.filePath);
+    const normalizedInflight = hostPath.normalize(this.inflightDir);
 
     // Reject any traversal attempt (.. segments).
-    if (
-      normalized === '..' ||
-      normalized.startsWith('..' + path.sep) ||
-      normalized.startsWith('../') ||
-      normalized.endsWith(path.sep + '..') ||
-      normalized.endsWith('/..') ||
-      normalized.includes(path.sep + '..' + path.sep) ||
-      normalized.includes('/../')
-    ) {
+    if (hostPath.splitSegments(normalized).includes('..')) {
       throw new Error(`Path traversal detected in handle: "${handle.filePath}"`);
     }
 
     // Ensure the path is contained within the inflight directory.
-    const inflightPrefix = normalizedInflight.endsWith(path.sep)
-      ? normalizedInflight
-      : normalizedInflight + path.sep;
-    if (!normalized.startsWith(inflightPrefix)) {
+    if (normalized === normalizedInflight || !hostPath.isWithin(normalizedInflight, normalized)) {
       throw new Error(`Path traversal detected in handle: "${handle.filePath}"`);
     }
 
-    if (handle.originalFileName !== path.basename(handle.originalFileName)) {
+    if (handle.originalFileName !== hostPath.basename(handle.originalFileName)) {
       throw new Error(`Invalid originalFileName in handle: "${handle.originalFileName}"`);
     }
     return normalized;
@@ -372,7 +360,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
     for (const entry of entries) {
       if (!entry.name.endsWith('.md')) continue;
 
-      const sourcePath = path.join(this.inflightDir, entry.name);
+      const sourcePath = hostPath.join(this.inflightDir, entry.name);
       const match = entry.name.startsWith('mclaim_') ? null : entry.name.match(CLAIM_RE);
       let originalName = match ? match[3] : entry.name;
       let facts: ReturnType<typeof observeLegacyClaim> | undefined;
@@ -642,9 +630,9 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
         const match = entry.name.match(STAGE_RE);
         if (!match) {
           // 无法可靠解析 staging 文件名 → 移入 failed/ 隔离审计（与旧格式一致）
-          const stagePath = path.join(this.pendingDir, entry.name);
+          const stagePath = hostPath.join(this.pendingDir, entry.name);
           const quarantineName = `${Date.now()}_${newShortUuid()}_quarantine_staging_${entry.name}`;
-          const quarantinePath = path.join(this.failedDir, quarantineName);
+          const quarantinePath = hostPath.join(this.failedDir, quarantineName);
           try {
             await this.fs.move(stagePath, quarantinePath);
           } catch (err) {
@@ -668,7 +656,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
           continue;
         }
         const originalName = match[1];
-        const stagePath = path.join(this.pendingDir, entry.name);
+        const stagePath = hostPath.join(this.pendingDir, entry.name);
         let stageContent: string;
         try {
           stageContent = await this.fs.read(stagePath);
@@ -679,7 +667,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
             stage: 'recover_stage',
             path: stagePath,
             sourcePath: stagePath,
-            targetPath: path.join(this.pendingDir, originalName),
+            targetPath: hostPath.join(this.pendingDir, originalName),
             completedActions: ['stage_existing'],
             error: err,
             rawName: entry.name,
@@ -697,9 +685,9 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
         const match = entry.name.match(OLD_STAGE_RE);
         if (!match) {
           // 无法可靠解析原文件名 → 移入 failed/ 隔离审计
-          const stagePath = path.join(this.pendingDir, entry.name);
+          const stagePath = hostPath.join(this.pendingDir, entry.name);
           const quarantineName = `${Date.now()}_${newShortUuid()}_quarantine_${entry.name}`;
-          const quarantinePath = path.join(this.failedDir, quarantineName);
+          const quarantinePath = hostPath.join(this.failedDir, quarantineName);
           try {
             await this.fs.move(stagePath, quarantinePath);
           } catch (err) {
@@ -723,7 +711,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
           continue;
         }
         const originalName = match[2];  // group 2 = 原文件名（含 .md）
-        const stagePath = path.join(this.pendingDir, entry.name);
+        const stagePath = hostPath.join(this.pendingDir, entry.name);
         let stageContent: string;
         try {
           stageContent = await this.fs.read(stagePath);
@@ -734,7 +722,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
             stage: 'recover_stage',
             path: stagePath,
             sourcePath: stagePath,
-            targetPath: path.join(this.pendingDir, originalName),
+            targetPath: hostPath.join(this.pendingDir, originalName),
             completedActions: ['stage_existing'],
             error: err,
             rawName: entry.name,
@@ -770,8 +758,8 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
     originalName: string,
     stageContent: string,
   ): Promise<'restored' | 'vanished' | 'deduped' | 'dlq'> {
-    const stagePath = path.join(this.pendingDir, stageName);
-    const targetPath = path.join(this.pendingDir, originalName);
+    const stagePath = hostPath.join(this.pendingDir, stageName);
+    const targetPath = hostPath.join(this.pendingDir, originalName);
     const observationStore = new ClaimObservationStore(this.fs, this.pendingDir);
     const identity = { rawName: stageName, originalName };
     const completedActions = ['stage_existing'];
@@ -878,7 +866,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
     }
 
     // target 存在且内容不同 → 双方保留，stage 入 failed/DLQ
-    const dlqPath = path.join(this.failedDir, `${Date.now()}_${newShortUuid()}_${originalName}`);
+    const dlqPath = hostPath.join(this.failedDir, `${Date.now()}_${newShortUuid()}_${originalName}`);
     if (!await moveStage(dlqPath)) return 'vanished';
     emitInboxRestoreConflict(this.audit, { file: originalName, op: 'recover_stage', stageName });
     return 'dlq';
@@ -913,7 +901,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
     for (const entry of files) {
       if (!entry.name.endsWith('.md')) continue;
       if (entry.name.startsWith('.tmp_')) continue;  // phase 1021: defense-in-depth — never drain temp files
-      const filePath = path.join(this.pendingDir, entry.name);
+      const filePath = hostPath.join(this.pendingDir, entry.name);
       try {
         let content: string;
         try {
@@ -1009,7 +997,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
       for (const entry of entries) {
         if (!entry.name.endsWith('.md')) continue;
         if (entry.name.startsWith('.tmp_')) continue;  // phase 1021: defense-in-depth — never read temp files
-        const message = decodeInbox(await this.fs.read(path.join(dir, entry.name)));
+        const message = decodeInbox(await this.fs.read(hostPath.join(dir, entry.name)));
         if (
           message.type === filter.type &&
           message.from === filter.from &&
@@ -1042,7 +1030,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
   private async _applyPendingIssues(issues: PendingViewIssue[]): Promise<void> {
     for (const issue of issues) {
       if (issue.kind === 'duplicate') {
-        const fileName = path.basename(issue.filePath);
+        const fileName = hostPath.basename(issue.filePath);
         emitInboxDeduped(this.audit, {
           file: fileName,
           shortTaskId: issue.shortTaskId,
@@ -1059,7 +1047,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
           }
         }
       } else if (issue.kind === 'malformed') {
-        const fileName = path.basename(issue.filePath);
+        const fileName = hostPath.basename(issue.filePath);
         const reason = formatErr(issue.error);
         emitInboxFailed(this.audit, {
           file: fileName,
@@ -1076,7 +1064,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
         }
       } else {
         // Phase 992: InboxReadError (transient read fault) stays in pending for retry.
-        const fileName = path.basename(issue.filePath);
+        const fileName = hostPath.basename(issue.filePath);
         emitInboxFailed(this.audit, {
           file: fileName,
           errorCode: classifyErrno(issue.error.causeErr),
@@ -1131,7 +1119,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
         transientErrors: 0,
         permanentErrors: 0,
         stage: 'claim',
-        entry: err instanceof InboxMoveFailed ? path.basename(err.filePath) : undefined,
+        entry: err instanceof InboxMoveFailed ? hostPath.basename(err.filePath) : undefined,
         error: err,
       };
     }
@@ -1141,7 +1129,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
     const quarantineFailures: { file: string; error: unknown }[] = [];
     for (const issue of view.issues) {
       if (issue.kind !== 'duplicate') continue;
-      const fileName = path.basename(issue.filePath);
+      const fileName = hostPath.basename(issue.filePath);
       try {
         await this.markDone(issue.filePath);
         emitInboxDeduped(this.audit, {
@@ -1186,7 +1174,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
         transientErrors: 0,
         permanentErrors: 0,
         stage: 'claim',
-        entry: err instanceof InboxMoveFailed ? path.basename(err.filePath) : undefined,
+        entry: err instanceof InboxMoveFailed ? hostPath.basename(err.filePath) : undefined,
         error: err,
       };
     }
@@ -1196,7 +1184,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
 
     const batchScope = createBatchClaimCaptureScope();
     for (const entry of entries) {
-      const fileName = path.basename(entry.filePath);
+      const fileName = hostPath.basename(entry.filePath);
       let prepared: Awaited<ReturnType<typeof prepareClaimRecord>>;
       try {
         prepared = await prepareClaimRecord(this.fs, this.inflightDir, 'inbox', fileName, batchScope);
@@ -1213,7 +1201,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
           error,
         };
       }
-      const inflightPath = path.join(this.inflightDir, prepared.claimName);
+      const inflightPath = hostPath.join(this.inflightDir, prepared.claimName);
       try {
         await this.fs.move(entry.filePath, inflightPath);
       } catch (err) {
@@ -1266,7 +1254,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
     const sourcePath = this._validateHandle(handle);
     const fileName = handle.originalFileName;
     const uuid8 = newShortUuid();
-    const targetPath = path.join(this.doneDir, `${Date.now()}_${uuid8}_${fileName}`);
+    const targetPath = hostPath.join(this.doneDir, `${Date.now()}_${uuid8}_${fileName}`);
     try {
       await this.fs.move(sourcePath, targetPath);
     } catch (err) {
@@ -1295,7 +1283,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
     const sourcePath = this._validateHandle(handle);
     const fileName = handle.originalFileName;
     const uuid8 = newShortUuid();
-    const targetPath = path.join(this.misroutedDir, `${Date.now()}_${uuid8}_${fileName}`);
+    const targetPath = hostPath.join(this.misroutedDir, `${Date.now()}_${uuid8}_${fileName}`);
     try {
       await this.fs.move(sourcePath, targetPath);
     } catch (err) {
@@ -1390,8 +1378,8 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
    * 由后续 drain 的既有错误处置暴露。
    */
   private async _markRedelivery(sourcePath: string, originalName: string): Promise<void> {
-    const observationStore = new ClaimObservationStore(this.fs, path.dirname(sourcePath));
-    const identity = { rawName: path.basename(sourcePath), originalName };
+    const observationStore = new ClaimObservationStore(this.fs, hostPath.dirname(sourcePath));
+    const identity = { rawName: hostPath.basename(sourcePath), originalName };
     let raw: string;
     try {
       raw = await this.fs.read(sourcePath);
@@ -1455,10 +1443,10 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
     // phase 1021: `.staging` suffix — must NOT end with `.md`, or a crash between
     // the target claim and the stage cleanup would leave a drainable duplicate.
     const stageName = `.tmp_${newShortUuid()}_${originalName}.staging`;
-    const stagePath = path.join(this.pendingDir, stageName);
-    const targetPath = path.join(this.pendingDir, originalName);
-    const observationStore = new ClaimObservationStore(this.fs, path.dirname(sourcePath));
-    const identity = { rawName: path.basename(sourcePath), originalName };
+    const stagePath = hostPath.join(this.pendingDir, stageName);
+    const targetPath = hostPath.join(this.pendingDir, originalName);
+    const observationStore = new ClaimObservationStore(this.fs, hostPath.dirname(sourcePath));
+    const identity = { rawName: hostPath.basename(sourcePath), originalName };
     const completedActions: string[] = [];
     const fail = async (
       operation: 'restore' | 'read' | 'move' | 'delete',
@@ -1545,7 +1533,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
     if (stageContent === null) return 'vanished';
     if (stageContent === targetContent) {
       // same content → archive the stage copy to done/, keep the pending target
-      const archivePath = path.join(this.doneDir, `${Date.now()}_${newShortUuid()}_${originalName}`);
+      const archivePath = hostPath.join(this.doneDir, `${Date.now()}_${newShortUuid()}_${originalName}`);
       try {
         await this.fs.move(stagePath, archivePath);
       } catch (err) {
@@ -1557,7 +1545,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
       return 'deduped';
     }
     // different content → keep both: stage copy goes to failed/ DLQ
-    const dlqPath = path.join(this.failedDir, `${Date.now()}_${newShortUuid()}_${originalName}`);
+    const dlqPath = hostPath.join(this.failedDir, `${Date.now()}_${newShortUuid()}_${originalName}`);
     try {
       await this.fs.move(stagePath, dlqPath);
     } catch (err) {
@@ -1571,9 +1559,9 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
 
   /** Move processed file to done/ (legacy helper; ack() preferred) */
   async markDone(filePath: string): Promise<void> {
-    const fileName = path.basename(filePath);
+    const fileName = hostPath.basename(filePath);
     const uuid8 = newShortUuid();
-    const targetPath = path.join(this.doneDir, `${Date.now()}_${uuid8}_${fileName}`);
+    const targetPath = hostPath.join(this.doneDir, `${Date.now()}_${uuid8}_${fileName}`);
     try {
       await this.fs.move(filePath, targetPath);
     } catch (err) {
@@ -1631,7 +1619,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
     const results: InboxMessageMeta[] = [];
     for (const entry of entries) {
       if (!entry.name.endsWith('.md')) continue;
-      const filePath = path.join(this.pendingDir, entry.name);
+      const filePath = hostPath.join(this.pendingDir, entry.name);
       let result: ReturnType<typeof InboxWriter.readMeta>;
       try {
         result = InboxWriter.readMeta(this.fs, filePath);
@@ -1686,7 +1674,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
     const failures: { messageId?: string; error: string }[] = [];
     for (const entry of entries) {
       if (!entry.name.endsWith('.md')) continue;
-      const filePath = path.join(this.pendingDir, entry.name);
+      const filePath = hostPath.join(this.pendingDir, entry.name);
       const meta = InboxWriter.readMeta(this.fs, filePath);
       if (!meta.ok) {
         if (meta.error.kind === 'not_found') continue;  // race：已被消费，非 failure
@@ -1810,7 +1798,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
 
     for (const entry of entries) {
       if (!entry.name.endsWith('.md')) continue;
-      const filePath = path.join(dir, entry.name);
+      const filePath = hostPath.join(dir, entry.name);
 
       if (mtimeCutoff !== undefined) {
         try {
@@ -1839,9 +1827,9 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
 
   /** Move failed file to failed/ (legacy helper) */
   async markFailed(filePath: string): Promise<void> {
-    const fileName = path.basename(filePath);
+    const fileName = hostPath.basename(filePath);
     const uuid8 = newShortUuid();
-    const targetPath = path.join(this.failedDir, `${Date.now()}_${uuid8}_${fileName}`);
+    const targetPath = hostPath.join(this.failedDir, `${Date.now()}_${uuid8}_${fileName}`);
     try {
       await this.fs.move(filePath, targetPath);
     } catch (err) {

@@ -4,7 +4,7 @@
  * Ensures consistent message format and file naming
  */
 
-import * as path from 'path';
+import { hostPath } from '../fs/index.js';
 import { formatErr, newUuid, utf8ByteLength } from "../node-utils/index.js";
 import type { FileSystem } from '../fs/index.js';
 import type { OutboxMessage } from '../messaging/types.js';
@@ -44,7 +44,7 @@ export class OutboxWriter {
     audit: MessagingAuditSink,
     limits: MessagingWriterLimits,
   ): OutboxWriter {
-    return new OutboxWriter(clawId, path.join(clawRoot, OUTBOX_PENDING_DIR), fs, audit, limits);
+    return new OutboxWriter(clawId, hostPath.join(clawRoot, OUTBOX_PENDING_DIR), fs, audit, limits);
   }
 
   private constructor(
@@ -99,7 +99,7 @@ export class OutboxWriter {
       const timestamp = Date.now();
       const typeSlug = options.type.toLowerCase();
       const filename = `${timestamp}_${typeSlug}_${messageUuid}.md`;
-      const filePath = path.join(this.outboxDir, filename);
+      const filePath = hostPath.join(this.outboxDir, filename);
 
       // Ensure directory exists
       await this.fs.ensureDir(this.outboxDir);

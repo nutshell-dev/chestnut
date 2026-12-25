@@ -10,8 +10,7 @@
  * conflict. L1 checkpoints and evidence stay opaque; this owner only stores
  * their raw values and never reinterprets them.
  */
-import * as path from 'node:path';
-import { isFileNotFound, type FileEntry, type FileSystem } from '../fs/index.js';
+import { isFileNotFound, type FileEntry, type FileSystem, hostPath } from '../fs/index.js';
 import { newUuid, sha256Hex } from '../node-utils/index.js';
 import {
   isLifecycleEffectKind,
@@ -577,11 +576,11 @@ export function validateOperationRecord(record: unknown): string | undefined {
 
 export function getOperationRequestDir(opsDir: string, requestId: string): string {
   assertSegment(requestId, 'requestId');
-  return path.join(opsDir, REQUESTS_DIR_NAME, requestId);
+  return hostPath.join(opsDir, REQUESTS_DIR_NAME, requestId);
 }
 
 export function getOperationRequestPath(opsDir: string, requestId: string): string {
-  return path.join(getOperationRequestDir(opsDir, requestId), REQUEST_FILE);
+  return hostPath.join(getOperationRequestDir(opsDir, requestId), REQUEST_FILE);
 }
 
 export function getOperationTargetDir(
@@ -589,20 +588,20 @@ export function getOperationTargetDir(
 ): string {
   assertSegment(targetId, 'targetId');
   assertSegment(attemptId, 'attemptId');
-  return path.join(getOperationRequestDir(opsDir, requestId), TARGETS_DIR_NAME, targetId, attemptId);
+  return hostPath.join(getOperationRequestDir(opsDir, requestId), TARGETS_DIR_NAME, targetId, attemptId);
 }
 
 export function getOperationTargetPath(
   opsDir: string, requestId: string, targetId: string, attemptId: string,
 ): string {
-  return path.join(getOperationTargetDir(opsDir, requestId, targetId, attemptId), TARGET_FILE);
+  return hostPath.join(getOperationTargetDir(opsDir, requestId, targetId, attemptId), TARGET_FILE);
 }
 
 export function getOperationStepPath(
   opsDir: string, requestId: string, targetId: string, attemptId: string, seq: number,
 ): string {
   if (!Number.isSafeInteger(seq) || seq < 1) throw new Error(`Invalid operation step seq: ${seq}`);
-  return path.join(
+  return hostPath.join(
     getOperationTargetDir(opsDir, requestId, targetId, attemptId),
     STEPS_DIR_NAME,
     `${seq}.json`,
@@ -610,66 +609,66 @@ export function getOperationStepPath(
 }
 
 export function getOperationFinalPath(opsDir: string, requestId: string): string {
-  return path.join(getOperationRequestDir(opsDir, requestId), FINAL_FILE);
+  return hostPath.join(getOperationRequestDir(opsDir, requestId), FINAL_FILE);
 }
 
 export function getOperationProposalPath(opsDir: string, requestId: string): string {
-  return path.join(getOperationRequestDir(opsDir, requestId), PROPOSAL_FILE);
+  return hostPath.join(getOperationRequestDir(opsDir, requestId), PROPOSAL_FILE);
 }
 
 export function getOperationIntentCommitPath(opsDir: string, requestId: string): string {
-  return path.join(getOperationRequestDir(opsDir, requestId), INTENT_COMMIT_FILE);
+  return hostPath.join(getOperationRequestDir(opsDir, requestId), INTENT_COMMIT_FILE);
 }
 
 export function getOperationEffectDir(
   opsDir: string, requestId: string, effectId: string,
 ): string {
   assertSegment(effectId, 'effectId');
-  return path.join(getOperationRequestDir(opsDir, requestId), EFFECTS_DIR_NAME, effectId);
+  return hostPath.join(getOperationRequestDir(opsDir, requestId), EFFECTS_DIR_NAME, effectId);
 }
 
 export function getOperationEffectPreparedPath(
   opsDir: string, requestId: string, effectId: string,
 ): string {
-  return path.join(getOperationEffectDir(opsDir, requestId, effectId), PREPARED_FILE);
+  return hostPath.join(getOperationEffectDir(opsDir, requestId, effectId), PREPARED_FILE);
 }
 
 export function getOperationEffectResultPath(
   opsDir: string, requestId: string, effectId: string,
 ): string {
-  return path.join(getOperationEffectDir(opsDir, requestId, effectId), EFFECT_RESULT_FILE);
+  return hostPath.join(getOperationEffectDir(opsDir, requestId, effectId), EFFECT_RESULT_FILE);
 }
 
 export function getOperationActionResultPath(opsDir: string, requestId: string): string {
-  return path.join(getOperationRequestDir(opsDir, requestId), ACTION_RESULT_FILE);
+  return hostPath.join(getOperationRequestDir(opsDir, requestId), ACTION_RESULT_FILE);
 }
 
 export function getOperationStagingDir(opsDir: string): string {
-  return path.join(opsDir, STAGING_DIR_NAME);
+  return hostPath.join(opsDir, STAGING_DIR_NAME);
 }
 
 export function getOperationClaimsDir(opsDir: string): string {
-  return path.join(opsDir, CLAIMS_DIR_NAME);
+  return hostPath.join(opsDir, CLAIMS_DIR_NAME);
 }
 
 export function getOperationClaimPath(opsDir: string, sequence: number): string {
   if (!Number.isSafeInteger(sequence) || sequence < 1) throw new Error(`Invalid claim sequence: ${sequence}`);
-  return path.join(getOperationClaimsDir(opsDir), `${sequence}.json`);
+  return hostPath.join(getOperationClaimsDir(opsDir), `${sequence}.json`);
 }
 
 export function getOperationCompletionPath(opsDir: string, sequence: number): string {
   if (!Number.isSafeInteger(sequence) || sequence < 1) throw new Error(`Invalid completion sequence: ${sequence}`);
-  return path.join(opsDir, COMPLETIONS_DIR_NAME, `${sequence}.json`);
+  return hostPath.join(opsDir, COMPLETIONS_DIR_NAME, `${sequence}.json`);
 }
 
 export function getOperationTakeoverDir(opsDir: string, sequence: number): string {
   if (!Number.isSafeInteger(sequence) || sequence < 1) throw new Error(`Invalid takeover sequence: ${sequence}`);
-  return path.join(opsDir, TAKEOVERS_DIR_NAME, String(sequence));
+  return hostPath.join(opsDir, TAKEOVERS_DIR_NAME, String(sequence));
 }
 
 export function getOperationTakeoverPath(opsDir: string, sequence: number, epoch: number): string {
   if (!Number.isSafeInteger(epoch) || epoch < 1) throw new Error(`Invalid takeover epoch: ${epoch}`);
-  return path.join(getOperationTakeoverDir(opsDir, sequence), `${epoch}.json`);
+  return hostPath.join(getOperationTakeoverDir(opsDir, sequence), `${epoch}.json`);
 }
 
 export function publishOperationRecord(
@@ -690,7 +689,7 @@ export function publishOperationRecord(
     return { kind: 'blocked', stage: 'prepare', visible: false, cause: error };
   }
   const stagingDir = getOperationStagingDir(opsDir);
-  const stagingPath = path.join(stagingDir, `${newUuid()}.json`);
+  const stagingPath = hostPath.join(stagingDir, `${newUuid()}.json`);
   try {
     fs.ensureDirSync(stagingDir);
     fs.writeExclusiveSync(stagingPath, content);
@@ -725,7 +724,7 @@ export function publishOperationRecord(
   }
 
   try {
-    fs.syncSync(path.dirname(recordPath));
+    fs.syncSync(hostPath.dirname(recordPath));
   } catch (syncError) {
     // silent: the committed-but-not-durable fact is returned with the sync stage.
     removeStaging(fs, stagingPath);
@@ -922,7 +921,7 @@ export function confirmOperationRecordDurable(
     };
   }
   try {
-    fs.syncSync(path.dirname(recordPath));
+    fs.syncSync(hostPath.dirname(recordPath));
   } catch (error) {
     // silent: a visible record whose parent sync fails stays durability-unknown.
     return { kind: 'blocked', stage: 'sync', visible: true, cause: error };
@@ -1016,7 +1015,7 @@ function readAttempt(
       cause: 'target resource does not match the request resource',
     };
   }
-  const stepsDir = path.join(getOperationTargetDir(opsDir, requestId, targetId, attemptId), STEPS_DIR_NAME);
+  const stepsDir = hostPath.join(getOperationTargetDir(opsDir, requestId, targetId, attemptId), STEPS_DIR_NAME);
   const entriesRead = listEntriesRead(fs, stepsDir);
   if (entriesRead.kind === 'malformed') {
     return { kind: 'malformed', record: entriesRead.record, cause: entriesRead.cause };
@@ -1026,7 +1025,7 @@ function readAttempt(
   if (unexpected !== undefined) {
     return {
       kind: 'malformed',
-      record: path.join(stepsDir, unexpected.name),
+      record: hostPath.join(stepsDir, unexpected.name),
       cause: 'unexpected step directory entry',
     };
   }
@@ -1034,7 +1033,7 @@ function readAttempt(
   const ordered = [...entries]
     .sort((left, right) => Number(left.name.split('.')[0]) - Number(right.name.split('.')[0]));
   for (const [index, entry] of ordered.entries()) {
-    const stepPath = path.join(stepsDir, entry.name);
+    const stepPath = hostPath.join(stepsDir, entry.name);
     const stepRead = readOperationRecord(fs, stepPath);
     if (stepRead.kind !== 'ok' || stepRead.record.kind !== 'step') {
       return malformedRead(stepRead, stepPath, 'step');
@@ -1091,7 +1090,7 @@ export function readOperationRecovery(
     };
   }
   const request = requestRead.record;
-  const targetsDir = path.join(getOperationRequestDir(opsDir, requestId), TARGETS_DIR_NAME);
+  const targetsDir = hostPath.join(getOperationRequestDir(opsDir, requestId), TARGETS_DIR_NAME);
   const targetEntries = listEntriesRead(fs, targetsDir);
   if (targetEntries.kind === 'malformed') {
     return { kind: 'malformed', record: targetEntries.record, cause: targetEntries.cause };
@@ -1102,7 +1101,7 @@ export function readOperationRecovery(
       if (!entry.isDirectory) {
         return {
           kind: 'malformed',
-          record: path.join(targetsDir, entry.name),
+          record: hostPath.join(targetsDir, entry.name),
           cause: 'unexpected targets directory entry',
         };
       }
@@ -1112,7 +1111,7 @@ export function readOperationRecovery(
 
   const targets: OperationTargetRecovery[] = [];
   for (const targetId of [...targetIds].sort()) {
-    const targetDir = path.join(targetsDir, targetId);
+    const targetDir = hostPath.join(targetsDir, targetId);
     const attemptEntries = listEntriesRead(fs, targetDir);
     if (attemptEntries.kind === 'malformed') {
       return { kind: 'malformed', record: attemptEntries.record, cause: attemptEntries.cause };
@@ -1123,7 +1122,7 @@ export function readOperationRecovery(
         if (!entry.isDirectory) {
           return {
             kind: 'malformed',
-            record: path.join(targetDir, entry.name),
+            record: hostPath.join(targetDir, entry.name),
             cause: 'unexpected target directory entry',
           };
         }

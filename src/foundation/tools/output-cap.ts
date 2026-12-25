@@ -4,7 +4,7 @@
  * mistaken for complete raw output; raw overflow is persisted before preview.
  */
 
-import * as nodePath from 'node:path';
+import { hostPath } from '../fs/index.js';
 import { formatErr, newShortUuid, truncateUtf8Prefix, utf8ByteLength } from '../node-utils/index.js';
 import type { ToolResult, ToolResultArtifact } from '../tool-protocol/index.js';
 import type { FileSystem } from '../fs/index.js';
@@ -171,8 +171,8 @@ export async function enforceToolResultBounds(
   const writeSide = resolveToolOutputWriteSide(ctx);
   const fileName = `${newShortUuid()}.md`;
   const writePath = `${TOOL_OUTPUT_ARTIFACT_ROOT}/${bounds.artifactKind}/${fileName}`;
-  const absolutePath = nodePath.join(writeSide.baseDir, writePath);
-  const displayPath = nodePath.relative(writeSide.workspaceDir, absolutePath);
+  const absolutePath = hostPath.join(writeSide.baseDir, writePath);
+  const displayPath = hostPath.relative(writeSide.workspaceDir, absolutePath);
 
   let written: Awaited<ReturnType<typeof writeSide.fs.writeAtomic>>;
   try {

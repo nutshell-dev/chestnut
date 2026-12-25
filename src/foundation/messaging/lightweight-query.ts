@@ -6,7 +6,7 @@
  * @phase 746
  */
 
-import * as path from 'path';
+import { hostPath } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { formatErr } from '../node-utils/index.js';
 import { INBOX_PENDING_DIR, OUTBOX_PENDING_DIR } from './dirs.js';
@@ -22,7 +22,7 @@ type Result<T> = { ok: true; value: T } | { ok: false; error: string };
  * Standalone equivalent of InboxReader.peekPendingCount().
  */
 export function peekPendingCount(fs: FileSystem, clawDir: string): Result<number> {
-  const dir = path.join(clawDir, INBOX_PENDING_DIR);
+  const dir = hostPath.join(clawDir, INBOX_PENDING_DIR);
   try {
     if (!fs.existsSync(dir)) return { ok: true, value: 0 };
     return { ok: true, value: fs.listSync(dir, { includeDirs: false })
@@ -37,7 +37,7 @@ export function peekPendingCount(fs: FileSystem, clawDir: string): Result<number
  * For callers that need to inspect pending filename patterns.
  */
 export function peekPendingFilenames(fs: FileSystem, clawDir: string): Result<string[]> {
-  const dir = path.join(clawDir, INBOX_PENDING_DIR);
+  const dir = hostPath.join(clawDir, INBOX_PENDING_DIR);
   try {
     if (!fs.existsSync(dir)) return { ok: true, value: [] };
     return { ok: true, value: fs.listSync(dir, { includeDirs: false })
@@ -57,7 +57,7 @@ export function peekPendingFilenames(fs: FileSystem, clawDir: string): Result<st
  * actually empty pending outbox.
  */
 export function listOutboxPendingSync(fs: FileSystem, clawDir: string): Result<string[]> {
-  const dir = path.join(clawDir, OUTBOX_PENDING_DIR);
+  const dir = hostPath.join(clawDir, OUTBOX_PENDING_DIR);
   if (!fs.existsSync(dir)) return { ok: true, value: [] };
   try {
     return { ok: true, value: fs.listSync(dir, { includeDirs: false })

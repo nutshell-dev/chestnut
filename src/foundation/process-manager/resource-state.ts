@@ -9,8 +9,7 @@
  * legacy instance can be upgraded only with explicit gone evidence for its old
  * writers.
  */
-import * as path from 'node:path';
-import { isFileNotFound, type FileSystem } from '../fs/index.js';
+import { isFileNotFound, type FileSystem, hostPath } from '../fs/index.js';
 import { newUuid } from '../node-utils/index.js';
 import { getProcessStatusDir, getResourceStatePath, RESOURCE_STATE_FILE } from './paths.js';
 
@@ -195,7 +194,7 @@ function readyFromExisting(
 ): EnsureResourceResult {
   const resourcePath = getResourceStatePath(daemonDir);
   try {
-    fs.syncSync(path.dirname(resourcePath));
+    fs.syncSync(hostPath.dirname(resourcePath));
   } catch (error) {
     // silent: a visible resource record stays durability-unknown until confirmed.
     return blocked(`resource-not-durable:${resourcePath}`, error);
@@ -259,7 +258,7 @@ export function ensureResourceState(
     return blocked(`resource-write:${resourcePath}`, error);
   }
   try {
-    fs.syncSync(path.dirname(resourcePath));
+    fs.syncSync(hostPath.dirname(resourcePath));
   } catch (error) {
     // silent: the visible resource record remains durability-unknown.
     return blocked(`resource-not-durable:${resourcePath}`, error);

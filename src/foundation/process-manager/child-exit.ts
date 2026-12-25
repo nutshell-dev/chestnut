@@ -7,8 +7,7 @@
  * authority. The fact is evidence only: retirement still requires the technical
  * gone observation by the owner that holds the lifecycle transaction.
  */
-import * as path from 'node:path';
-import { isFileNotFound } from '../fs/index.js';
+import { isFileNotFound, hostPath } from '../fs/index.js';
 import type { ProcessRef } from '../process-exec/index.js';
 import { childIdentityDigest } from './child-admission.js';
 import { getExitsDir } from './paths.js';
@@ -54,13 +53,13 @@ export type ChildExitRead =
   | { readonly kind: 'malformed'; readonly path: string; readonly cause: unknown };
 
 export function getGenerationExitsDir(daemonDir: DaemonDir, generationId: string): string {
-  return path.join(getExitsDir(daemonDir), generationId);
+  return hostPath.join(getExitsDir(daemonDir), generationId);
 }
 
 export function getChildExitPath(
   daemonDir: DaemonDir, generationId: string, identityDigest: string,
 ): string {
-  return path.join(getGenerationExitsDir(daemonDir, generationId), `${identityDigest}.json`);
+  return hostPath.join(getGenerationExitsDir(daemonDir, generationId), `${identityDigest}.json`);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -128,7 +127,7 @@ export async function publishChildExit(
     const existing = decodeExit(existingContent.content);
     if (existing !== undefined && sameFact(existing, fact, fact.generationId)) {
       try {
-        ctx.fs.syncSync(path.dirname(exitPath));
+        ctx.fs.syncSync(hostPath.dirname(exitPath));
       } catch (error) {
         // silent: a visible exit whose directory sync fails stays unconfirmed.
         return {
@@ -157,7 +156,7 @@ export async function publishChildExit(
   }
 
   try {
-    ctx.fs.ensureDirSync(path.dirname(exitPath));
+    ctx.fs.ensureDirSync(hostPath.dirname(exitPath));
     ctx.fs.writeExclusiveSync(exitPath, JSON.stringify(record, null, 2));
   } catch (error) {
     // silent: the write failure is delivered as a typed blocked outcome.
@@ -168,7 +167,7 @@ export async function publishChildExit(
     };
   }
   try {
-    ctx.fs.syncSync(path.dirname(exitPath));
+    ctx.fs.syncSync(hostPath.dirname(exitPath));
   } catch (error) {
     // silent: a visible exit whose directory sync fails is never reported published.
     return {
@@ -216,9 +215,9 @@ export function readChildExits(
   const facts: ChildExitRecord[] = [];
   for (const entry of entries) {
     if (!entry.isFile || !EXIT_FILE_PATTERN.test(entry.name)) {
-      return { kind: 'malformed', path: path.join(dir, entry.name), cause: 'unexpected_exit_entry' };
+      return { kind: 'malformed', path: hostPath.join(dir, entry.name), cause: 'unexpected_exit_entry' };
     }
-    const filePath = path.join(dir, entry.name);
+    const filePath = hostPath.join(dir, entry.name);
     const content = readContent(ctx, filePath);
     if (content.kind !== 'ok') {
       return {

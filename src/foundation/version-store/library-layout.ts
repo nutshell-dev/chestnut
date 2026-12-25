@@ -1,4 +1,4 @@
-import * as path from 'path';
+import { hostPath } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { VersionStoreError, type LibraryInspectionOptions } from './version-types.js';
 
@@ -15,7 +15,7 @@ function invalid(message: string, evidence: string[]): VersionStoreError {
 }
 
 export function assertLibraryAddress(ownerRoot: string, libraryId: string): void {
-  if (!path.isAbsolute(ownerRoot)) throw invalid(`ownerRoot must be absolute: ${ownerRoot}`, [ownerRoot]);
+  if (!hostPath.isAbsolute(ownerRoot)) throw invalid(`ownerRoot must be absolute: ${ownerRoot}`, [ownerRoot]);
   if (typeof libraryId !== 'string' || !LIBRARY_ID_PATTERN.test(libraryId)) {
     throw invalid(`libraryId must match ${LIBRARY_ID_PATTERN.source}: ${JSON.stringify(libraryId)}`, [String(libraryId)]);
   }
@@ -33,12 +33,12 @@ export interface ResolvedLibrary {
 
 export function resolveLibrary(address: LibraryInspectionOptions): ResolvedLibrary {
   assertLibraryAddress(address.ownerRoot, address.libraryId);
-  const libraryDir = path.join(address.ownerRoot, VERSION_STORE_DIR, address.libraryId);
+  const libraryDir = hostPath.join(address.ownerRoot, VERSION_STORE_DIR, address.libraryId);
   return {
     libraryDir,
     repositoryDir: libraryDir,
-    storeDir: path.join(libraryDir, LIBRARY_STORE_DIR),
-    workspaceParent: path.join(libraryDir, LIBRARY_WORKSPACES_DIR),
+    storeDir: hostPath.join(libraryDir, LIBRARY_STORE_DIR),
+    workspaceParent: hostPath.join(libraryDir, LIBRARY_WORKSPACES_DIR),
     fs: address.fsFactory(libraryDir),
   };
 }

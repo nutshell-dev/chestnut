@@ -15,7 +15,7 @@ describe('ProcessManager STOP_INTENTS_DIR_NAME deep surface', () => {
     expect(generationSource).not.toMatch(/export\s+const\s+STOP_INTENTS_DIR_NAME\b/);
     expect(generationSource).toMatch(/(?:^|\n)const\s+STOP_INTENTS_DIR_NAME\s*=\s*'stop-intents';/);
     expect(generationSource).toMatch(
-      /path\.join\(getProcessDir\(daemonDir\),\s*STOP_INTENTS_DIR_NAME\)/,
+      /hostPath\.join\(getProcessDir\(daemonDir\),\s*STOP_INTENTS_DIR_NAME\)/,
     );
     expect(barrelSource).not.toMatch(/\bSTOP_INTENTS_DIR_NAME\b/);
   });

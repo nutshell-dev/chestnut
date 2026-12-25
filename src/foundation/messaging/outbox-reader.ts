@@ -10,10 +10,9 @@
  * phase 42 NEW（前置：outbox-summary 重构、消除 MLP-3 违反）。
  */
 
-import * as path from 'path';
 import { formatErr, decodeHexUtf8 } from '../node-utils/index.js';
 import type { FileSystem } from '../fs/index.js';
-import { isFileNotFound } from '../fs/index.js';
+import { isFileNotFound, hostPath } from '../fs/index.js';
 import { decodeProcessRef, inspectProcessRef } from '../process-exec/index.js';
 import type { MessagingAuditSink } from './audit-sink.js';
 import {
@@ -138,7 +137,7 @@ export class OutboxReader {
     const progress: RecoveryProgress = { recovered: 0 };
     try {
       for (const dir of [OUTBOX_PENDING_DIR, OUTBOX_PROCESSING_DIR, OUTBOX_DONE_DIR]) {
-        const fullPath = path.join(this.clawRoot, dir);
+        const fullPath = hostPath.join(this.clawRoot, dir);
         try {
           await this.fs.ensureDir(fullPath);
         } catch (error) {
@@ -182,9 +181,9 @@ export class OutboxReader {
     clawDir: string,
     progress: RecoveryProgress,
   ): Promise<void> {
-    const processingDir = path.join(clawDir, OUTBOX_PROCESSING_DIR);
-    const pendingDir = path.join(clawDir, OUTBOX_PENDING_DIR);
-    const doneDir = path.join(clawDir, OUTBOX_DONE_DIR);
+    const processingDir = hostPath.join(clawDir, OUTBOX_PROCESSING_DIR);
+    const pendingDir = hostPath.join(clawDir, OUTBOX_PENDING_DIR);
+    const doneDir = hostPath.join(clawDir, OUTBOX_DONE_DIR);
 
     let observationStore: ClaimObservationStore | undefined;
     const getObservationStore = (): ClaimObservationStore => {
@@ -258,7 +257,7 @@ export class OutboxReader {
             ...(error.raw !== undefined && { raw: error.raw }),
             issue: error.issue,
           };
-          const recoveryPath = error.recordPath ?? path.join(processingDir, entry.name);
+          const recoveryPath = error.recordPath ?? hostPath.join(processingDir, entry.name);
           const recoveryError = error.cause ?? error;
           if (error.issue.kind === 'io') {
             await recordRecoveryIo(getObservationStore(), this.audit, {
@@ -280,7 +279,7 @@ export class OutboxReader {
         originalName = loaded.descriptor.originalName;
         claim = { recordPath: loaded.recordPath, raw: loaded.raw };
       }
-      const sourcePath = path.join(processingDir, entry.name);
+      const sourcePath = hostPath.join(processingDir, entry.name);
       let mtime: number;
       try {
         const stat = await this.fs.stat(sourcePath);
@@ -436,8 +435,8 @@ export class OutboxReader {
 
       if (decision.kind !== 'reclaim') continue;
 
-      const targetPath = path.join(pendingDir, originalName);
-      const failedDir = path.join(clawDir, OUTBOX_FAILED_DIR);
+      const targetPath = hostPath.join(pendingDir, originalName);
+      const failedDir = hostPath.join(clawDir, OUTBOX_FAILED_DIR);
 
       // Phase 1908 Step G（RACE-OUTBOX-RECONCILE-TARGET）：回收永远不覆盖已有
       // pending —— 禁止 exists 快照后裸 rename（同根 rename 会替换目标）。照
@@ -448,7 +447,7 @@ export class OutboxReader {
       //   Stage 3 — 目标存在 → 比完整内容：同 → staging 归档 done/（去重）；
       //             异 → staging 进 failed/ DLQ（冲突，双保留）。
       const stageName = `.tmp_${newShortUuid()}_${originalName}.staging`;
-      const stagePath = path.join(pendingDir, stageName);
+      const stagePath = hostPath.join(pendingDir, stageName);
       const completedActions: string[] = [];
       try {
         await this.fs.move(sourcePath, stagePath);
@@ -663,7 +662,7 @@ export class OutboxReader {
       if (stageContent === targetContent) {
         // 同内容 → 已被其他 consumer 重投递；归档 staging 副本（去重）
         try {
-          await this.fs.move(stagePath, path.join(doneDir, entry.name));
+          await this.fs.move(stagePath, hostPath.join(doneDir, entry.name));
         } catch (err) {
           if (isFileNotFound(err)) continue;
           emitOutboxClaimFailed(this.audit, {
@@ -676,7 +675,7 @@ export class OutboxReader {
             stage: 'move',
             path: stagePath,
             sourcePath: stagePath,
-            targetPath: path.join(doneDir, entry.name),
+            targetPath: hostPath.join(doneDir, entry.name),
             completedActions: [...completedActions],
             error: err,
             rawName: entry.name,
@@ -697,7 +696,7 @@ export class OutboxReader {
           throw new OutboxInitError('ensure_dir', failedDir, err);
         }
         try {
-          await this.fs.move(stagePath, path.join(failedDir, entry.name));
+          await this.fs.move(stagePath, hostPath.join(failedDir, entry.name));
         } catch (err) {
           if (isFileNotFound(err)) continue;
           emitOutboxClaimFailed(this.audit, {
@@ -710,7 +709,7 @@ export class OutboxReader {
             stage: 'move',
             path: stagePath,
             sourcePath: stagePath,
-            targetPath: path.join(failedDir, entry.name),
+            targetPath: hostPath.join(failedDir, entry.name),
             completedActions: [...completedActions],
             error: err,
             rawName: entry.name,
@@ -734,8 +733,8 @@ export class OutboxReader {
     clawDir: string,
     progress: RecoveryProgress,
   ): Promise<void> {
-    const pendingDir = path.join(clawDir, OUTBOX_PENDING_DIR);
-    const failedDir = path.join(clawDir, OUTBOX_FAILED_DIR);
+    const pendingDir = hostPath.join(clawDir, OUTBOX_PENDING_DIR);
+    const failedDir = hostPath.join(clawDir, OUTBOX_FAILED_DIR);
     const STAGE_RE = /^\.tmp_[a-f0-9]{8}_(.+\.md)\.staging$/i;
 
     const observationStore = new ClaimObservationStore(this.fs, pendingDir);
@@ -759,9 +758,9 @@ export class OutboxReader {
     for (const entry of entries) {
       if (!entry.name.endsWith('.staging')) continue;
       const match = entry.name.match(STAGE_RE);
-      const stagePath = path.join(pendingDir, entry.name);
+      const stagePath = hostPath.join(pendingDir, entry.name);
       if (!match) {
-        const quarantinePath = path.join(
+        const quarantinePath = hostPath.join(
           failedDir,
           `${Date.now()}_${newShortUuid()}_quarantine_staging_${entry.name}`,
         );
@@ -846,9 +845,9 @@ export class OutboxReader {
     recoveryReason: 'startup_stage_recover' | 'claim_rollback',
     forInit = false,
   ): Promise<'restored' | 'deduped' | 'conflict'> {
-    const pendingDir = path.join(clawDir, OUTBOX_PENDING_DIR);
-    const stagePath = path.join(pendingDir, stageName);
-    const targetPath = path.join(pendingDir, originalName);
+    const pendingDir = hostPath.join(clawDir, OUTBOX_PENDING_DIR);
+    const stagePath = hostPath.join(pendingDir, stageName);
+    const targetPath = hostPath.join(pendingDir, originalName);
     const observationStore = new ClaimObservationStore(this.fs, pendingDir);
     const identity = { rawName: stageName, originalName };
     const completedActions = ['stage_existing'];
@@ -971,11 +970,11 @@ export class OutboxReader {
     }
 
     if (stageContent === targetContent) {
-      const doneDir = path.join(clawDir, OUTBOX_DONE_DIR);
+      const doneDir = hostPath.join(clawDir, OUTBOX_DONE_DIR);
       await ensureDir(doneDir);
       await move(
         stagePath,
-        path.join(doneDir, `${Date.now()}_${newShortUuid()}_${originalName}`),
+        hostPath.join(doneDir, `${Date.now()}_${newShortUuid()}_${originalName}`),
       );
       emitOutboxReconcile(this.audit, {
         revertedCount: 0,
@@ -986,11 +985,11 @@ export class OutboxReader {
       return 'deduped';
     }
 
-    const failedDir = path.join(clawDir, OUTBOX_FAILED_DIR);
+    const failedDir = hostPath.join(clawDir, OUTBOX_FAILED_DIR);
     await ensureDir(failedDir);
     await move(
       stagePath,
-      path.join(failedDir, `${Date.now()}_${newShortUuid()}_${originalName}`),
+      hostPath.join(failedDir, `${Date.now()}_${newShortUuid()}_${originalName}`),
     );
     emitOutboxStageQuarantine(this.audit, {
       file: originalName,
@@ -1006,12 +1005,12 @@ export class OutboxReader {
     fileName: string,
   ): Promise<'restored' | 'deduped' | 'conflict'> {
     const stageName = `.tmp_${newShortUuid()}_${fileName}.staging`;
-    const stagePath = path.join(clawDir, OUTBOX_PENDING_DIR, stageName);
+    const stagePath = hostPath.join(clawDir, OUTBOX_PENDING_DIR, stageName);
     try {
       await this.fs.move(claimPath, stagePath);
     } catch (error) {
       if (!isFileNotFound(error)) {
-        await recordRecoveryIo(new ClaimObservationStore(this.fs, path.dirname(claimPath)), this.audit, {
+        await recordRecoveryIo(new ClaimObservationStore(this.fs, hostPath.dirname(claimPath)), this.audit, {
           operation: 'move',
           stage: 'claim_rollback',
           path: claimPath,
@@ -1019,7 +1018,7 @@ export class OutboxReader {
           targetPath: stagePath,
           completedActions: [],
           error,
-          rawName: path.basename(claimPath),
+          rawName: hostPath.basename(claimPath),
           originalName: fileName,
         });
       }
@@ -1033,7 +1032,7 @@ export class OutboxReader {
    * failure retains the original error and audits the exact same reason.
    */
   async listPendingResult(): Promise<OutboxListResult> {
-    const pendingDir = path.join(this.clawRoot, OUTBOX_PENDING_DIR);
+    const pendingDir = hostPath.join(this.clawRoot, OUTBOX_PENDING_DIR);
     try {
       const entries = await this.fs.list(pendingDir, { includeDirs: false });
       const files = entries
@@ -1091,12 +1090,12 @@ export class OutboxReader {
     if (listResult.kind === 'empty') return { status: 'empty' };
 
     const fileName = listResult.files[0]; // oldest first
-    const pendingDir = path.join(this.clawRoot, OUTBOX_PENDING_DIR);
-    const processingDir = path.join(this.clawRoot, OUTBOX_PROCESSING_DIR);
+    const pendingDir = hostPath.join(this.clawRoot, OUTBOX_PENDING_DIR);
+    const processingDir = hostPath.join(this.clawRoot, OUTBOX_PROCESSING_DIR);
     const prepared = await prepareClaimRecord(this.fs, processingDir, 'outbox', fileName);
-    const relPendingPath = path.join(pendingDir, fileName);
-    const relClaimedPath = path.join(processingDir, prepared.claimName);
-    const claimPath = path.join(OUTBOX_PROCESSING_DIR, prepared.claimName);
+    const relPendingPath = hostPath.join(pendingDir, fileName);
+    const relClaimedPath = hostPath.join(processingDir, prepared.claimName);
+    const claimPath = hostPath.join(OUTBOX_PROCESSING_DIR, prepared.claimName);
 
     // Atomic claim
     try {
@@ -1144,7 +1143,7 @@ export class OutboxReader {
             stage: 'claim_read',
             path: relClaimedPath,
             sourcePath: relClaimedPath,
-            targetPath: path.join(pendingDir, fileName),
+            targetPath: hostPath.join(pendingDir, fileName),
             completedActions: ['claim'],
             error: err,
             rawName: prepared.claimName,
@@ -1229,9 +1228,9 @@ export class OutboxReader {
     kind: 'done' | 'skipped',
   ): Promise<void> {
     this.beginSettlement(handle);
-    const processingFullPath = path.join(this.clawRoot, handle.claimPath);
-    const doneDir = path.join(this.clawRoot, OUTBOX_DONE_DIR);
-    const donePath = path.join(doneDir, `${Date.now()}_${handle.filename}`);
+    const processingFullPath = hostPath.join(this.clawRoot, handle.claimPath);
+    const doneDir = hostPath.join(this.clawRoot, OUTBOX_DONE_DIR);
+    const donePath = hostPath.join(doneDir, `${Date.now()}_${handle.filename}`);
     try {
       await this.fs.ensureDir(doneDir);
       await this.fs.move(processingFullPath, donePath);
@@ -1269,14 +1268,14 @@ export class OutboxReader {
    */
   async markFailed(handle: OutboxClaimHandle, error: unknown): Promise<void> {
     this.beginSettlement(handle);
-    const processingFullPath = path.join(this.clawRoot, handle.claimPath);
-    const failedDir = path.join(this.clawRoot, OUTBOX_FAILED_DIR);
+    const processingFullPath = hostPath.join(this.clawRoot, handle.claimPath);
+    const failedDir = hostPath.join(this.clawRoot, OUTBOX_FAILED_DIR);
     const reason = formatErr(error);
     try {
       await this.fs.ensureDir(failedDir);
       let target = this.failedTargets.get(handle);
       if (target === undefined) {
-        const failedPath = path.join(
+        const failedPath = hostPath.join(
           failedDir,
           `${Date.now()}_${newShortUuid()}_${handle.filename}`,
         );
@@ -1329,7 +1328,7 @@ export class OutboxReader {
    *
    */
   async peekLastOutboxPending(): Promise<OutboxPeekResult> {
-    const pendingDir = path.join(this.clawRoot, OUTBOX_PENDING_DIR);
+    const pendingDir = hostPath.join(this.clawRoot, OUTBOX_PENDING_DIR);
     const listed = await this.listPendingResult();
     if (listed.kind === 'failed') {
       emitOutboxPeekFailed(this.audit, {
@@ -1341,7 +1340,7 @@ export class OutboxReader {
     }
     if (listed.kind === 'empty') return { kind: 'empty' };
     const latest = listed.files[listed.files.length - 1];
-    const filePath = path.join(pendingDir, latest);
+    const filePath = hostPath.join(pendingDir, latest);
     let raw: string;
     try {
       raw = await this.fs.read(filePath);

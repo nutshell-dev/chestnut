@@ -10,9 +10,8 @@
  * recoverable without repeating any effect. Production writers are not switched
  * here; E05 wires the public entrypoints onto this module.
  */
-import * as path from 'node:path';
 import { sleep as clockSleep, systemClock } from '../clock/index.js';
-import { isFileNotFound } from '../fs/index.js';
+import { isFileNotFound, hostPath } from '../fs/index.js';
 import { formatErr } from '../node-utils/index.js';
 import {
   getCurrentProcessId,
@@ -871,7 +870,7 @@ async function driveSetIntent(
   if (projectionDurability === 'durable') {
     try {
       ctx.fs.syncSync(getRunIntentPath(daemonDir));
-      ctx.fs.syncSync(path.dirname(getRunIntentPath(daemonDir)));
+      ctx.fs.syncSync(hostPath.dirname(getRunIntentPath(daemonDir)));
     } catch (error) {
       // silent: a visible projection whose fsync fails stays durability-unknown.
       projectionDurability = 'visible_unknown';
@@ -1508,7 +1507,7 @@ async function driveSpawn(
     ...(action.options.env ?? {}),
     [PROCESS_GENERATION_ENV]: record.generation_id,
   };
-  ctx.fs.ensureDirSync(path.dirname(action.options.logFile));
+  ctx.fs.ensureDirSync(hostPath.dirname(action.options.logFile));
   let spawnOutcome;
   try {
     spawnOutcome = await (ctx.spawnDetached ?? spawnDetached)(

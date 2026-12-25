@@ -1,4 +1,4 @@
-import * as path from 'path';
+import { hostPath } from '../fs/index.js';
 import { formatErr, newUuid } from '../node-utils/index.js';
 import {
   emitVersionStoreLibraryDeleted,
@@ -17,9 +17,9 @@ import { VersionStoreError, type DeleteLibraryOptions } from './version-types.js
 export async function deleteVersionStoreLibrary(options: DeleteLibraryOptions): Promise<void> {
   assertLibraryAddress(options.ownerRoot, options.libraryId);
   const id = options.libraryId;
-  const rootDir = path.join(options.ownerRoot, VERSION_STORE_DIR);
+  const rootDir = hostPath.join(options.ownerRoot, VERSION_STORE_DIR);
   const rootFs = options.fsFactory(rootDir);
-  const residueDir = path.join(VERSION_STORE_DELETING_DIR, id);
+  const residueDir = hostPath.join(VERSION_STORE_DELETING_DIR, id);
 
   const present = await rootFs.exists(id);
   const hasResidue = await rootFs.exists(residueDir);
@@ -44,7 +44,7 @@ export async function deleteVersionStoreLibrary(options: DeleteLibraryOptions): 
       });
     }
     try {
-      await rootFs.moveDirAtomic(id, path.join(residueDir, newUuid()));
+      await rootFs.moveDirAtomic(id, hostPath.join(residueDir, newUuid()));
     } catch (cause) {
       emitVersionStoreLibraryDeleteFailed(options.audit, {
         libraryId: id,
@@ -61,7 +61,7 @@ export async function deleteVersionStoreLibrary(options: DeleteLibraryOptions): 
   try {
     await rootFs.removeDir(residueDir);
   } catch (cause) {
-    const residue = path.join(rootDir, residueDir);
+    const residue = hostPath.join(rootDir, residueDir);
     emitVersionStoreLibraryDeleteFailed(options.audit, {
       libraryId: id,
       stage: 'purge',

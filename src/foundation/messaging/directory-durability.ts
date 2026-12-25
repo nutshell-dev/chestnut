@@ -1,4 +1,4 @@
-import * as path from 'node:path';
+import { hostPath } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
 
 export class DirectoryDurabilityError extends Error {
@@ -14,15 +14,15 @@ export function syncCreatedDirectoryChain(
   directoryPath: string,
   firstCreatedPath: string,
 ): void {
-  const target = path.normalize(directoryPath);
-  const firstCreated = path.normalize(firstCreatedPath);
-  if (target !== firstCreated && !target.startsWith(firstCreated + path.sep)) {
+  const target = hostPath.normalize(directoryPath);
+  const firstCreated = hostPath.normalize(firstCreatedPath);
+  if (!hostPath.isWithin(firstCreated, target)) {
     throw new TypeError(`Invalid first-created directory ${firstCreatedPath} for ${directoryPath}`);
   }
 
   let child = target;
   while (true) {
-    const parent = path.dirname(child);
+    const parent = hostPath.dirname(child);
     try {
       fs.syncSync(parent);
     } catch (cause) {

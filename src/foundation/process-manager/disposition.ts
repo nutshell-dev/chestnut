@@ -10,7 +10,6 @@
  * recovered through L1 before any new signal, and a failed step record stops
  * further driving of that target.
  */
-import * as path from 'node:path';
 import { sleep as clockSleep, systemClock } from '../clock/index.js';
 import { newUuid } from '../node-utils/index.js';
 import {
@@ -30,7 +29,7 @@ import {
   type TerminationStep,
   type TerminationTiming,
 } from '../process-exec/index.js';
-import { isFileNotFound } from '../fs/index.js';
+import { isFileNotFound, hostPath } from '../fs/index.js';
 import { DAEMON_SHUTDOWN_GRACE_MS, PROCESS_STOP_POLL_INTERVAL_MS, SIGKILL_DEAD_VERIFY_GRACE_MS } from './constants.js';
 import {
   getActiveDir,
@@ -183,7 +182,7 @@ function activeTarget(
     problems.push(readProblem('active:generation', 'generation_malformed', active.cause));
     return undefined;
   }
-  const pidPath = path.join(getActiveDir(daemonDir), PID_FILE);
+  const pidPath = hostPath.join(getActiveDir(daemonDir), PID_FILE);
   const pid = readPersistentPidFact(ctx, pidPath);
   if (pid.kind !== 'ok') {
     problems.push(pid.kind === 'missing'
@@ -210,7 +209,7 @@ function retiredTargets(
   daemonDir: DaemonDir,
   problems: DispositionProblem[],
 ): OwnedDispositionTarget[] {
-  const retiredRoot = path.join(daemonDir, 'status', PROCESS_DIR_NAME, RETIRED_DIR);
+  const retiredRoot = hostPath.join(daemonDir, 'status', PROCESS_DIR_NAME, RETIRED_DIR);
   let entries;
   try {
     entries = ctx.fs.listSync(retiredRoot, { includeDirs: true });
@@ -243,7 +242,7 @@ function retiredTargets(
       problems.push(generationProblem(entry.name, generation));
       continue;
     }
-    const pidPath = path.join(generationDir, PID_FILE);
+    const pidPath = hostPath.join(generationDir, PID_FILE);
     const pid = readPersistentPidFact(ctx, pidPath);
     if (pid.kind !== 'ok') {
       problems.push(pid.kind === 'missing'
@@ -339,7 +338,7 @@ async function driveTarget(
   let step: TerminationStep;
 
   if (resumeSteps.length > 0) {
-    const targetPath = path.join(
+    const targetPath = hostPath.join(
       opsDir, 'requests', requestId, 'targets', target.targetId, attemptId, 'target.json',
     );
     const existing = readOperationRecovery(ctx.fs, opsDir, requestId);

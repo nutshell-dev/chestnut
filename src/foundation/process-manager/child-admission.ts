@@ -8,8 +8,7 @@
  * longer spawning is rejected, and conflicting identities under the same
  * generation block instead of creating a second child.
  */
-import * as path from 'node:path';
-import { isFileNotFound, type FileSystem } from '../fs/index.js';
+import { isFileNotFound, type FileSystem, hostPath } from '../fs/index.js';
 import { sha256Hex } from '../node-utils/index.js';
 import type { ProcessRef } from '../process-exec/index.js';
 import { inspectSpawning } from './generation.js';
@@ -67,13 +66,13 @@ export function childIdentityDigest(processRef: ProcessRef): string {
 }
 
 function getGenerationArrivalsDir(daemonDir: DaemonDir, generationId: string): string {
-  return path.join(getArrivalsDir(daemonDir), generationId);
+  return hostPath.join(getArrivalsDir(daemonDir), generationId);
 }
 
 export function getChildArrivalPath(
   daemonDir: DaemonDir, generationId: string, identityDigest: string,
 ): string {
-  return path.join(getGenerationArrivalsDir(daemonDir, generationId), `${identityDigest}.json`);
+  return hostPath.join(getGenerationArrivalsDir(daemonDir, generationId), `${identityDigest}.json`);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -151,10 +150,10 @@ function findConflictingArrival(
   }
   for (const entry of entries) {
     if (!entry.isFile || !ARRIVAL_FILE_PATTERN.test(entry.name)) {
-      return { path: path.join(dir, entry.name), cause: 'unexpected_arrival_entry' };
+      return { path: hostPath.join(dir, entry.name), cause: 'unexpected_arrival_entry' };
     }
     if (entry.name === `${identityDigest}.json`) continue;
-    return { path: path.join(dir, entry.name), cause: 'conflicting_child_identity' };
+    return { path: hostPath.join(dir, entry.name), cause: 'conflicting_child_identity' };
   }
   return undefined;
 }
@@ -220,7 +219,7 @@ export async function registerChildArrival(
   if (existing.kind === 'ok') {
     if (existing.record.processRef === input.processRef && existing.record.pid === input.pid) {
       try {
-        ctx.fs.syncSync(path.dirname(arrivalPath));
+        ctx.fs.syncSync(hostPath.dirname(arrivalPath));
       } catch (error) {
         // silent: a visible arrival whose directory sync fails stays unconfirmed.
         return {
@@ -249,7 +248,7 @@ export async function registerChildArrival(
   }
 
   try {
-    ctx.fs.ensureDirSync(path.dirname(arrivalPath));
+    ctx.fs.ensureDirSync(hostPath.dirname(arrivalPath));
     ctx.fs.writeExclusiveSync(arrivalPath, arrivalContent(record));
   } catch (error) {
     // silent: the write failure is delivered as a typed blocked outcome unless
@@ -258,7 +257,7 @@ export async function registerChildArrival(
     if (reread.kind === 'ok'
       && reread.record.processRef === input.processRef && reread.record.pid === input.pid) {
       try {
-        ctx.fs.syncSync(path.dirname(arrivalPath));
+        ctx.fs.syncSync(hostPath.dirname(arrivalPath));
       } catch (syncError) {
         // silent: the earlier sync failure is not swallowed by the reread.
         return {
@@ -279,7 +278,7 @@ export async function registerChildArrival(
     };
   }
   try {
-    ctx.fs.syncSync(path.dirname(arrivalPath));
+    ctx.fs.syncSync(hostPath.dirname(arrivalPath));
   } catch (error) {
     // silent: a visible arrival whose directory sync fails is never registered.
     return {

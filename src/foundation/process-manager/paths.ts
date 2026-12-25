@@ -1,4 +1,4 @@
-import * as path from 'node:path';
+import { hostPath } from '../fs/index.js';
 
 export const STATUS_SUBDIR = 'status';
 
@@ -21,25 +21,25 @@ export const RUN_INTENT_FILE = 'run-intent.json';
 export const RESOURCE_STATE_FILE = 'resource.json';
 
 export function getProcessStatusDir(daemonDir: string): string {
-  return path.join(daemonDir, STATUS_SUBDIR, PROCESS_DIR_NAME);
+  return hostPath.join(daemonDir, STATUS_SUBDIR, PROCESS_DIR_NAME);
 }
 
 export function getOperationsDir(daemonDir: string): string {
-  return path.join(getProcessStatusDir(daemonDir), OPERATIONS_DIR_NAME);
+  return hostPath.join(getProcessStatusDir(daemonDir), OPERATIONS_DIR_NAME);
 }
 
 export function getArrivalsDir(daemonDir: string): string {
-  return path.join(getProcessStatusDir(daemonDir), ARRIVALS_DIR_NAME);
+  return hostPath.join(getProcessStatusDir(daemonDir), ARRIVALS_DIR_NAME);
 }
 
 export function getExitsDir(daemonDir: string): string {
-  return path.join(getProcessStatusDir(daemonDir), EXITS_DIR_NAME);
+  return hostPath.join(getProcessStatusDir(daemonDir), EXITS_DIR_NAME);
 }
 
 export function getRunIntentPath(daemonDir: string): string {
-  return path.join(getProcessStatusDir(daemonDir), RUN_INTENT_FILE);
+  return hostPath.join(getProcessStatusDir(daemonDir), RUN_INTENT_FILE);
 }
 
 export function getResourceStatePath(daemonDir: string): string {
-  return path.join(getProcessStatusDir(daemonDir), RESOURCE_STATE_FILE);
+  return hostPath.join(getProcessStatusDir(daemonDir), RESOURCE_STATE_FILE);
 }

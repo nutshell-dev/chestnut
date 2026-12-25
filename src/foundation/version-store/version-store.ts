@@ -1,5 +1,5 @@
 /** L2a VersionStore implemented exclusively on the L1 VersionEngine contract. */
-import * as path from 'path';
+import { hostPath } from '../fs/index.js';
 import { formatErr, sha256Hex, sha256ShortHex } from '../node-utils/index.js';
 import {
   VersionEngineError,
@@ -215,7 +215,7 @@ class EngineVersionStore implements VersionStore {
     validateOperationIdentity(input.operationId);
     const base = await requirePublished(this.readonlyEngine, input.base);
     const workspaceId = `ws-${sha256ShortHex(`begin:${input.operationId}`, 24)}`;
-    const workspacePath = path.join(this.options.workspaceParent, workspaceId);
+    const workspacePath = hostPath.join(this.options.workspaceParent, workspaceId);
     const claimInput = { operationId: input.operationId, base: input.base, workspaceId, path: workspacePath };
     let head = await this.claimWorkspace(claimInput);
     if (head.record.status === 'completed') {
@@ -299,7 +299,7 @@ class EngineVersionStore implements VersionStore {
       let head = await this.claimSave(input);
       if (head.record.status === 'completed') return head.record.version;
       const workspace = await readWorkspace(this.engine, input.workspaceId);
-      if (workspace.record.path !== path.join(this.options.workspaceParent, input.workspaceId)) {
+      if (workspace.record.path !== hostPath.join(this.options.workspaceParent, input.workspaceId)) {
         throw failure('record_corrupt', 'workspace path escapes its library workspace parent',
           context('observe', input.operationId));
       }
@@ -635,13 +635,13 @@ class EngineVersionStore implements VersionStore {
 
   async exportVersion(version: VersionId, prefix: string, destination: string): Promise<void> {
     validatePrefix(prefix);
-    if (!path.isAbsolute(destination)) {
+    if (!hostPath.isAbsolute(destination)) {
       throw failure('invalid_input', `destination must be absolute: ${destination}`, context('validate'));
     }
     try {
       const exportEngine = await this.options.engineProvider.openReadonlyVersionEngine({
         storeDir: this.options.storeDir,
-        fs: this.options.fsFactory(path.parse(destination).root),
+        fs: this.options.fsFactory(hostPath.root(destination)),
         onDiagnostic: diagnostic => emitVersionStoreBackendDiagnostic(this.options.audit, {
           dir: this.options.repositoryDir,
           stage: diagnostic.stage,

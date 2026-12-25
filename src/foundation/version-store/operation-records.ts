@@ -1,5 +1,5 @@
 /** Private persisted operation shapes and their non-trusting deserializers. */
-import * as path from 'path';
+import { hostPath } from '../fs/index.js';
 import type { TreeId, VersionId } from '../version-engine/index.js';
 import {
   VersionStoreError,
@@ -148,7 +148,7 @@ export function assertOperationRecord(raw: unknown, expectedOperationId?: string
   if (raw.kind === 'workspace') {
     if (!hasKeys(raw, ['kind', 'operationId', 'workspaceId', 'base', 'path', 'status']) ||
       !validId(raw.workspaceId) || !validVersion(raw.base) ||
-      typeof raw.path !== 'string' || !path.isAbsolute(raw.path) || path.normalize(raw.path) !== raw.path ||
+      typeof raw.path !== 'string' || !hostPath.isAbsolute(raw.path) || hostPath.normalize(raw.path) !== raw.path ||
       (raw.status !== 'prepared' && raw.status !== 'completed')) {
       throw corrupt('workspace operation is invalid', operationId);
     }

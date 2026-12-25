@@ -6,9 +6,8 @@
  * recovery policy. A blocked attempt stays in active/ and the next spawn retries
  * it with the same request id; a completed attempt is moved to retired/<id>/.
  */
-import * as path from 'path';
 import { formatErr, newUuid } from '../node-utils/index.js';
-import { isFileNotFound } from '../fs/index.js';
+import { isFileNotFound, hostPath } from '../fs/index.js';
 import { PROCESS_MANAGER_AUDIT_EVENTS } from './audit-events.js';
 import { reconcileOwnedProcesses, type DispositionReceipt } from './disposition.js';
 import { STATUS_SUBDIR } from './paths.js';
@@ -72,23 +71,23 @@ type CleanupAttempt =
   | { kind: 'blocked'; error: unknown; requestId?: string; recovered: boolean };
 
 function rootDir(daemonDir: DaemonDir): string {
-  return path.join(daemonDir, STATUS_SUBDIR, 'process', ROOT_DIR);
+  return hostPath.join(daemonDir, STATUS_SUBDIR, 'process', ROOT_DIR);
 }
 
 export function getOrphanCleanupActiveDir(daemonDir: DaemonDir): string {
-  return path.join(rootDir(daemonDir), ACTIVE_DIR);
+  return hostPath.join(rootDir(daemonDir), ACTIVE_DIR);
 }
 
 export function getOrphanCleanupRetiredDir(daemonDir: DaemonDir, requestId: string): string {
-  return path.join(rootDir(daemonDir), RETIRED_DIR, requestId);
+  return hostPath.join(rootDir(daemonDir), RETIRED_DIR, requestId);
 }
 
 function intentPath(daemonDir: DaemonDir): string {
-  return path.join(getOrphanCleanupActiveDir(daemonDir), INTENT_FILE);
+  return hostPath.join(getOrphanCleanupActiveDir(daemonDir), INTENT_FILE);
 }
 
 function outcomePath(daemonDir: DaemonDir): string {
-  return path.join(getOrphanCleanupActiveDir(daemonDir), OUTCOME_FILE);
+  return hostPath.join(getOrphanCleanupActiveDir(daemonDir), OUTCOME_FILE);
 }
 
 function isIntent(value: unknown): value is OrphanCleanupIntent {
@@ -273,8 +272,8 @@ function readFinalizedOutcome(
   requestId: string,
 ): OrphanCleanupOutcomeRecord {
   const retired = getOrphanCleanupRetiredDir(daemonDir, requestId);
-  const intent: unknown = JSON.parse(ctx.fs.readSync(path.join(retired, INTENT_FILE)));
-  const outcome: unknown = JSON.parse(ctx.fs.readSync(path.join(retired, OUTCOME_FILE)));
+  const intent: unknown = JSON.parse(ctx.fs.readSync(hostPath.join(retired, INTENT_FILE)));
+  const outcome: unknown = JSON.parse(ctx.fs.readSync(hostPath.join(retired, OUTCOME_FILE)));
   if (!isIntent(intent) || intent.request_id !== requestId
       || !isOutcome(outcome) || outcome.request_id !== requestId) {
     throw new Error('retired orphan cleanup identity mismatch');
@@ -294,7 +293,7 @@ function finalize(
   } catch (error) {
     if (!ctx.fs.existsSync(retired)) throw error;
     const retiredIntent: unknown = JSON.parse(
-      ctx.fs.readSync(path.join(retired, INTENT_FILE)),
+      ctx.fs.readSync(hostPath.join(retired, INTENT_FILE)),
     );
     if (!isIntent(retiredIntent) || retiredIntent.request_id !== requestId) throw error;
     if (ctx.fs.existsSync(active)) ctx.fs.removeDirSync(active);

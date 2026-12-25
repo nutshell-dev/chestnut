@@ -2,9 +2,8 @@
  * L2a Snapshot implemented exclusively on the L1 VersionEngine contract.
  * Repository storage, ignore rules and degraded state live under snapshot/.
  */
-import * as path from 'path';
 import { formatErr } from '../node-utils/index.js';
-import { isFileNotFound, type FileSystem } from '../fs/index.js';
+import { isFileNotFound, type FileSystem, hostPath } from '../fs/index.js';
 import type { AuditLog } from '../audit/index.js';
 import {
   inspectVersionStore,
@@ -75,9 +74,9 @@ const DEFAULT_ENGINE_PROVIDER: SnapshotEngineProvider = Object.freeze({
 });
 const DEFAULT_IGNORES = ['logs/', '*.tmp'];
 const SNAPSHOT_DIR = 'snapshot';
-const SNAPSHOT_STORE_DIR = path.join(SNAPSHOT_DIR, 'store');
-const SNAPSHOT_IGNORE_FILE = path.join(SNAPSHOT_DIR, 'ignore-patterns.json');
-const SNAPSHOT_STATE_FILE = path.join(SNAPSHOT_DIR, 'state.json');
+const SNAPSHOT_STORE_DIR = hostPath.join(SNAPSHOT_DIR, 'store');
+const SNAPSHOT_IGNORE_FILE = hostPath.join(SNAPSHOT_DIR, 'ignore-patterns.json');
+const SNAPSHOT_STATE_FILE = hostPath.join(SNAPSHOT_DIR, 'state.json');
 const SNAPSHOT_SELF_EXCLUDES = ['snapshot/', 'snapshot/**'] as const;
 
 /** Minimum interval between commits (ms). Commits within this window are skipped. */
@@ -204,7 +203,7 @@ export class Snapshot implements SnapshotCommitter {
   }
 
   private get storeDir(): string {
-    return path.join(this.dir, SNAPSHOT_STORE_DIR);
+    return hostPath.join(this.dir, SNAPSHOT_STORE_DIR);
   }
 
   private openEngine(mode: 'existing' | 'create-if-absent'): Promise<VersionEngine> {
@@ -446,10 +445,10 @@ export class Snapshot implements SnapshotCommitter {
   private async cleanupSyncDirs(): Promise<void> {
     if (!this.syncCleanupDirs || this.syncCleanupDirs.length === 0) return;
     const sortedCleanupDirs = [...this.syncCleanupDirs].sort(
-      (a, b) => b.split(path.sep).length - a.split(path.sep).length,
+      (a, b) => hostPath.splitSegments(b).length - hostPath.splitSegments(a).length,
     );
     for (const cleanupDir of sortedCleanupDirs) {
-      const relDir = path.relative(this.dir, cleanupDir);
+      const relDir = hostPath.relative(this.dir, cleanupDir);
       if (relDir === '' || relDir.startsWith('..')) {
         emitSnapshotSyncCleanFailed(this.audit, {
           dir: this.dir,
@@ -477,8 +476,8 @@ export class Snapshot implements SnapshotCommitter {
         emitSnapshotRealpathFailed(this.audit, { dir: this.dir, reason: formatErr(error) });
         continue;
       }
-      const relResolved = path.relative(resolvedDir, resolved);
-      if (relResolved === '' || relResolved.startsWith('..') || path.isAbsolute(relResolved)) {
+      const relResolved = hostPath.relative(resolvedDir, resolved);
+      if (relResolved === '' || relResolved.startsWith('..') || hostPath.isAbsolute(relResolved)) {
         emitSnapshotSyncCleanFailed(this.audit, {
           dir: this.dir,
           context: 'symlink_traversal',
@@ -490,7 +489,7 @@ export class Snapshot implements SnapshotCommitter {
       try {
         const entries = await this.fs.list(relDir, { includeDirs: true });
         for (const entry of entries) {
-          const entryPath = path.join(relDir, entry.name);
+          const entryPath = hostPath.join(relDir, entry.name);
           if (entry.isDirectory) await this.fs.removeDir(entryPath);
           else await this.fs.delete(entryPath);
         }

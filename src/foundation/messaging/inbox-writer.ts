@@ -5,7 +5,6 @@
  * Uses FileSystem for async, atomic writes.
  */
 
-import * as path from 'path';
 import { formatErr, newUuid, utf8ByteLength } from "../node-utils/index.js";
 import type { FileSystem } from '../fs/index.js';
 import type { InboxMessage } from '../messaging/types.js';
@@ -30,7 +29,7 @@ type Result<T, E> =
   | { ok: true; value: T }
   | { ok: false; error: E };
 import type { InboxMetaError } from './errors.js';
-import { isFileNotFound } from '../fs/index.js';
+import { isFileNotFound, hostPath } from '../fs/index.js';
 
 // phase 429 Step A (review medium): inbox message body 硬上限、防 disk DoS / runaway bug
 // Derivation: 64 KiB 默认 / 覆盖典型 inbox use case (大多 < 4KB) / LLM-generated 长 review
@@ -124,7 +123,7 @@ export class InboxWriter {
       const priority = msg.priority ?? 'normal';
       const source = sanitizeMessageIdentifier(msg.from || 'unknown', 'from');
       filename = `${source}-${timestamp}_${priority}_${filenameUuid}.md`;
-      const filePath = path.join(this.inboxDir, filename);
+      const filePath = hostPath.join(this.inboxDir, filename);
       // Phase 1869 (Step D): 消费 AtomicWriteResult —— rename 已提交、写入不回滚；
       // 非 durable（平台受限 / 耐久性未知）必须留证，不得静默丢弃。
       const result = await this.fs.writeAtomic(filePath, encoded);
@@ -172,7 +171,7 @@ export class InboxWriter {
     for (const entry of entries) {
       if (!entry.name.startsWith(prefix)) continue;
       try {
-        await this.fs.delete(path.join(this.inboxDir, entry.name));
+        await this.fs.delete(hostPath.join(this.inboxDir, entry.name));
         removed++;
       } catch (error) {
         failed++;
@@ -255,7 +254,7 @@ export class InboxWriter {
       const source = sanitizeMessageIdentifier(opts.source || 'unknown', 'source');
       filename = `${source}-${timestamp}_${priority}_${messageUuid}.md`;
       // Phase 1869 (Step D): 与 async write() 同口径——非 durable 结果留证（不静默）。
-      const result = this.fs.writeAtomicSync(path.join(this.inboxDir, filename), encoded);
+      const result = this.fs.writeAtomicSync(hostPath.join(this.inboxDir, filename), encoded);
       if (result.kind !== 'durable') {
         emitInboxWriteDurabilityDegraded(this.audit, {
           file: filename,
@@ -281,13 +280,13 @@ export class InboxWriter {
   }
 
   private identityDirs(includeDoneWithinMs?: number): Array<{ dir: string; done: boolean }> {
-    const inboxRoot = path.dirname(this.inboxDir);
+    const inboxRoot = hostPath.dirname(this.inboxDir);
     const dirs = [
       { dir: this.inboxDir, done: false },
-      { dir: path.join(inboxRoot, path.basename(INBOX_INFLIGHT_DIR)), done: false },
+      { dir: hostPath.join(inboxRoot, hostPath.basename(INBOX_INFLIGHT_DIR)), done: false },
     ];
     if (includeDoneWithinMs !== undefined && includeDoneWithinMs > 0) {
-      dirs.push({ dir: path.join(inboxRoot, path.basename(INBOX_DONE_DIR)), done: true });
+      dirs.push({ dir: hostPath.join(inboxRoot, hostPath.basename(INBOX_DONE_DIR)), done: true });
     }
     return dirs;
   }
@@ -308,7 +307,7 @@ export class InboxWriter {
       }
       for (const entry of entries) {
         if (!entry.name.endsWith('.md')) continue;
-        const filePath = path.join(dir, entry.name);
+        const filePath = hostPath.join(dir, entry.name);
         if (done && this.fs.statSync(filePath).mtime.getTime() < cutoff) continue;
         const meta = InboxWriter.readMeta(this.fs, filePath);
         if (!meta.ok) {
@@ -337,7 +336,7 @@ export class InboxWriter {
       }
       for (const entry of entries) {
         if (!entry.name.endsWith('.md')) continue;
-        const filePath = path.join(dir, entry.name);
+        const filePath = hostPath.join(dir, entry.name);
         if (done && (await this.fs.stat(filePath)).mtime.getTime() < cutoff) continue;
         let content: string;
         try {

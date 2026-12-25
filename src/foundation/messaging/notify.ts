@@ -5,7 +5,7 @@
  * every inbox and dead-letter leaf derivation.
  */
 
-import * as path from 'path';
+import { hostPath } from '../fs/index.js';
 import { createInboxDeadLetterWriter, createInboxWriter } from './inbox-writer.js';
 import type { InboxMessageOptionsBase } from './inbox-writer.js';
 import { MESSAGING_WRITER_LIMITS_DEFAULT } from './config-schema.js';
@@ -32,7 +32,7 @@ export function notifyClaw(
 ): void {
   // phase 1170: unknown target fail-closed — never create an orphan claw root
   if (!fs.existsSync(targetClawRoot)) {
-    const targetClawId = path.basename(targetClawRoot);
+    const targetClawId = hostPath.basename(targetClawRoot);
 
     if (dlqClawRoot !== undefined) {
       try {

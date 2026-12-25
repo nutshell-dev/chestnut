@@ -15,7 +15,7 @@ describe('ProcessManager SPAWNING_DIR_NAME deep surface', () => {
     expect(generationSource).not.toMatch(/export\s+const\s+SPAWNING_DIR_NAME\b/);
     expect(generationSource).toMatch(/(?:^|\n)const\s+SPAWNING_DIR_NAME\s*=\s*'spawning';/);
     expect(generationSource).toMatch(
-      /path\.join\(getProcessDir\(daemonDir\),\s*SPAWNING_DIR_NAME\)/,
+      /hostPath\.join\(getProcessDir\(daemonDir\),\s*SPAWNING_DIR_NAME\)/,
     );
     expect(barrelSource).not.toMatch(/\bSPAWNING_DIR_NAME\b/);
   });

@@ -2,7 +2,7 @@
  * Messaging resource layout. Callers provide a claw root; only this owner
  * derives inbox/outbox leaves.
  */
-import * as path from 'path';
+import { hostPath } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
 
 export const INBOX_PENDING_DIR = 'inbox/pending';
@@ -29,12 +29,12 @@ export interface InboxTarget {
 export function makeInboxTarget(clawRoot: string): InboxTarget {
   return {
     clawRoot,
-    pendingDir: path.join(clawRoot, INBOX_PENDING_DIR),
-    inflightDir: path.join(clawRoot, INBOX_INFLIGHT_DIR),
-    misroutedDir: path.join(clawRoot, INBOX_MISROUTED_DIR),
-    doneDir: path.join(clawRoot, INBOX_DONE_DIR),
-    failedDir: path.join(clawRoot, INBOX_FAILED_DIR),
-    deadLetterDir: path.join(clawRoot, 'inbox', 'dead-letter'),
+    pendingDir: hostPath.join(clawRoot, INBOX_PENDING_DIR),
+    inflightDir: hostPath.join(clawRoot, INBOX_INFLIGHT_DIR),
+    misroutedDir: hostPath.join(clawRoot, INBOX_MISROUTED_DIR),
+    doneDir: hostPath.join(clawRoot, INBOX_DONE_DIR),
+    failedDir: hostPath.join(clawRoot, INBOX_FAILED_DIR),
+    deadLetterDir: hostPath.join(clawRoot, 'inbox', 'dead-letter'),
   };
 }
 
@@ -48,9 +48,9 @@ export function initializeMessagingLayout(
     inbox.pendingDir,
     inbox.doneDir,
     inbox.failedDir,
-    path.join(clawRoot, OUTBOX_PENDING_DIR),
-    path.join(clawRoot, OUTBOX_DONE_DIR),
-    path.join(clawRoot, OUTBOX_FAILED_DIR),
+    hostPath.join(clawRoot, OUTBOX_PENDING_DIR),
+    hostPath.join(clawRoot, OUTBOX_DONE_DIR),
+    hostPath.join(clawRoot, OUTBOX_FAILED_DIR),
   ]) {
     fs.ensureDirSync(dir);
   }

@@ -9,8 +9,7 @@
  * re-checked from disk on each verification, and an existing claim/completion is
  * never republished with a different createdAt.
  */
-import * as path from 'node:path';
-import { isFileNotFound, type FileSystem } from '../fs/index.js';
+import { isFileNotFound, type FileSystem, hostPath } from '../fs/index.js';
 import { sameProcessRefIdentity } from '../process-exec/index.js';
 import {
   checkOperationAuthority,
@@ -153,7 +152,7 @@ function numberedSequences(
  */
 function readClaimChain(fs: FileSystem, daemonDir: DaemonDir): ClaimChain {
   const opsDir = getOperationsDir(daemonDir);
-  const claimsDir = path.dirname(getOperationClaimPath(opsDir, 1));
+  const claimsDir = hostPath.dirname(getOperationClaimPath(opsDir, 1));
   let claimEntries;
   try {
     claimEntries = listEntries(fs, claimsDir);

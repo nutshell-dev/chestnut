@@ -28,9 +28,8 @@
  * 这是迟到 reclaimer 不能覆盖 fresh generation 的必要条件。
  */
 
-import * as path from 'path';
 import { formatErr, newUuid } from '../node-utils/index.js';
-import { isFileNotFound } from '../fs/index.js';
+import { isFileNotFound, hostPath } from '../fs/index.js';
 import {
   getCurrentProcessId,
   captureOwnedProcessRef,
@@ -195,35 +194,35 @@ export type RetireGeneration =
 // === Path helpers ===
 
 function getProcessDir(daemonDir: DaemonDir): string {
-  return path.join(daemonDir, STATUS_SUBDIR, PROCESS_DIR_NAME);
+  return hostPath.join(daemonDir, STATUS_SUBDIR, PROCESS_DIR_NAME);
 }
 
 function getCandidatesDir(daemonDir: DaemonDir): string {
-  return path.join(getProcessDir(daemonDir), CANDIDATES_DIR_NAME);
+  return hostPath.join(getProcessDir(daemonDir), CANDIDATES_DIR_NAME);
 }
 
 export function getCandidateDir(daemonDir: DaemonDir, generationId: string): string {
-  return path.join(getCandidatesDir(daemonDir), generationId);
+  return hostPath.join(getCandidatesDir(daemonDir), generationId);
 }
 
 export function getSpawningDir(daemonDir: DaemonDir): string {
-  return path.join(getProcessDir(daemonDir), SPAWNING_DIR_NAME);
+  return hostPath.join(getProcessDir(daemonDir), SPAWNING_DIR_NAME);
 }
 
 export function getActiveDir(daemonDir: DaemonDir): string {
-  return path.join(getProcessDir(daemonDir), ACTIVE_DIR_NAME);
+  return hostPath.join(getProcessDir(daemonDir), ACTIVE_DIR_NAME);
 }
 
 export function getRetiredDirFor(daemonDir: DaemonDir, generationId: string): string {
-  return path.join(getProcessDir(daemonDir), RETIRED_DIR_NAME, generationId);
+  return hostPath.join(getProcessDir(daemonDir), RETIRED_DIR_NAME, generationId);
 }
 
 export function getStopIntentsDir(daemonDir: DaemonDir): string {
-  return path.join(getProcessDir(daemonDir), STOP_INTENTS_DIR_NAME);
+  return hostPath.join(getProcessDir(daemonDir), STOP_INTENTS_DIR_NAME);
 }
 
 export function getStopResultsDir(daemonDir: DaemonDir): string {
-  return path.join(getProcessDir(daemonDir), STOP_RESULTS_DIR_NAME);
+  return hostPath.join(getProcessDir(daemonDir), STOP_RESULTS_DIR_NAME);
 }
 
 // === Preparation ===
@@ -253,7 +252,7 @@ export function newProcessGeneration(
 export function prepareGeneration(ctx: ProcessManagerContext, record: ProcessGenerationRecord): void {
   const dir = getCandidateDir(record.daemon_dir as DaemonDir, record.generation_id);
   ctx.fs.ensureDirSync(dir);
-  ctx.fs.writeAtomicSync(path.join(dir, GENERATION_FILE), JSON.stringify(record, null, 2));
+  ctx.fs.writeAtomicSync(hostPath.join(dir, GENERATION_FILE), JSON.stringify(record, null, 2));
   ctx.audit.write(
     PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_PREPARED,
     `daemon_dir=${record.daemon_dir}`,
@@ -267,7 +266,7 @@ export function prepareGeneration(ctx: ProcessManagerContext, record: ProcessGen
 function readGenerationFile(fs: ProcessManagerContext['fs'], dir: string): GenerationInspection {
   let content: string;
   try {
-    content = fs.readSync(path.join(dir, GENERATION_FILE));
+    content = fs.readSync(hostPath.join(dir, GENERATION_FILE));
   } catch (err) {
     if (isFileNotFound(err)) return { status: 'none' };
     return { status: 'malformed', cause: err, source: 'read' };
@@ -287,7 +286,7 @@ function readPidFile(fs: ProcessManagerContext['fs'], dir: string):
   | { status: 'malformed'; cause: unknown } {
   let content: string;
   try {
-    content = fs.readSync(path.join(dir, PID_FILE));
+    content = fs.readSync(hostPath.join(dir, PID_FILE));
   } catch (err) {
     if (isFileNotFound(err)) return { status: 'none' };
     return { status: 'malformed', cause: formatErr(err) };
@@ -334,7 +333,7 @@ function readReadyFile(fs: ProcessManagerContext['fs'], dir: string):
   | { status: 'malformed'; cause: unknown; source?: 'read' | 'parse' | 'shape' } {
   let content: string;
   try {
-    content = fs.readSync(path.join(dir, READY_FILE));
+    content = fs.readSync(hostPath.join(dir, READY_FILE));
   } catch (err) {
     if (isFileNotFound(err)) return { status: 'none' };
     return { status: 'malformed', cause: err, source: 'read' };
@@ -378,7 +377,7 @@ function readFailureFile(fs: ProcessManagerContext['fs'], dir: string):
   | { status: 'malformed'; cause: unknown } {
   let content: string;
   try {
-    content = fs.readSync(path.join(dir, FAILURE_FILE));
+    content = fs.readSync(hostPath.join(dir, FAILURE_FILE));
   } catch (err) {
     if (isFileNotFound(err)) return { status: 'none' };
     return { status: 'malformed', cause: formatErr(err) };
@@ -503,7 +502,7 @@ export async function writeChildPid(
   };
   try {
     await ctx.fs.writeAtomicExisting(
-      path.join(getSpawningDir(daemonDir), PID_FILE),
+      hostPath.join(getSpawningDir(daemonDir), PID_FILE),
       JSON.stringify(pidRecord, null, 2),
     );
   } catch (err) {
@@ -549,7 +548,7 @@ export async function writeReadyFact(
   };
   try {
     await ctx.fs.writeAtomicExisting(
-      path.join(getSpawningDir(daemonDir), READY_FILE),
+      hostPath.join(getSpawningDir(daemonDir), READY_FILE),
       JSON.stringify(readyRecord, null, 2),
     );
   } catch (err) {
@@ -585,7 +584,7 @@ export async function writeBusinessFact(
   }
   try {
     await ctx.fs.writeAtomicExisting(
-      path.join(getSpawningDir(daemonDir), BUSINESS_FACT_FILE),
+      hostPath.join(getSpawningDir(daemonDir), BUSINESS_FACT_FILE),
       raw,
     );
   } catch (err) {
@@ -621,7 +620,7 @@ export function inspectBusinessFact(
   }
   if (dir === undefined) return { status: 'none' };
   try {
-    return { status: 'ok', raw: ctx.fs.readSync(path.join(dir, BUSINESS_FACT_FILE)) };
+    return { status: 'ok', raw: ctx.fs.readSync(hostPath.join(dir, BUSINESS_FACT_FILE)) };
   } catch (err) {
     if (isFileNotFound(err)) return { status: 'none' };
     return { status: 'malformed', cause: err };
@@ -664,7 +663,7 @@ export async function updateActiveBusinessFact(
     return { kind: 'generation_mismatch' };
   }
 
-  const factPath = path.join(getActiveDir(daemonDir), BUSINESS_FACT_FILE);
+  const factPath = hostPath.join(getActiveDir(daemonDir), BUSINESS_FACT_FILE);
   let previousRaw: string | undefined;
   try {
     previousRaw = ctx.fs.readSync(factPath);
@@ -708,7 +707,7 @@ export async function writeFailureFact(
   };
   try {
     await ctx.fs.writeAtomicExisting(
-      path.join(getSpawningDir(daemonDir), FAILURE_FILE),
+      hostPath.join(getSpawningDir(daemonDir), FAILURE_FILE),
       JSON.stringify(failure, null, 2),
     );
   } catch (err) {
@@ -904,7 +903,7 @@ function stopIntentFileName(requestId: string): string {
 }
 
 function getStopIntentPath(daemonDir: DaemonDir, requestId: string): string {
-  return path.join(getStopIntentsDir(daemonDir), stopIntentFileName(requestId));
+  return hostPath.join(getStopIntentsDir(daemonDir), stopIntentFileName(requestId));
 }
 
 function isStopIntentRecord(parsed: unknown): parsed is StopIntentRecord {
@@ -978,7 +977,7 @@ export function scanStopIntentsForGeneration(
   for (const entry of entries) {
     if (!entry.name.endsWith('.json')) continue;
     const requestId = entry.name.slice(0, -'.json'.length);
-    const filePath = path.join(dir, entry.name);
+    const filePath = hostPath.join(dir, entry.name);
     let content: string;
     try {
       content = ctx.fs.readSync(filePath);
@@ -1086,9 +1085,9 @@ function writeStopResult(
   record: StopTerminationRecord | StopGoneConfirmationRecord,
 ): WriteStopResult {
   try {
-    const dir = path.join(getStopResultsDir(daemonDir), requestId);
+    const dir = hostPath.join(getStopResultsDir(daemonDir), requestId);
     ctx.fs.ensureDirSync(dir);
-    const write = ctx.fs.writeAtomicSync(path.join(dir, fileName), JSON.stringify(record, null, 2));
+    const write = ctx.fs.writeAtomicSync(hostPath.join(dir, fileName), JSON.stringify(record, null, 2));
     if (write.kind === 'committed_durability_unknown') {
       return { kind: 'retryable_failure', cause: write.error };
     }
