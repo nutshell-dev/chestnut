@@ -5,16 +5,13 @@ import * as path from 'node:path';
 /**
  * phase 498: ratchet test for node:os direct importers.
  *
- * Expected: tmpdir用法仅 foundation/audit/{writer,reader}.ts (fallback dump path)；
- * Phase 2206 起 workspace credentials 不再查询宿主主目录；Phase 2073 Step B 起
- * 宿主主目录查询归 foundation/fs/host-home.ts。Phase 2071 Step B 仅允许
- * process-exec/process-reference.ts 读取进程时间来源的 hostname。
+ * Expected: 宿主目录查询仅 foundation/fs/{host-home,host-temp}.ts；
+ * Phase 2071 Step B 仅允许 process-exec/process-reference.ts 读取进程时间来源的 hostname。
  */
 describe('os importer ratchet (phase 498)', () => {
   const expected = [
-    'foundation/audit/reader.ts',
-    'foundation/audit/writer.ts',
     'foundation/fs/host-home.ts',
+    'foundation/fs/host-temp.ts',
     'foundation/process-exec/process-reference.ts',
   ];
 
@@ -82,32 +79,30 @@ describe('child_process importer ratchet (phase 496 / phase 571 tightened)', () 
 /**
  * phase 495: ratchet test for node:fs / fs/promises direct importers.
  *
- * Allowlist (per fs-only-via-foundation-filesystem rule, phase 1298 + 1214):
+ * Allowlist (per fs-only-via-foundation-filesystem rule, phase 1298 / phase 2402 tightened):
  *   - foundation/fs/atomic.ts
- *   - foundation/fs/node-fs.ts (the L1 owner)
- *   - foundation/audit/writer.ts (dumpFallback boundary, phase 1214 ratify)
- *   - foundation/audit/reader.ts (tail/follow direct fs read)
- *   - foundation/process-exec/spawn-detached.ts (fd-level openSync, phase ratify)
  *   - foundation/fs/copy-dir.ts (owner 内部跨 baseDir 复制原语, Phase 1919 Step B)
+ *   - foundation/fs/host-temp.ts (宿主临时目录原语, Phase 2402 Step B)
+ *   - foundation/fs/node-fs.ts (the L1 owner)
+ *   - foundation/process-exec/spawn-detached.ts (fd-level openSync, phase ratify)
  *
- * Total 6 files. Other src must go through fsFactory inject.
+ * Total 5 files. Other src must go through fsFactory inject or L1 host-temp primitives.
  */
 describe('fs importer ratchet (phase 495)', () => {
   const expected = [
-    'foundation/audit/writer.ts',
-    'foundation/audit/reader.ts',
     'foundation/fs/atomic.ts',
-    'foundation/process-exec/spawn-detached.ts',
-    'foundation/fs/node-fs.ts',
     'foundation/fs/copy-dir.ts',
+    'foundation/fs/host-temp.ts',
+    'foundation/fs/node-fs.ts',
+    'foundation/process-exec/spawn-detached.ts',
   ];
 
-  it('node:fs direct importer count is exactly 6 (allowlisted boundary)', () => {
+  it('node:fs direct importer count is exactly 5 (allowlisted boundary)', () => {
     const srcRoot = path.join(__dirname, '..', '..', '..', 'src');
     const cmd = `grep -rEln "from ['\\\\\\\"](node:)?fs['\\\\\\\"]|from ['\\\\\\\"](node:)?fs/promises['\\\\\\\"]" ${srcRoot} --include='*.ts' || true`;
     const out = execSync(cmd, { encoding: 'utf8' });
     const files = out.trim().split('\n').filter(Boolean);
-    expect(files.length).toBe(6);
+    expect(files.length).toBe(5);
     for (const expected_file of expected) {
       expect(files.some(f => f.endsWith(expected_file))).toBe(true);
     }

@@ -32,3 +32,19 @@ export type { CopyStats } from './copy-directory-confirmed.js';
 
 // Host home directory resolution (Phase 2073 Step B)
 export { getHostHomeDirectory } from './host-home.js';
+
+// Host temp directory primitives (Phase 2402 Step B)
+export {
+  deleteHostTempFileSync,
+  fsyncHostTempFileSync,
+  getHostTempDirectory,
+  listHostTempEntriesSync,
+  readHostTempFileSync,
+  replaceHostTempFile,
+  statHostTempFileSync,
+  writeHostTempFileSync,
+} from './host-temp.js';
+
+// Cross-platform owner-only permissions (Phase 2402 Step B)
+export { inspectOwnerOnlyMode, restrictToOwnerSync } from './permissions.js';
+export type { OwnerOnlyModeInspection, OwnerOnlyTargetKind } from './permissions.js';

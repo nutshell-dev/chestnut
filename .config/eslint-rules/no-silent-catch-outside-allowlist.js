@@ -69,6 +69,9 @@ const ALLOWLIST_BASENAMES = new Set([
   // unreadable/race paths return null / degraded result to callers without audit dependency.
   'lightweight-query.ts',
   'list-archive.ts',
+  // phase 2402 Step B: host-temp replace 的 best-effort fsync（与 audit reconcile 原内联
+  // 重写边界一致，宿主 fsync 平台限制不中断原子 rename；rename/write 错误仍照常抛出）。
+  'host-temp.ts',
 ]);
 
 function basenameOf(filepath) {

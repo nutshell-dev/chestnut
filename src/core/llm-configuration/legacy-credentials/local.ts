@@ -20,7 +20,7 @@
 
 import * as path from 'path';
 import * as yaml from 'js-yaml';
-import type { FileSystem } from '../../../foundation/fs/index.js';
+import { inspectOwnerOnlyMode, restrictToOwnerSync, type FileSystem } from '../../../foundation/fs/index.js';
 import { withYamlConfigLock, withYamlConfigLockAsync } from '../../../foundation/config-store/index.js';
 import type {
   CredentialInfo,
@@ -92,15 +92,13 @@ export function createLocalCredentials(deps: LocalCredentialsDeps): CredentialsO
    * 消息自带修复建议。Windows 跳过（无 POSIX 权限语义）。
    */
   function assertSecureMode(fs: FileSystem, basename: string, absPath: string): void {
-    if (process.platform === 'win32') return;
-    const mode = fs.statSync(basename).mode;
-    if ((mode & 0o077) !== 0) {
-      throw new CredentialsError(
-        'permissions',
-        `Credentials file ${absPath} is readable by group/other ` +
-        `(mode ${(mode & 0o777).toString(8).padStart(4, '0')}). Fix with: chmod 600 ${absPath}`,
-      );
-    }
+    const inspection = inspectOwnerOnlyMode(fs, basename);
+    if (!inspection.supported || inspection.ownerOnly) return;
+    throw new CredentialsError(
+      'permissions',
+      `Credentials file ${absPath} is readable by group/other ` +
+      `(mode ${inspection.mode.toString(8).padStart(4, '0')}). Fix with: chmod 600 ${absPath}`,
+    );
   }
 
   /**
@@ -214,17 +212,13 @@ export function createLocalCredentials(deps: LocalCredentialsDeps): CredentialsO
     const credentialsPath = credentialsFilePath();
     const { fs } = fsFor(credentialsPath);
     fs.ensureDirSync('.');
-    if (process.platform !== 'win32') {
-      fs.chmodSync('.', 0o700);
-    }
+    restrictToOwnerSync(fs, '.', 'directory');
     await withYamlConfigLock({ fsFactory: deps.fsFactory }, credentialsPath, () => {
       const refs = readRefs();
       mutator(refs);
       const content = yaml.dump({ version: CREDENTIALS_FILE_VERSION, refs });
       fs.writeAtomicSync(path.basename(credentialsPath), content);
-      if (process.platform !== 'win32') {
-        fs.chmodSync(path.basename(credentialsPath), 0o600);
-      }
+      restrictToOwnerSync(fs, path.basename(credentialsPath), 'file');
     });
   }
 
@@ -305,9 +299,7 @@ export function createLocalCredentials(deps: LocalCredentialsDeps): CredentialsO
       const credentialsPath = credentialsFilePath();
       const { fs } = fsFor(credentialsPath);
       fs.ensureDirSync('.');
-      if (process.platform !== 'win32') {
-        fs.chmodSync('.', 0o700);
-      }
+      restrictToOwnerSync(fs, '.', 'directory');
       // Phase 1927 Step E：完整 RMW 闭包在跨进程锁内（含 fn 的 refresh/login 决策，
       // 可为 async 网络调用）。锁内重读保证 fn 看到的是最新提交；fn 抛错不写回。
       return withYamlConfigLockAsync({ fsFactory: deps.fsFactory }, credentialsPath, async () => {
@@ -328,9 +320,7 @@ export function createLocalCredentials(deps: LocalCredentialsDeps): CredentialsO
         }
         const content = yaml.dump({ version: CREDENTIALS_FILE_VERSION, refs });
         fs.writeAtomicSync(path.basename(credentialsPath), content);
-        if (process.platform !== 'win32') {
-          fs.chmodSync(path.basename(credentialsPath), 0o600);
-        }
+        restrictToOwnerSync(fs, path.basename(credentialsPath), 'file');
         return next;
       });
     },

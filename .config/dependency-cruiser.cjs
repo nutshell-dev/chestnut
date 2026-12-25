@@ -111,25 +111,39 @@ module.exports = {
       name: 'fs-only-via-foundation-filesystem',
       comment: [
         'ML#3 资源唯一归属：file I/O 必经 L1 FileSystem 接口。',
-        'allowlist 4 design intent file:',
-        '  - foundation/fs/* impl 自身 (唯一 owner)',
-        '  - foundation/audit/writer.ts: phase 1214 ratify dumpFallback boundary 防 audit-of-audit 递归',
-        '  - foundation/audit/reader.ts: tail/follow direct fs read (reader API single source)',
+        'allowlist 2 design intent file:',
+        '  - foundation/fs/* impl 自身 (唯一 owner，含 audit host-temp 原语 host-temp.ts)',
         '  - foundation/process-exec/spawn-detached.ts: fd-level openSync(/dev/null) 非 path-level',
-        '其他 src 必经 fsFactory inject (phase 1283 α-1)',
+        '其他 src 必经 fsFactory inject 或 L1 FileSystem 宿主临时目录原语',
       ].join(' '),
       severity: 'error',
       from: {
         path: '^src',
         pathNot: [
           '^src/foundation/fs/',
-          '^src/foundation/audit/writer\\.ts$',
-          '^src/foundation/audit/reader\\.ts$',
           '^src/foundation/process-exec/spawn-detached\\.ts$',
         ],
       },
       to: {
         path: '^(fs|node:fs|fs/promises|node:fs/promises)$',
+      },
+    },
+    {
+      name: 'os-only-from-foundation',
+      comment: [
+        'M#3 资源唯一归属：os 直 import 仅 foundation/fs/ 与 foundation/process-exec/ owner module。',
+        '宿主临时目录与主目录经 L1 FileSystem host-temp/host-home 原语获取 (phase 2402 step B)。',
+      ].join(' '),
+      severity: 'error',
+      from: {
+        path: '^src',
+        pathNot: [
+          '^src/foundation/fs/',
+          '^src/foundation/process-exec/',
+        ],
+      },
+      to: {
+        path: '^(os|node:os)$',
       },
     },
     {

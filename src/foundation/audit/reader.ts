@@ -13,8 +13,7 @@
  */
 
 import * as path from 'path';
-import { tmpdir } from 'node:os';
-import * as nodeFs from 'node:fs';
+import { getHostTempDirectory, listHostTempEntriesSync, statHostTempFileSync } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
 
 export interface AuditReader {
@@ -407,11 +406,11 @@ export function listAuditFiles(fs: FileSystem, baseDir: string): AuditFileInfo[]
 
 /** Detect pending fallback dump files at OS tmpdir. */
 export function listPendingFallbackDumps(): PendingFallbackDump[] {
-  const tmp = tmpdir();
+  const tmp = getHostTempDirectory();
   const pattern = /^chestnut-audit-fallback-(\d+)-(\d+)\.tsv$/;
-  let entries: string[];
+  let entries: readonly string[];
   try {
-    entries = nodeFs.readdirSync(tmp);
+    entries = listHostTempEntriesSync();
   } catch {
     return [];
   }
@@ -421,7 +420,7 @@ export function listPendingFallbackDumps(): PendingFallbackDump[] {
     if (!m) continue;
     const fullPath = path.join(tmp, name);
     try {
-      const stat = nodeFs.statSync(fullPath);
+      const stat = statHostTempFileSync(name);
       results.push({
         path: fullPath,
         pid: parseInt(m[1], 10),
