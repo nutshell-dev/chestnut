@@ -1,3 +1,4 @@
+import { getClawDir } from '../../helpers/instance-root.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import * as fsp from 'node:fs/promises';
@@ -9,7 +10,7 @@ import {
   TASKS_SYNC_SUBAGENT_DIR,
   type SubagentJsonValue,
 } from '../../../src/core/subagent/index.js';
-import { getClawDir } from '../../../src/foundation/claw-identity/index.js';
+
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';

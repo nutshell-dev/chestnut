@@ -1,3 +1,4 @@
+import { getClawDir } from '../../helpers/instance-root.js';
 import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * Phase 2249 Step C/F: legacy verifier result directories stay isolated from new submissions.
@@ -23,7 +24,7 @@ import {
   type SubagentExecutionLocation,
   type SubagentSettlementInput,
 } from '../../../src/core/subagent/index.js';
-import { getClawDir } from '../../../src/foundation/claw-identity/index.js';
+
 import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type {
   LLMCallOptions,

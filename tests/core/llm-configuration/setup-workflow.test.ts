@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getChestnutRoot } from '../../helpers/instance-root.js';
+
 import * as fs from 'node:fs';
 import {
   createLLMConfigurationDocumentStore,
@@ -58,7 +60,7 @@ function failure(message = 'failed'): LLMSetupProbeResult {
 
 describe('LLM setup workflow', () => {
   it('候选按序首胜即停，提交 winner 显式文档并留下无 secret 的结果/时间/winner 事件', async () => {
-    const store = createLLMConfigurationDocumentStore({ fsFactory, env: process.env });
+    const store = createLLMConfigurationDocumentStore({ fsFactory, env: process.env, get chestnutRoot(): string { return getChestnutRoot(); } });
     const events: LLMSetupWorkflowEvent[] = [];
     const probed: string[] = [];
     const outcome = await executeLLMSetupAttempt({
@@ -95,7 +97,7 @@ describe('LLM setup workflow', () => {
   });
 
   it('全败进入同一 cancel 语义，零配置写入且保留所有候选结果', async () => {
-    const store = createLLMConfigurationDocumentStore({ fsFactory, env: process.env });
+    const store = createLLMConfigurationDocumentStore({ fsFactory, env: process.env, get chestnutRoot(): string { return getChestnutRoot(); } });
     const outcome = await runLLMSetupWorkflow({
       store,
       probe: async () => failure(),
@@ -112,11 +114,11 @@ describe('LLM setup workflow', () => {
     });
 
     expect(outcome).toEqual({ kind: 'cancelled', reason: 'test_cancel' });
-    expect(fs.existsSync(getLLMConfigurationPath())).toBe(false);
+    expect(fs.existsSync(getLLMConfigurationPath(getChestnutRoot()))).toBe(false);
   });
 
   it('repair 替换 draft 后只提交重新 probe 的配置；identity 漂移 fail closed', async () => {
-    const store = createLLMConfigurationDocumentStore({ fsFactory, env: process.env });
+    const store = createLLMConfigurationDocumentStore({ fsFactory, env: process.env, get chestnutRoot(): string { return getChestnutRoot(); } });
     const outcome = await runLLMSetupWorkflow({
       store,
       probe: async draft => draft.provider.model === 'fixed' ? success(draft) : failure(),
@@ -127,7 +129,7 @@ describe('LLM setup workflow', () => {
     expect(outcome.kind).toBe('committed');
     expect(store.read().primary.model).toBe('fixed');
 
-    const other = createLLMConfigurationDocumentStore({ fsFactory, env: process.env });
+    const other = createLLMConfigurationDocumentStore({ fsFactory, env: process.env, get chestnutRoot(): string { return getChestnutRoot(); } });
     await expect(executeLLMSetupAttempt({
       store: other,
       probe: async draft => success(draft),
@@ -137,7 +139,7 @@ describe('LLM setup workflow', () => {
   });
 
   it('replace workflow 只写原显式字段，不物化 temperature/timeout defaults', async () => {
-    const store = createLLMConfigurationDocumentStore({ fsFactory, env: process.env });
+    const store = createLLMConfigurationDocumentStore({ fsFactory, env: process.env, get chestnutRoot(): string { return getChestnutRoot(); } });
     await store.commitExplicitProvider({ kind: 'initialize' }, provider('before'));
     const raw = store.read().primary;
     const replacement = {
@@ -162,7 +164,7 @@ describe('LLM setup workflow', () => {
   });
 
   it('committed 审计/观察事件异常保留已提交回执与原 cause', async () => {
-    const store = createLLMConfigurationDocumentStore({ fsFactory, env: process.env });
+    const store = createLLMConfigurationDocumentStore({ fsFactory, env: process.env, get chestnutRoot(): string { return getChestnutRoot(); } });
     let thrown: unknown;
     try {
       await executeLLMSetupAttempt({
@@ -187,7 +189,7 @@ describe('LLM setup workflow', () => {
 
   it('缺显式字段或 preset 草稿在 probe/commit 前拒绝', async () => {
     let probes = 0;
-    const store = createLLMConfigurationDocumentStore({ fsFactory, env: process.env });
+    const store = createLLMConfigurationDocumentStore({ fsFactory, env: process.env, get chestnutRoot(): string { return getChestnutRoot(); } });
     await expect(executeLLMSetupAttempt({
       store,
       probe: async draft => { probes++; return success(draft); },
@@ -196,6 +198,6 @@ describe('LLM setup workflow', () => {
       provider: { preset: 'anthropic', model: 'claude' },
     } as unknown as LLMSetupDraft, { kind: 'initialize' })).rejects.toThrow();
     expect(probes).toBe(0);
-    expect(fs.existsSync(getLLMConfigurationPath())).toBe(false);
+    expect(fs.existsSync(getLLMConfigurationPath(getChestnutRoot()))).toBe(false);
   });
 });

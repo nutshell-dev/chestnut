@@ -96,7 +96,7 @@ export async function deliverClawMessage(
   });
 
   const processManager = createProcessManagerForCLI({ ...deps, baseDir });
-  const liveness = processManager.liveness(resolveClawDaemonDir(
+  const liveness = processManager.liveness(resolveClawDaemonDir(getCliChestnutRoot(), 
     target.clawId,
     getCapturedCliMotionAccess('dispatch'),
     'dispatch',

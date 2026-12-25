@@ -7,14 +7,15 @@ import {
   migrateLegacyApiKeysAtPath,
   type SharedLLMInput,
 } from '../../../src/core/llm-configuration/index.js';
-import { getCredentialsFilePath } from '../../../src/core/llm-configuration/legacy-credentials/paths.js';
+import { workspaceCredentialsPaths } from '../../../src/core/llm-configuration/legacy-credentials/paths.js';
+import { getChestnutRoot } from '../../helpers/instance-root.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { sha256Hex } from '../../../src/foundation/node-utils/index.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../../utils/temp.js';
 import * as path from 'node:path';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
-const deps = { fsFactory };
+const deps = { fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } };
 let projectDir: string;
 
 function plaintextSource(): SharedLLMInput {
@@ -58,8 +59,8 @@ describe('legacy API key migration', () => {
     expect(raw.fallbacks?.[0]?.api_key).toMatch(/^\$\{CHESTNUT_/);
     expect(store.readResolved().primary.api_key).toBe('primary-secret');
     expect(store.readResolved().fallbacks?.[0]?.api_key).toBe('fallback-secret');
-    expect(getCredentialsFilePath()).toBe(path.join(projectDir, '.chestnut', 'llm', 'credentials.yaml'));
-    expect(fs.statSync(getCredentialsFilePath()).mode & 0o777).toBe(0o600);
+    expect(workspaceCredentialsPaths(path.dirname(getChestnutRoot())).credentialsFile).toBe(path.join(projectDir, '.chestnut', 'llm', 'credentials.yaml'));
+    expect(fs.statSync(workspaceCredentialsPaths(path.dirname(getChestnutRoot())).credentialsFile).mode & 0o777).toBe(0o600);
     expect(events).toHaveLength(2);
     expect(events.join('\n')).not.toContain('primary-secret');
     expect(events.join('\n')).not.toContain('fallback-secret');
@@ -83,7 +84,7 @@ describe('legacy API key migration', () => {
 
     expect(fs.readFileSync(legacyFile, 'utf8')).toBe(sentinel);
     expect(store.readResolved().primary.api_key).toBe('primary-secret');
-    expect(fs.readFileSync(getCredentialsFilePath(), 'utf8')).not.toContain('user-sentinel-value');
+    expect(fs.readFileSync(workspaceCredentialsPaths(path.dirname(getChestnutRoot())).credentialsFile, 'utf8')).not.toContain('user-sentinel-value');
     cleanupTempDirSync(legacyHome);
   });
 
@@ -104,6 +105,6 @@ describe('legacy API key migration', () => {
     const text = fs.readFileSync(configPath, 'utf8');
     expect(text).toContain('${CHESTNUT_');
     expect(text).not.toContain('claw-secret');
-    expect(fs.readFileSync(getCredentialsFilePath(), 'utf8')).toContain('claw-secret');
+    expect(fs.readFileSync(workspaceCredentialsPaths(path.dirname(getChestnutRoot())).credentialsFile, 'utf8')).toContain('claw-secret');
   });
 });

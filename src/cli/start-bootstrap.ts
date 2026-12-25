@@ -266,7 +266,7 @@ export async function ensureStartBootstrap(
   if (!deps.fsFactory(motionDir).existsSync(CLAW_SPEC_FILE)) await motionInitCommand(deps, true);
 
   const pm = createProcessManagerForCLI({ ...deps, baseDir: getCliChestnutRoot() });
-  const motionDaemonDir = resolveClawDaemonDir(
+  const motionDaemonDir = resolveClawDaemonDir(getCliChestnutRoot(), 
     MOTION_CLAW_ID,
     getCapturedCliMotionAccess('start'),
     'start',

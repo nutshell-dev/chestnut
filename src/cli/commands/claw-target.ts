@@ -11,7 +11,7 @@
  */
 
 import { makeClawId } from '../../foundation/claw-identity/index.js';
-import { getCliClawConfigPath } from '../instance-root.js';
+import { getCliChestnutRoot, getCliClawConfigPath } from '../instance-root.js';
 
 import type { ClawId } from '../../foundation/claw-identity/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
@@ -29,7 +29,7 @@ export interface ClawTarget {
 /** 位置解析入口；存在性判定在 Step D 的 helper 中。 */
 export function resolveClawTarget(name: string): ClawTarget {
   const clawId = makeClawId(name);
-  const location = resolveClawLocation(clawId, getCapturedCliMotionAccess('read'));
+  const location = resolveClawLocation(getCliChestnutRoot(), clawId, getCapturedCliMotionAccess('read'));
   return {
     clawId,
     clawDir: location.clawDir,

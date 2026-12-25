@@ -1,4 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
+import { getChestnutRoot } from '../../helpers/instance-root.js';
+
 import {
   deriveCredentialRef,
   isCredentialReference,
@@ -37,7 +39,7 @@ describe('credential key input recognition', () => {
   it('解析引用并拒绝未迁移 legacy 明文', () => {
     const authentication = createAuthenticationSetup({
       fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
-      env: { TEST_KEY: 'resolved-secret' },
+      env: { TEST_KEY: 'resolved-secret' }, get chestnutRoot(): string { return getChestnutRoot(); },
     });
     expect(resolveCredentialReference(authentication, '${TEST_KEY}')).toBe('resolved-secret');
     expect(resolveCredentialReference(authentication, '${MISSING_KEY}')).toBeUndefined();

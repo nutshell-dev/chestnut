@@ -12,7 +12,6 @@ import {
   withYamlConfigLockAsync,
   writeYamlConfig,
 } from '../../foundation/config-store/index.js';
-import { getChestnutRoot } from '../../foundation/claw-identity/index.js';
 import type { AtomicWriteResult, FileSystem } from '../../foundation/fs/index.js';
 import { formatErr, sha256Hex } from '../../foundation/node-utils/index.js';
 
@@ -46,13 +45,13 @@ export interface LLMApplicationStore {
   record(input: RecordLLMApplicationInput): Promise<AtomicWriteResult>;
 }
 
-function applicationPath(clawId: string, chestnutRoot?: string): string {
-  return hostPath.join(chestnutRoot ?? getChestnutRoot(), 'llm', 'applications', `${sha256Hex(clawId)}.yaml`);
+function applicationPath(clawId: string, chestnutRoot: string): string {
+  return hostPath.join(chestnutRoot, 'llm', 'applications', `${sha256Hex(clawId)}.yaml`);
 }
 
 export function createLLMApplicationStore(deps: {
   fsFactory(baseDir: string): FileSystem;
-  readonly chestnutRoot?: string;
+  readonly chestnutRoot: string;
 }): LLMApplicationStore {
   return {
     read: (clawId) => {
@@ -120,14 +119,14 @@ export interface LLMNotificationStore {
   }): AtomicWriteResult;
 }
 
-function notificationPath(revision: string, target: string, chestnutRoot?: string): string {
+function notificationPath(revision: string, target: string, chestnutRoot: string): string {
   const id = sha256Hex(`${revision}\0${target}`);
-  return hostPath.join(chestnutRoot ?? getChestnutRoot(), 'llm', 'notifications', `${id}.yaml`);
+  return hostPath.join(chestnutRoot, 'llm', 'notifications', `${id}.yaml`);
 }
 
 export function createLLMNotificationStore(deps: {
   fsFactory(baseDir: string): FileSystem;
-  readonly chestnutRoot?: string;
+  readonly chestnutRoot: string;
 }): LLMNotificationStore {
   return {
     read: (revision, target) => {

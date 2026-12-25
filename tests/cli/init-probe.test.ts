@@ -6,6 +6,8 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { getChestnutRoot } from '../helpers/instance-root.js';
+
 import * as fs from 'fs';
 import * as path from 'path';
 import { tmpdir } from 'os';
@@ -19,7 +21,7 @@ const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 const commandDeps = {
   fsFactory,
   rootConfig: createRootConfig({ fsFactory }),
-  llmConfiguration: createLLMConfiguration({ fsFactory }),
+  llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
 };
 
 // ── readline mock ──────────────────────────────────────────────────────────────
@@ -208,7 +210,7 @@ describe('initCommand — 失败后留在向导内修复', () => {
     const skipEntry = auditCalls.entries.find(e => e[0] === 'cli_init_probe_skipped');
     expect(skipEntry?.some(s => s.includes('user_cancel'))).toBe(true);
 
-    const authentication = createAuthenticationSetup({ fsFactory });
+    const authentication = createAuthenticationSetup({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } });
     expect(authentication.resolveSync('ANTHROPIC_API_KEY')).toBeUndefined();
   });
 
@@ -270,7 +272,7 @@ describe('initCommand — API Key 输入矩阵（Phase 1984 Step C）', () => {
     // 加载后 key = 用户输入值（env 不遮蔽派生 ref）
     expect(loadGlobalConfig({ fsFactory }).llm.primary.api_key).toBe('typed-key');
     // 凭据文件保存输入值（断言 ref/值，不打印 secret）
-    const authentication = createAuthenticationSetup({ fsFactory });
+    const authentication = createAuthenticationSetup({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } });
     expect(authentication.resolveSync('CHESTNUT_ANTHROPIC_API_KEY')?.accessToken).toBe('typed-key');
     // 提示同时说明两种行为
     expect(

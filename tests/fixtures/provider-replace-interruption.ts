@@ -1,4 +1,6 @@
 import * as fs from 'node:fs';
+import { getChestnutRoot } from '../helpers/instance-root.js';
+
 import * as path from 'node:path';
 import {
   createLLMConfigurationDocumentStore,
@@ -15,7 +17,7 @@ interface Scenario {
 const scenarioPath = process.argv[2];
 if (!scenarioPath) throw new Error('usage: provider-replace-interruption <scenario.json>');
 const scenario = JSON.parse(fs.readFileSync(scenarioPath, 'utf8')) as Scenario;
-const configPath = getLLMConfigurationPath();
+const configPath = getLLMConfigurationPath(getChestnutRoot());
 const readyPath = path.join(scenario.barrierDir, 'ready.json');
 
 function publishReady(value: Record<string, unknown>): void {
@@ -30,7 +32,7 @@ function interrupt(writeKind?: string): never {
     cwd: process.cwd(),
     mode: scenario.mode,
     revisionAtInterruption: createLLMConfigurationDocumentStore({
-      fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }),
+      fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }), get chestnutRoot(): string { return getChestnutRoot(); },
     }).readRevision(),
     lockRaw: fs.readFileSync(`${configPath}.lock`, 'utf8'),
     ...(writeKind !== undefined && { writeKind }),
@@ -49,7 +51,7 @@ const faultDeps = {
       const actual = super.writeAtomicSync(relativePath, content);
       interrupt(actual.kind);
     }
-  })({ baseDir }),
+  })({ baseDir }), get chestnutRoot(): string { return getChestnutRoot(); },
 };
 
 try {

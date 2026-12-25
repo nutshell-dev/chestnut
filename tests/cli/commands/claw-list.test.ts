@@ -1,3 +1,4 @@
+import { getCliChestnutRoot } from '../../../src/cli/instance-root.js';
 /**
  * claw-list command tests (F4.7 / phase 845 Step C)
  *
@@ -18,7 +19,6 @@ import { formatRelativeTime, getLastActiveMs } from '../../../src/cli/commands/c
 import { aliveLiveness, absentLiveness } from '../../helpers/liveness-fixtures.js';
 import { createDirContext } from '../../../src/foundation/audit/index.js';
 import { createCliActionScope, setCurrentActionScope } from '../../../src/cli/action-scope.js';
-import { getChestnutRoot } from '../../../src/foundation/claw-identity/index.js';
 
 const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
 const loadGlobal = vi.fn();
@@ -39,13 +39,14 @@ vi.mock('fs', async (importOriginal) => {
   };
 });
 
-vi.mock('../../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../src/foundation/claw-identity/instance-paths.js')>();
+vi.mock('../../../src/cli/instance-root.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/cli/instance-root.js')>();
   return {
     ...actual,
-    getClawDir: vi.fn((id: string) => `/tmp/test-root/claws/${id}`),
-    getNamedSubrootDir: vi.fn((name: string) => `/tmp/test-root/${name}`),
-    getClawConfigPath: vi.fn((id: string) => `/tmp/test-root/claws/${id}/config.yaml`),
+    getCliChestnutRoot: vi.fn(() => '/tmp/test-root'),
+    getCliClawDir: vi.fn((id: string) => `/tmp/test-root/claws/${id}`),
+    getCliNamedSubrootDir: vi.fn((name: string) => `/tmp/test-root/${name}`),
+    getCliClawConfigPath: vi.fn((id: string) => `/tmp/test-root/claws/${id}/config.yaml`),
   };
 });
 vi.mock('../../../src/assembly/config/global-config-path.js', async (importOriginal) => {
@@ -372,7 +373,7 @@ describe('phase 1879 Step D: listCommand audit 创建经 action scope', () => {
     setCurrentActionScope(scope);
     try {
       // scope 预取 + 命令内 actionAuditFor 同 dir → 复用同一实例（仅创建一次）
-      expect(scope.auditFor(getChestnutRoot())).toBe(fakeAudit);
+      expect(scope.auditFor(getCliChestnutRoot())).toBe(fakeAudit);
       await listCommand(commandDeps, {});
     } finally {
       setCurrentActionScope(null);

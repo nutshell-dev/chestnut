@@ -1,3 +1,4 @@
+import { getClawConfigPath, getChestnutRoot } from '../helpers/instance-root.js';
 /**
  * Phase 1300 Step B: Assembly RootConfig capability owner 行为测试。
  *
@@ -14,7 +15,7 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
-import { getClawConfigPath } from '../../src/foundation/claw-identity/index.js';
+
 import {
   ClawConfigAlreadyExistsError,
   createRootConfig,
@@ -107,7 +108,7 @@ beforeEach(() => {
   vi.stubEnv('CHESTNUT_ROOT', tempDir);
   vi.stubEnv('ROOT_CONFIG_TEST_API_KEY', 'sk-test');
   admin = createRootConfig({ fsFactory });
-  llmAdmin = createLLMConfiguration({ fsFactory });
+  llmAdmin = createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } });
 });
 
 afterEach(() => {

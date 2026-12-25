@@ -1,3 +1,4 @@
+import { getClawDir } from '../../helpers/instance-root.js';
 import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * Phase 2249 Step C: accepted submissions own distinct real verifier executions.
@@ -17,7 +18,7 @@ import {
   type SubagentExecutionLocation,
 } from '../../../src/core/subagent/index.js';
 import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
-import { getClawDir } from '../../../src/foundation/claw-identity/index.js';
+
 import type {
   LLMCallOptions,
   LLMOrchestrator,

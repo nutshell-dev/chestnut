@@ -16,7 +16,7 @@ import {
   LLMConfigIdentityMismatchError,
 } from '../core/llm-configuration/index.js';
 import type { ClawGlobalConfig } from '../assembly/index.js';
-import { getDaemonClawDir, getDaemonNamedSubrootDir, getDaemonClawConfigPath } from './instance-root.js';
+import { getDaemonChestnutRoot, getDaemonClawDir, getDaemonNamedSubrootDir, getDaemonClawConfigPath } from './instance-root.js';
 import {
   createInternalSystemMotionAccess,
   resolveClawDaemonDir,
@@ -125,7 +125,7 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
 
     // 配置
     const dir = isMotion ? getDaemonNamedSubrootDir(MOTION_CLAW_ID) : getDaemonClawDir(name);
-    const daemonDir = resolveClawDaemonDir(
+    const daemonDir = resolveClawDaemonDir(getDaemonChestnutRoot(), 
       makeClawId(clawId),
       createInternalSystemMotionAccess('start'),
       'start',

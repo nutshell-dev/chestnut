@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getChestnutRoot } from '../helpers/instance-root.js';
+
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
@@ -12,7 +14,7 @@ const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 const configDeps = {
   fsFactory,
   rootConfig: createRootConfig({ fsFactory }),
-  llmConfiguration: createLLMConfiguration({ fsFactory }),
+  llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
 };
 
 const { rlAnswers, connMock } = vi.hoisted(() => ({

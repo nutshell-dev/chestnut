@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getChestnutRoot } from '../../helpers/instance-root.js';
+
 import * as fs from 'node:fs';
 import {
   createLLMConfigurationDocumentStore,
@@ -16,7 +18,7 @@ import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../../utils/temp.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
-const deps = { fsFactory, env: process.env };
+const deps = { fsFactory, env: process.env, get chestnutRoot(): string { return getChestnutRoot(); } };
 let projectDir: string;
 
 function provider(label: string, key = '${PHASE2221_TARGET_KEY}'): SharedLLMInput['primary'] {
@@ -180,7 +182,7 @@ describe('in-place provider replacement', () => {
   it('revision 漂移、目标消失和缺失 expectedRevision 均零写入', async () => {
     const store = createLLMConfigurationDocumentStore(deps);
     await store.commitExplicitProvider({ kind: 'initialize' }, provider('primary'));
-    const before = fs.readFileSync(getLLMConfigurationPath(), 'utf8');
+    const before = fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8');
     const current = store.read();
 
     await expect(store.commitExplicitProvider(
@@ -192,6 +194,6 @@ describe('in-place provider replacement', () => {
     await expect(store.commitExplicitProvider(
       { kind: 'replace', slot: { role: 'primary' } }, current.primary,
     )).rejects.toThrow('requires an expected revision');
-    expect(fs.readFileSync(getLLMConfigurationPath(), 'utf8')).toBe(before);
+    expect(fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8')).toBe(before);
   });
 });

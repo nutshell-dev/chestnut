@@ -17,11 +17,7 @@ export { isCredentialRefName } from './types.js';
 export { CredentialsError, isCredentialsError } from './errors.js';
 export type { CredentialsErrorCode } from './errors.js';
 
-export {
-  getCredentialsFilePath,
-  getProjectDotEnvPath,
-  workspaceCredentialsPaths,
-} from './paths.js';
+export { workspaceCredentialsPaths } from './paths.js';
 export type { WorkspaceCredentialsPaths } from './paths.js';
 
 export { createLocalCredentials } from './local.js';

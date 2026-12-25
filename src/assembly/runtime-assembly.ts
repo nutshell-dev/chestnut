@@ -200,7 +200,7 @@ export async function createRuntimeAssembly(
 
   // Initial and every reload use complete durable snapshots and the same private-brand mapper.
   // This loader deliberately captures no startup global/claw document.
-  const llmConfiguration = createLLMConfiguration({ fsFactory, env: process.env });
+  const llmConfiguration = createLLMConfiguration({ fsFactory, chestnutRoot: resolveChestnutRoot(clawDir, isMotion), env: process.env });
   const configApplication: AssembledConfigApplicationPort = {
     initial: initialLLMApplication,
     load: async () => {
@@ -217,7 +217,7 @@ export async function createRuntimeAssembly(
       }
       const snapshot = snapshotLLMDurableConfig(fresh, freshClawCfg, {
         clawId,
-        credentials: createAuthenticationCapability({ fsFactory, env: process.env }),
+        credentials: createAuthenticationCapability({ fsFactory, chestnutRoot, env: process.env }),
       });
       return assembleConfigApplication(snapshot, {
         providerFactory: initialLLMApplication.config.providerFactory,
@@ -230,18 +230,18 @@ export async function createRuntimeAssembly(
   };
 
   // Phase 1945 Step C：热重载成功后发布「已应用」LLM 身份。daemonDir 推导与
-  // daemon.ts 同一式（resolveClawDaemonDir(makeClawId(clawId))）——写错目录即写错事实。
+  // daemon.ts 同一式（resolveClawDaemonDir(chestnutRoot, makeClawId(clawId))）——写错目录即写错事实。
   // 身份从 reloader 返回的同一 resolved object 派生（无 TOCTOU、无第二套投影）。
   const appliedLLMIdentityPublisher = config.createAppliedLLMIdentityPublisher?.(
     core.processManager,
-    resolveClawDaemonDir(
+    resolveClawDaemonDir(resolveChestnutRoot(clawDir, isMotion), 
       makeClawId(clawId),
       createInternalSystemMotionAccess('configure'),
       'configure',
     ),
   );
 
-  const llmApplicationStore = createLLMApplicationStore({ fsFactory });
+  const llmApplicationStore = createLLMApplicationStore({ fsFactory, chestnutRoot: resolveChestnutRoot(clawDir, isMotion) });
   const configApplicationStore = {
     read: (targetClawId: string) => {
       const fact = llmApplicationStore.read(targetClawId);

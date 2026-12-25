@@ -29,7 +29,7 @@ import type {
 } from './types.js';
 import { isCredentialRefName } from './types.js';
 import { CredentialsError } from './errors.js';
-import { getCredentialsFilePath, getProjectDotEnvPath, workspaceCredentialsPaths } from './paths.js';
+import { workspaceCredentialsPaths } from './paths.js';
 import { parseDotEnv } from './dotenv.js';
 import { getErrorCode } from '../../../foundation/node-utils/index.js';
 
@@ -37,8 +37,8 @@ export interface LocalCredentialsDeps {
   fsFactory: (baseDir: string) => FileSystem;
   /** 进程环境层（缺省为空环境 {}，不隐式读取宿主环境；由上层显式注入）。 */
   readonly env?: Readonly<Record<string, string | undefined>>;
-  /** 显式 `.chestnut` 根目录（缺省按调时 `getChestnutRoot()` 动态解析）。 */
-  readonly chestnutRoot?: string;
+  /** 显式 `.chestnut` 根目录（由上层调用方注入）。 */
+  readonly chestnutRoot: string;
 }
 
 /** 凭据文件顶层结构契约：{version: 1, refs: {NAME: value}}。 */
@@ -73,14 +73,10 @@ function present(value: string | undefined): value is string {
 export function createLocalCredentials(deps: LocalCredentialsDeps): CredentialsOwner {
   const env = deps.env ?? {};
   const credentialsFilePath = (): string => (
-    deps.chestnutRoot !== undefined
-      ? workspaceCredentialsPaths(hostPath.dirname(hostPath.resolveFrom(deps.chestnutRoot))).credentialsFile
-      : getCredentialsFilePath()
+    workspaceCredentialsPaths(hostPath.dirname(hostPath.resolveFrom(deps.chestnutRoot))).credentialsFile
   );
   const projectDotEnvPath = (): string => (
-    deps.chestnutRoot !== undefined
-      ? workspaceCredentialsPaths(hostPath.dirname(hostPath.resolveFrom(deps.chestnutRoot))).workspaceDotEnv
-      : getProjectDotEnvPath()
+    workspaceCredentialsPaths(hostPath.dirname(hostPath.resolveFrom(deps.chestnutRoot))).workspaceDotEnv
   );
 
   /** 绝对路径 → 该目录 scoped FileSystem + basename（path guard 兼容）。 */

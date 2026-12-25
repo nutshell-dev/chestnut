@@ -1,3 +1,4 @@
+import { getWatchdogNamedSubrootDir } from '../../src/watchdog/instance-root.js';
 /**
  * Phase 149: watchdog 3 处 no-catch listSync audit + recovery
  *
@@ -15,7 +16,7 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { runWatchdogLoop, _resetShutdownGuard } from '../../src/watchdog/watchdog.js';
 import { createProcessManagerForCLI } from '../../src/foundation/process-manager/factories.js';
-import { getNamedSubrootDir } from '../../src/foundation/claw-identity/index.js';
+
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { WATCHDOG_AUDIT_EVENTS } from '../../src/watchdog/audit-events.js';
 import { makeMockAudit } from '../helpers/audit.js';
@@ -33,11 +34,11 @@ import { WATCHDOG_PATHS } from '../../src/watchdog/layout.js';
 
 const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
 
-vi.mock('../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/foundation/claw-identity/instance-paths.js')>();
+vi.mock('../../src/watchdog/instance-root.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/watchdog/instance-root.js')>();
   return {
     ...actual,
-    getNamedSubrootDir: vi.fn(),
+    getWatchdogNamedSubrootDir: vi.fn(),
   };
 });
 vi.mock('../../src/foundation/config-store/index.js', async (importOriginal) => {
@@ -78,7 +79,7 @@ vi.mock('../../src/watchdog/watchdog-context.js', async (importOriginal) => {
 });
 
 import { createProcessManagerForCLI } from '../../src/foundation/process-manager/factories.js';
-import { getNamedSubrootDir } from '../../src/foundation/claw-identity/index.js';
+
 import { getChestnutFs, getWatchdogConfig } from '../../src/watchdog/watchdog-context.js';
 
 describe('watchdog claws dir listSync audit + recovery (phase 149)', () => {
@@ -95,7 +96,7 @@ describe('watchdog claws dir listSync audit + recovery (phase 149)', () => {
     fs.mkdirSync(path.join(chestnutDir, 'motion', 'logs'), { recursive: true });
     fs.mkdirSync(path.join(chestnutDir, 'logs'), { recursive: true });
 
-    vi.mocked(getNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
+    vi.mocked(getWatchdogNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
     // Phase 1289 Step C: watchdog runtime 消费自家 workspace config store（此处经 context mock）
     vi.mocked(getWatchdogConfig).mockReturnValue({
       interval_ms: 5_000,

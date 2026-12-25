@@ -1,4 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getChestnutRoot } from '../../helpers/instance-root.js';
+
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -15,7 +17,7 @@ import { PROCESS_EXEC_DEFAULT_TIMEOUT_MS } from '../../../src/foundation/process
 
 const FIXTURE_SRC = path.resolve(process.cwd(), 'tests/fixtures/provider-replace-interruption.ts');
 const supported = process.platform === 'darwin' || process.platform === 'linux';
-const deps = { fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }) };
+const deps = { fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }), get chestnutRoot(): string { return getChestnutRoot(); } };
 
 type Mode = 'before-commit' | 'after-commit';
 interface ReadyFact {
@@ -82,7 +84,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   projectDir = await createTrackedTempDir('provider-replace-interruption-');
   vi.stubEnv('CHESTNUT_ROOT', projectDir);
-  configPath = getLLMConfigurationPath();
+  configPath = getLLMConfigurationPath(getChestnutRoot());
 });
 
 afterEach(async () => {

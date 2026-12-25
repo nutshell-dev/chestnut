@@ -109,7 +109,7 @@ describe('Motion access architecture boundary', () => {
       'utf8',
     ));
     const requireAt = source.indexOf('requireMotionAccess(motionAccess, operation');
-    const resolveAt = source.indexOf('getNamedSubrootDir(MOTION_CLAW_ID)');
+    const resolveAt = source.indexOf('resolveNamedSubrootDir(chestnutRoot, MOTION_CLAW_ID)');
     expect(requireAt).toBeGreaterThan(-1);
     expect(resolveAt).toBeGreaterThan(requireAt);
   });

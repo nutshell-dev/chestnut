@@ -1,3 +1,4 @@
+import { getCliClawConfigPath, getCliChestnutRoot } from '../../src/cli/instance-root.js';
 /**
  * claw-stop command tests (phase 2280 C02: stop intent owns the operation).
  */
@@ -5,7 +6,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { stopCommand } from '../../src/cli/commands/claw-stop.js';
 import { CliError } from '../../src/cli/errors.js';
-import { getClawConfigPath, getChestnutRoot } from '../../src/foundation/claw-identity/index.js';
+
 import { resolveClawDaemonDir } from '../../src/core/claw-topology/index.js';
 import { createProcessManagerForCLI } from '../../src/foundation/process-manager/index.js';
 import { makeClawCommandDeps, type FakeClawCommandDeps } from '../helpers/claw-command-deps.js';
@@ -18,12 +19,12 @@ const fsFactory = (baseDir: string) => ({
   readBytesSync: vi.fn(),
 } as any);
 
-vi.mock('../../src/foundation/claw-identity/index.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/foundation/claw-identity/index.js')>();
+vi.mock('../../src/cli/instance-root.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/cli/instance-root.js')>();
   return {
     ...actual,
-    getClawConfigPath: vi.fn(),
-    getChestnutRoot: vi.fn(),
+    getCliClawConfigPath: vi.fn(),
+    getCliChestnutRoot: vi.fn(),
   };
 });
 
@@ -82,8 +83,8 @@ describe('claw-stop', () => {
     mockAudit.write.mockClear();
 
     commandDeps = makeClawCommandDeps(fsFactory);
-    vi.mocked(getClawConfigPath).mockReturnValue('/tmp/chestnut/claws/test-claw/config.yaml');
-    vi.mocked(getChestnutRoot).mockReturnValue('/tmp/chestnut');
+    vi.mocked(getCliClawConfigPath).mockReturnValue('/tmp/chestnut/claws/test-claw/config.yaml');
+    vi.mocked(getCliChestnutRoot).mockReturnValue('/tmp/chestnut');
     vi.mocked(resolveClawDaemonDir).mockReturnValue(DAEMON_DIR);
   });
 

@@ -3,6 +3,8 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { getChestnutRoot } from '../helpers/instance-root.js';
+
 import * as fs from 'fs';
 import * as path from 'path';
 import { tmpdir } from 'os';
@@ -16,7 +18,7 @@ const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 const configDeps = {
   fsFactory,
   rootConfig: createRootConfig({ fsFactory }),
-  llmConfiguration: createLLMConfiguration({ fsFactory }),
+  llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
 };
 
 // ── readline mock ──────────────────────────────────────────────────────────────
@@ -264,7 +266,7 @@ describe('config provider add — primary probe', () => {
   it('commit 后 post-write 异常不清理已绑定的新凭据', async () => {
     connMock.checkLLMConnectionFor.mockResolvedValue({ ok: true, model: 'claude-3' });
     rlAnswers.queue = ['7', 'sk-post-write-add', '', 'post-write-add', '2', '1'];
-    const llmConfiguration = createLLMConfiguration({ fsFactory });
+    const llmConfiguration = createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } });
     const store = llmConfiguration.store;
     const failingStore = {
       ...store,

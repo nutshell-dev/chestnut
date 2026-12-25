@@ -29,7 +29,7 @@ export async function healthCommand(deps: ClawCommandDeps, name: string, opts?: 
   const processManager = createProcessManagerForCLI({ ...deps, baseDir });
   const systemAudit = actionAuditFor(baseDir, deps);
 
-  const liveness = processManager.liveness(resolveClawDaemonDir(
+  const liveness = processManager.liveness(resolveClawDaemonDir(getCliChestnutRoot(), 
     target.clawId,
     getCapturedCliMotionAccess('read'),
   ));

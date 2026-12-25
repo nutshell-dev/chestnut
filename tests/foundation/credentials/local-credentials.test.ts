@@ -7,6 +7,8 @@
  * CHESTNUT_HOME 仅作为旧用户级负向哨兵；所有写入由 CHESTNUT_ROOT 隔离。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { getChestnutRoot } from '../../helpers/instance-root.js';
+
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -43,7 +45,7 @@ let homeDir: string;
 let projectDir: string;
 
 function makeOwner(env?: NodeJS.ProcessEnv, customFsFactory = fsFactory) {
-  return createLocalCredentials({ fsFactory: customFsFactory, ...(env ? { env } : {}) });
+  return createLocalCredentials({ fsFactory: customFsFactory, ...(env ? { env } : {}), get chestnutRoot(): string { return getChestnutRoot(); } });
 }
 
 function credentialsFile(): string {
@@ -417,7 +419,7 @@ describe('process.env isolation (phase 2407)', () => {
 
   it('does not read process.env when env is not injected', () => {
     vi.stubEnv('UNINJECTED_ENV_2407', 'secret');
-    const owner = createLocalCredentials({ fsFactory });
+    const owner = createLocalCredentials({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } });
     expect(owner.resolve('UNINJECTED_ENV_2407')).toBeUndefined();
   });
 });

@@ -105,20 +105,16 @@ export const PROCESS_MEMBER_OWNER_RULES = [
     allowed: ['src/foundation/process-exec/', ...L6_ENTRY_PREFIXES],
   },
   {
-    // Phase 2408 将 getChestnutRoot() 迁回 L6 后移除 instance-paths.ts 单文件豁免
     member: 'env',
     allowed: [
       'src/foundation/process-exec/',
       ...L6_ENTRY_PREFIXES,
-      'src/foundation/claw-identity/instance-paths.ts',
     ],
   },
   {
-    // Phase 2408 将 getChestnutRoot() 迁回 L6 后移除 instance-paths.ts 单文件豁免
     member: 'cwd',
     allowed: [
       ...L6_ENTRY_PREFIXES,
-      'src/foundation/claw-identity/instance-paths.ts',
     ],
   },
   ...[...EVENT_PROCESS_MEMBERS, ...OS_PROCESS_MEMBERS].map(member => ({

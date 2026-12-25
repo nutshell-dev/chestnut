@@ -13,6 +13,7 @@ export interface ProviderAuthenticationDescription {
 
 export interface AuthenticationCapabilityDeps {
   fsFactory(baseDir: string): FileSystem;
+  readonly chestnutRoot: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
 }
 

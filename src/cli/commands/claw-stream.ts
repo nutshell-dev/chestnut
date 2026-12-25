@@ -94,7 +94,7 @@ export async function streamCommand(
   const pm = createProcessManagerForCLI({ ...deps, baseDir });
   let initialDaemonPid: number | null = null;
   try {
-    const daemonDir = resolveClawDaemonDir(target.clawId, getCapturedCliMotionAccess('read'));
+    const daemonDir = resolveClawDaemonDir(getCliChestnutRoot(), target.clawId, getCapturedCliMotionAccess('read'));
     const daemonLiveness = pm.liveness(daemonDir);
     // phase 523 (review-round4 CLI M): argv-verify + alive 双校验、PID-reuse 防 tail 错进程
     // phase 1773: probe_unavailable/malformed 不伪装 alive（fail-closed warn）

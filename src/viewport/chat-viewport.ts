@@ -456,7 +456,7 @@ export async function runChatViewport(options: ChatViewportOptions): Promise<voi
   };
   const daemonLivenessWatcher = createDaemonLifecycleMonitor({
     pm,
-    daemonDir: resolveClawDaemonDir(
+    daemonDir: resolveClawDaemonDir(getViewportChestnutRoot(), 
       options.clawId,
       createInternalSystemMotionAccess('read'),
     ),
@@ -602,7 +602,7 @@ export async function runChatViewport(options: ChatViewportOptions): Promise<voi
   // 旧 PID 校正仅限非 motion；motion 已由 turn-state + heartbeat 完成 fail-closed 校验。
   if (!isMotion && turnTracker.isActive()) {
     try {
-      const liveness = pm.liveness(resolveClawDaemonDir(options.clawId));
+      const liveness = pm.liveness(resolveClawDaemonDir(getViewportChestnutRoot(), options.clawId));
       if (liveness.kind === 'dead' || liveness.kind === 'absent') {
         turnTracker.forceReset();
       }

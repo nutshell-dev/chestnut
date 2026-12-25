@@ -53,7 +53,7 @@ export async function clawDaemonCommand(
   const pm: DaemonPM = deps.processManager
     ?? createAgentProcessManager({ fsFactory: deps.fsFactory, baseDir }, systemAudit);
   const clawId = target.clawId;
-  const daemonDir = resolveClawDaemonDir(
+  const daemonDir = resolveClawDaemonDir(getCliChestnutRoot(), 
     clawId,
     getCapturedCliMotionAccess('start'),
     'start',

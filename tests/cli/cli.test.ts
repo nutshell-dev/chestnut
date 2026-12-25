@@ -1,3 +1,4 @@
+import { getClawDir } from '../helpers/instance-root.js';
 /**
  * CLI tests
  */
@@ -7,7 +8,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createTempDir, cleanupTempDirSync } from '../utils/temp.js';
 import { loadGlobalConfig, saveGlobalConfigExclusive, isInitialized, clawExists } from '../../src/assembly/config/config-load.js';
-import { getClawDir } from '../../src/foundation/claw-identity/index.js';
+
 import { getGlobalConfigPath } from '../../src/assembly/config/global-config-path.js';
 import { toProviderConfig } from '../../src/foundation/llm-provider/config-adapter.js';
 import { listCommand } from '../../src/cli/commands/claw.js';

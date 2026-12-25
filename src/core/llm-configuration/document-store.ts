@@ -15,7 +15,6 @@ import {
   writeYamlConfig,
   writeYamlConfigExclusive,
 } from '../../foundation/config-store/index.js';
-import { getChestnutRoot } from '../../foundation/claw-identity/index.js';
 import type { AtomicWriteResult, FileSystem } from '../../foundation/fs/index.js';
 import { llmOrchestratorConfigSchema, llmOrchestratorRuntimeConfigSchema } from './config-schema.js';
 import { llmProviderConfigContract } from '../../foundation/llm-provider/index.js';
@@ -455,18 +454,18 @@ function parseRawDocument(value: unknown, configPath: string): LLMConfigDocument
 
 type LLMConfigurationStoreDeps = {
   fsFactory(baseDir: string): FileSystem;
-  readonly chestnutRoot?: string;
+  readonly chestnutRoot: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
 };
 
-export function getLLMConfigurationPath(chestnutRoot?: string): string {
-  return hostPath.join(chestnutRoot ?? getChestnutRoot(), 'llm', 'config.yaml');
+export function getLLMConfigurationPath(chestnutRoot: string): string {
+  return hostPath.join(chestnutRoot, 'llm', 'config.yaml');
 }
 
-function getMigrationRecordPath(migrationId: string, chestnutRoot?: string): string {
+function getMigrationRecordPath(migrationId: string, chestnutRoot: string): string {
   // migrationId 只作为文件名；digest 派生的 id 与 newShortUuid 均不含路径分隔符。
   if (!/^[A-Za-z0-9_-]+$/.test(migrationId)) throw new Error('Invalid LLM migration id');
-  return hostPath.join(chestnutRoot ?? getChestnutRoot(), 'llm', 'migration', `${migrationId}.yaml`);
+  return hostPath.join(chestnutRoot, 'llm', 'migration', `${migrationId}.yaml`);
 }
 
 export function readLLMMigrationRecord(
@@ -481,7 +480,7 @@ export function readLLMMigrationRecord(
 }
 
 export function createLLMConfigurationDocumentStore(deps: LLMConfigurationStoreDeps): LLMConfigurationDocumentStore {
-  const resolveRoot = (): string => deps.chestnutRoot ?? getChestnutRoot();
+  const resolveRoot = (): string => deps.chestnutRoot;
   const configPath = getLLMConfigurationPath(deps.chestnutRoot);
 
   const read = (): LLMConfigDocument => {
@@ -507,7 +506,7 @@ export function createLLMConfigurationDocumentStore(deps: LLMConfigurationStoreD
     const credentialHits = new Map<string, ResolvedCredential | undefined>();
     const credentials = createLocalCredentials({
       fsFactory: deps.fsFactory,
-      ...(deps.chestnutRoot !== undefined ? { chestnutRoot: deps.chestnutRoot } : {}),
+      chestnutRoot: deps.chestnutRoot,
       ...(deps.env !== undefined ? { env: deps.env } : {}),
     });
     try {
@@ -1159,8 +1158,8 @@ export function createLLMConfigurationDocumentStore(deps: LLMConfigurationStoreD
 }
 
 export function createLLMConfiguration(deps: LLMConfigurationStoreDeps): LLMConfigurationAdmin {
-  // 未传 chestnutRoot 时 CHESTNUT_ROOT 与磁盘内容均在调时解析；factory 不捕获工作区或配置快照。
-  const resolveRoot = (): string => deps.chestnutRoot ?? getChestnutRoot();
+  // chestnutRoot 由调用方显式注入；factory 不捕获配置快照。
+  const resolveRoot = (): string => deps.chestnutRoot;
   const store = () => createLLMConfigurationDocumentStore(deps);
   return {
     get store() { return store(); },
@@ -1225,13 +1224,13 @@ export function newLLMMigrationId(source: SharedLLMInput): string {
 
 /** Assembly 清源后更新证据；目标写入未确认时不得调用。 */
 export function recordLLMMigrationSourceCleanupFailure(
-  deps: { fsFactory(baseDir: string): FileSystem },
+  deps: { fsFactory(baseDir: string): FileSystem; chestnutRoot: string },
   migrationId: string,
   error: unknown,
 ): void {
   const current = readLLMMigrationRecord(deps, migrationId);
   if (!current) return;
-  writeYamlConfig(deps, getMigrationRecordPath(migrationId), {
+  writeYamlConfig(deps, getMigrationRecordPath(migrationId, deps.chestnutRoot), {
     ...current,
     source_cleanup: 'failed',
     cleanup_error: formatErr(error).slice(0, 500),
@@ -1239,13 +1238,13 @@ export function recordLLMMigrationSourceCleanupFailure(
 }
 
 export function recordLLMMigrationSourceCleanup(
-  deps: { fsFactory(baseDir: string): FileSystem },
+  deps: { fsFactory(baseDir: string): FileSystem; chestnutRoot: string },
   migrationId: string,
   result: AtomicWriteResult,
 ): void {
   const current = readLLMMigrationRecord(deps, migrationId);
   if (!current) throw new Error(`LLM migration evidence missing: ${migrationId}`);
-  writeYamlConfig(deps, getMigrationRecordPath(migrationId), {
+  writeYamlConfig(deps, getMigrationRecordPath(migrationId, deps.chestnutRoot), {
     ...current,
     source_cleanup: result.kind,
   });

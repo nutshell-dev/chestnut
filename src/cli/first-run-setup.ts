@@ -13,6 +13,7 @@
  */
 
 import * as readline from 'readline';
+import { getCliChestnutRoot } from './instance-root.js';
 import type { RootConfigAdmin } from '../assembly/index.js';
 import {
   GlobalConfigAlreadyExistsError,
@@ -394,7 +395,7 @@ export async function discardLauncherCreatedCredentials(
   deps: FirstRunDeps,
   refs: readonly string[],
 ): Promise<void> {
-  const authentication = createAuthenticationSetup({ ...deps, env: process.env });
+  const authentication = createAuthenticationSetup({ ...deps, chestnutRoot: getCliChestnutRoot(), env: process.env });
   const created = refs.flatMap((ref) => {
     const value = authentication.resolveSync(ref)?.accessToken;
     return value === undefined ? [] : [{ ref, value }];

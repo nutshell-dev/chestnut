@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getChestnutRoot } from '../helpers/instance-root.js';
+
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createRootConfig } from '../../src/assembly/index.js';
@@ -14,7 +16,7 @@ const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 const configDeps = {
   fsFactory,
   rootConfig: createRootConfig({ fsFactory }),
-  llmConfiguration: createLLMConfiguration({ fsFactory }),
+  llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
 };
 const { answers, probe } = vi.hoisted(() => ({
   answers: { queue: [] as string[] },
@@ -133,7 +135,7 @@ describe('config provider repair', () => {
     expect(document.fallbacks?.map(entry => entry.label)).toEqual(['fallback']);
     expect(document.fallbacks?.[0]?.api_key).toBe('${PHASE2221_REPAIR_MISSING}');
     const ref = String(document.primary.api_key).slice(2, -1);
-    expect(createAuthenticationSetup({ fsFactory }).resolveSync(ref)?.accessToken).toBe('new-primary-secret');
+    expect(createAuthenticationSetup({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }).resolveSync(ref)?.accessToken).toBe('new-primary-secret');
     expect(probe).toHaveBeenCalledOnce();
     expect(errors.join('\n')).toContain('LLM runtime is not ready: credential unavailable');
     expect(errors.join('\n')).not.toContain('PHASE2221_REPAIR_MISSING');

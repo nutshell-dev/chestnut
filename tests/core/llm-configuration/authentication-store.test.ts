@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { getChestnutRoot } from '../../helpers/instance-root.js';
+
 import { createAuthenticationCapability } from '../../../src/core/llm-configuration/index.js';
 import { createAuthenticationSetup } from '../../../src/core/llm-configuration/setup.js';
 import { llmProviderCredentialRuntime } from '../../../src/foundation/llm-provider/index.js';
@@ -17,9 +19,9 @@ afterEach(() => {
 
 describe('createAuthenticationCapability', () => {
   it('异步解析 accessToken，并保留非 secret describe provenance', async () => {
-    const setup = createAuthenticationSetup({ fsFactory, env: {} });
+    const setup = createAuthenticationSetup({ fsFactory, env: {}, get chestnutRoot(): string { return getChestnutRoot(); } });
     await setup.set('PRIMARY_KEY', 'secret-one');
-    const authentication = createAuthenticationCapability({ fsFactory, env: {} });
+    const authentication = createAuthenticationCapability({ fsFactory, env: {}, get chestnutRoot(): string { return getChestnutRoot(); } });
 
     await expect(authentication.resolve('PRIMARY_KEY')).resolves.toEqual({ accessToken: 'secret-one' });
     expect(authentication.describe('PRIMARY_KEY')).toEqual({
@@ -38,7 +40,7 @@ describe('createAuthenticationCapability', () => {
   });
 
   it('普通 capability 不暴露 setup 写面', () => {
-    const authentication = createAuthenticationCapability({ fsFactory, env: {} });
+    const authentication = createAuthenticationCapability({ fsFactory, env: {}, get chestnutRoot(): string { return getChestnutRoot(); } });
     expect(authentication).not.toHaveProperty('set');
     expect(authentication).not.toHaveProperty('unset');
     expect(authentication).not.toHaveProperty('read');
@@ -48,7 +50,7 @@ describe('createAuthenticationCapability', () => {
 
 describe('createAuthenticationSetup + L1 createStore', () => {
   it('固定使用同一 workspace 后端，read/modify 复用同一凭据文件', async () => {
-    const setup = createAuthenticationSetup({ fsFactory, env: {} });
+    const setup = createAuthenticationSetup({ fsFactory, env: {}, get chestnutRoot(): string { return getChestnutRoot(); } });
     const store = llmProviderCredentialRuntime.createStore(setup);
     await store.modify('xai', async (current) => {
       expect(current).toBeUndefined();
@@ -64,12 +66,12 @@ describe('createAuthenticationSetup + L1 createStore', () => {
 
   it('跨组合共享已提交值，既有 store 不被后续构造重新绑定', async () => {
     const first = llmProviderCredentialRuntime.createStore(
-      createAuthenticationSetup({ fsFactory, env: {} }),
+      createAuthenticationSetup({ fsFactory, env: {}, get chestnutRoot(): string { return getChestnutRoot(); } }),
     );
     await first.modify('xai', async () => ({ type: 'api_key', key: 'first-key' }));
 
     const second = llmProviderCredentialRuntime.createStore(
-      createAuthenticationSetup({ fsFactory, env: {} }),
+      createAuthenticationSetup({ fsFactory, env: {}, get chestnutRoot(): string { return getChestnutRoot(); } }),
     );
     await expect(second.read('xai')).resolves.toMatchObject({ key: 'first-key' });
     await second.modify('xai', async (current) => {

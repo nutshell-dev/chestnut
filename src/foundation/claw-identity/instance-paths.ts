@@ -39,16 +39,6 @@ export function resolveClawConfigPath(chestnutRoot: ChestnutRoot, name: string):
   return hostPath.join(resolveClawDir(chestnutRoot, name), CONFIG_YAML_FILE);
 }
 
-/** @deprecated Step D 删除 */
-export function getChestnutRoot(): ChestnutRoot {
-  return resolveChestnutRootFromHost(process.env.CHESTNUT_ROOT, process.cwd());
-}
-
-/** @deprecated Step D 删除 */
-export function getNamedSubrootDir(name: string): string {
-  return resolveNamedSubrootDir(getChestnutRoot(), name);
-}
-
 function assertSafeClawId(name: string): void {
   if (
     typeof name !== 'string' ||
@@ -64,11 +54,6 @@ function assertSafeClawId(name: string): void {
   }
 }
 
-/** @deprecated Step D 删除 */
-export function getClawDir(name: string): string {
-  return resolveClawDir(getChestnutRoot(), name);
-}
-
 /**
  * Relative claw directory path from the chestnut root.
  * For callers that already have a chroot/baseDir and need `claws/<name>`.
@@ -76,11 +61,6 @@ export function getClawDir(name: string): string {
 export function getRelativeClawDir(name: string): string {
   assertSafeClawId(name);
   return hostPath.join(CLAWS_DIR, name);
-}
-
-/** @deprecated Step D 删除 */
-export function getClawConfigPath(name: string): string {
-  return resolveClawConfigPath(getChestnutRoot(), name);
 }
 
 declare const ChestnutRootBrand: unique symbol;

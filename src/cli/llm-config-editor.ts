@@ -1,5 +1,6 @@
 /** The single interactive LLM configuration editor used by start and provider add. */
 import type * as readline from 'node:readline';
+import { getCliChestnutRoot } from './instance-root.js';
 import { CliError } from './errors.js';
 import type { FileSystem } from '../foundation/fs/index.js';
 import { formatErr } from '../foundation/node-utils/index.js';
@@ -58,7 +59,7 @@ export async function discardCreatedCredentials(
   emit = true,
 ): Promise<void> {
   if (created.length === 0) return;
-  const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory, env: process.env });
+  const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory, chestnutRoot: getCliChestnutRoot(), env: process.env });
   for (const { ref, value } of created) {
     let removed = false;
     try {

@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
     reconcileProcesses: vi.fn(),
   },
   loadClaw: vi.fn(() => ({})),
-  resolveClawDaemonDir: vi.fn((id: unknown) => `/tmp/chestnut/claws/${String(id)}`),
+  resolveClawDaemonDir: vi.fn((_root: unknown, id: unknown) => `/tmp/chestnut/claws/${String(id)}`),
 }));
 
 vi.mock('../../src/foundation/claw-identity/index.js', async (importOriginal) => {
@@ -72,7 +72,7 @@ function committed(input: {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.resolveClawDaemonDir.mockImplementation((id: unknown) => `/tmp/chestnut/claws/${String(id)}`);
+  mocks.resolveClawDaemonDir.mockImplementation((_root: unknown, id: unknown) => `/tmp/chestnut/claws/${String(id)}`);
   mocks.loadClaw.mockReturnValue({});
   vi.spyOn(console, 'log').mockImplementation(() => {});
   vi.spyOn(console, 'warn').mockImplementation(() => {});

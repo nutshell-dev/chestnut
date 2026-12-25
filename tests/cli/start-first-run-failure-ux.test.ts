@@ -12,6 +12,8 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { getChestnutRoot } from '../helpers/instance-root.js';
+
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -158,7 +160,7 @@ function makeDeps() {
   return {
     fsFactory,
     rootConfig: createRootConfig({ fsFactory }),
-    llmConfiguration: createLLMConfiguration({ fsFactory }),
+    llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
   };
 }
 
@@ -396,7 +398,7 @@ describe('first-run wizard — 失败矩阵与恢复动作', () => {
     await expect(runFirstRunSetup(deps, { audit: mockAudit }))
       .rejects.toThrow('injected post-write readSnapshot failure');
 
-    expect(createAuthenticationSetup({ fsFactory }).resolveSync('ANTHROPIC_API_KEY')?.accessToken)
+    expect(createAuthenticationSetup({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }).resolveSync('ANTHROPIC_API_KEY')?.accessToken)
       .toBe('sk-post-write-bound');
     expect(fs.existsSync(path.join(tmpDir, '.chestnut', 'llm', 'config.yaml'))).toBe(true);
     expect(fs.existsSync(readyPath())).toBe(false);
@@ -418,13 +420,13 @@ describe('first-run wizard — 失败矩阵与恢复动作', () => {
     const deps = {
       fsFactory: uncertainFsFactory,
       rootConfig: createRootConfig({ fsFactory: uncertainFsFactory }),
-      llmConfiguration: createLLMConfiguration({ fsFactory: uncertainFsFactory }),
+      llmConfiguration: createLLMConfiguration({ fsFactory: uncertainFsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
     };
 
     await expect(runFirstRunSetup(deps, { audit: mockAudit }))
       .rejects.toThrow('durable initialization was not confirmed');
 
-    expect(createAuthenticationSetup({ fsFactory }).resolveSync('ANTHROPIC_API_KEY')?.accessToken)
+    expect(createAuthenticationSetup({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }).resolveSync('ANTHROPIC_API_KEY')?.accessToken)
       .toBe('sk-degraded-bound');
     expect(loadGlobalConfig({ fsFactory }).llm.primary.model).toBe('claude-3-7-sonnet-20250219');
     expect(fs.existsSync(readyPath())).toBe(false);
@@ -439,7 +441,7 @@ describe('first-run wizard — 失败矩阵与恢复动作', () => {
     const outcome = await runFirstRunSetup(makeDeps(), { audit: mockAudit });
 
     expect(outcome.kind).toBe('cancelled');
-    const authentication = createAuthenticationSetup({ fsFactory });
+    const authentication = createAuthenticationSetup({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } });
     expect(authentication.resolveSync('ANTHROPIC_API_KEY')).toBeUndefined();
     expect(output.join('\n')).toContain('Discarded unused credential');
     expect(output.join('\n')).not.toContain('sk-secret-value');

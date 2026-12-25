@@ -166,7 +166,7 @@ export async function notifyRunningDaemons(
   const rootFs = deps.fsFactory(chestnutRoot);
   const audit = actionAuditFor(chestnutRoot, deps);
   const revision = committedRevision?.id ?? deps.llmConfiguration.readRevision().id;
-  const notifications = createLLMNotificationStore(deps);
+  const notifications = createLLMNotificationStore({ fsFactory: deps.fsFactory, chestnutRoot: getCliChestnutRoot() });
   const recordNotification = (
     target: string,
     status: 'pending' | 'sent' | 'failed' | 'offline',
@@ -197,7 +197,7 @@ export async function notifyRunningDaemons(
     resolveTarget: makeClawNotifyTargetResolver(chestnutRoot),
   });
   for (const id of candidates) {
-    const liveness = pm.liveness(resolveClawDaemonDir(
+    const liveness = pm.liveness(resolveClawDaemonDir(getCliChestnutRoot(), 
       id,
       getCapturedCliMotionAccess('configure'),
       'configure',
@@ -492,7 +492,7 @@ function formatApiKeyStatus(
   if (classified.kind === 'missing') return requiresApiKey ? 'Missing' : 'Not required';
   if (classified.kind === 'legacy-plaintext') return 'Needs migration';
   if (classified.kind === 'invalid-reference') return 'Invalid configuration';
-  const authentication = createAuthenticationCapability({ fsFactory: deps.fsFactory, env: process.env });
+  const authentication = createAuthenticationCapability({ fsFactory: deps.fsFactory, chestnutRoot: getCliChestnutRoot(), env: process.env });
   return authentication.describe(classified.ref).configured ? 'Available' : 'Missing';
 }
 
@@ -757,7 +757,7 @@ async function providerLogin(deps: ConfigCommandDeps, label: string, opts: { typ
   await runProviderLogin({
     piAiProvider,
     type,
-    authentication: createAuthenticationSetup({ fsFactory: deps.fsFactory, env: process.env }),
+    authentication: createAuthenticationSetup({ fsFactory: deps.fsFactory, chestnutRoot: getCliChestnutRoot(), env: process.env }),
   });
   console.log(`✓ Provider (${formatProviderTarget(hit)}) logged in`);
   configAudit(deps).write(
@@ -787,7 +787,7 @@ async function providerLogout(deps: ConfigCommandDeps, label: string): Promise<v
   const piAiProvider = login.providerId;
   await runProviderLogout({
     piAiProvider,
-    authentication: createAuthenticationSetup({ fsFactory: deps.fsFactory, env: process.env }),
+    authentication: createAuthenticationSetup({ fsFactory: deps.fsFactory, chestnutRoot: getCliChestnutRoot(), env: process.env }),
   });
   console.log(`✓ Provider (${formatProviderTarget(hit)}) logged out`);
   configAudit(deps).write(

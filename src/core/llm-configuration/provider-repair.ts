@@ -44,6 +44,7 @@ export function providerAtLLMSlot(
 export function snapshotLLMProviderDraft(
   deps: {
     fsFactory(baseDir: string): FileSystem;
+    chestnutRoot: string;
     readonly env?: Readonly<Record<string, string | undefined>>;
   },
   provider: SharedLLMInput['primary'],
@@ -55,7 +56,7 @@ export function snapshotLLMProviderDraft(
 ): LLMProviderSnapshot {
   // Validate the raw target without using its defaulted output as the persisted raw value.
   llmProviderConfigSchema.parse(provider);
-  const credentials = createLocalCredentials({ fsFactory: deps.fsFactory, ...(deps.env !== undefined ? { env: deps.env } : {}) });
+  const credentials = createLocalCredentials({ fsFactory: deps.fsFactory, chestnutRoot: deps.chestnutRoot, ...(deps.env !== undefined ? { env: deps.env } : {}) });
   const hits = new Map<string, ReturnType<typeof credentials.resolve>>();
   const credentialSources: Record<string, CredentialSource> = {};
   const credentialFacts: Record<string, CredentialFact> = {};
@@ -105,6 +106,7 @@ export function snapshotLLMProviderDraft(
 export function snapshotLLMProviderTarget(
   deps: {
     fsFactory(baseDir: string): FileSystem;
+    chestnutRoot: string;
     readonly env?: Readonly<Record<string, string | undefined>>;
   },
   document: LLMRepairDocument,

@@ -42,7 +42,7 @@ export async function motionDaemonCommand(deps: MotionDaemonDeps, extraDeps?: { 
   const systemAudit = actionAuditFor(baseDir, deps);
   const pm: DaemonPM = deps.processManager
     ?? createAgentProcessManager({ fsFactory: deps.fsFactory, baseDir }, systemAudit);
-  const motionDaemonDir = resolveClawDaemonDir(
+  const motionDaemonDir = resolveClawDaemonDir(getCliChestnutRoot(), 
     MOTION_CLAW_ID,
     getCapturedCliMotionAccess('start'),
     'start',

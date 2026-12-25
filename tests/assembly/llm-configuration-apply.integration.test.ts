@@ -1,3 +1,4 @@
+import { getClawConfigPath, getChestnutRoot } from '../helpers/instance-root.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -26,7 +27,7 @@ import {
 } from '../../src/core/llm-configuration/index.js';
 import { createAuthenticationSetup } from '../../src/core/llm-configuration/setup.js';
 import { RELOAD_LLM_CONFIG_MESSAGE_TYPE } from '../../src/core/runtime/inbox-message-types.js';
-import { getClawConfigPath } from '../../src/foundation/claw-identity/index.js';
+
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import type {
   DurableLLMOrchestratorOwner,
@@ -312,7 +313,7 @@ async function makeFixture(options: {
   roots.add(root);
   vi.stubEnv('CHESTNUT_ROOT', root);
   vi.stubEnv(CREDENTIAL_REF, undefined);
-  const authentication = createAuthenticationSetup({ fsFactory, env: {} });
+  const authentication = createAuthenticationSetup({ fsFactory, env: {}, get chestnutRoot(): string { return getChestnutRoot(); } });
   await authentication.set(CREDENTIAL_REF, INITIAL_SECRET);
 
   const rootConfig = createRootConfig({ fsFactory });
@@ -321,7 +322,7 @@ async function makeFixture(options: {
     llm: options.initialShared ?? sharedSource(options.dualFallback ?? false),
   });
   const globalConfig = rootConfig.loadGlobal();
-  const store = createLLMConfigurationDocumentStore({ fsFactory });
+  const store = createLLMConfigurationDocumentStore({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } });
   await store.ensureEntryIds();
 
   const clawPath = getClawConfigPath(CLAW_ID);
@@ -363,7 +364,7 @@ async function makeFixture(options: {
     instances,
     owner,
     store,
-    applications: createLLMApplicationStore({ fsFactory }),
+    applications: createLLMApplicationStore({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
     authentication,
     notify: async () => {
       messageSequence += 1;
@@ -418,11 +419,11 @@ function readClaw(fixture: Fixture): ClawConfig {
 
 function currentSnapshot(fixture: Fixture): LLMConfigSnapshot {
   return snapshotLLMConfig(
-    createLLMConfiguration({ fsFactory }).loadSnapshot(),
+    createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }).loadSnapshot(),
     readClaw(fixture),
     {
       clawId: CLAW_ID,
-      credentials: createAuthenticationCapability({ fsFactory }),
+      credentials: createAuthenticationCapability({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
     },
   );
 }

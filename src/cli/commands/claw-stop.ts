@@ -25,7 +25,7 @@ export async function stopCommand(deps: ClawCommandDeps, name: string, extraDeps
   const target = assertPublishedClaw(deps, name);
 
   const processManager = createProcessManagerForCLI({ ...deps, baseDir: getCliChestnutRoot() });
-  const daemonDir = resolveClawDaemonDir(
+  const daemonDir = resolveClawDaemonDir(getCliChestnutRoot(), 
     target.clawId,
     getCapturedCliMotionAccess('stop'),
     'stop',

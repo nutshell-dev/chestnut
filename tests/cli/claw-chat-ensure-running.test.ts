@@ -9,6 +9,8 @@
  *   （显示归 viewport owner）。
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { getChestnutRoot } from '../helpers/instance-root.js';
+
 import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
@@ -94,7 +96,7 @@ describe('phase 1936 Step C — claw chat ensureDaemon 经 ensureRunning', () =>
 
     expect(h.ensureRunning).toHaveBeenCalledTimes(1);
     const [daemonDir, spawnOptions] = h.ensureRunning.mock.calls[0];
-    expect(daemonDir).toBe(resolveClawDaemonDir(makeClawId('alice')));
+    expect(daemonDir).toBe(resolveClawDaemonDir(getChestnutRoot(), makeClawId('alice')));
     // spawn specification 归 Daemon owner（createDaemonSpawnOptions 产物）
     expect(spawnOptions).toMatchObject({ command: 'node' });
     expect(spawnOptions.env.CHESTNUT_ROOT).toBeDefined();

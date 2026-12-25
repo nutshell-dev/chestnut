@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getChestnutRoot } from '../../helpers/instance-root.js';
+
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { notifyRunningDaemons } from '../../../src/cli/commands/config.js';
@@ -135,7 +137,7 @@ function provider(model: string): ExplicitLLMProviderConfig {
 async function saveRealConfiguration() {
   const control: FaultControl = { attempts: [] };
   const fsDeps = {
-    fsFactory: (baseDir: string) => new FaultFs(baseDir, tmpDir, control),
+    fsFactory: (baseDir: string) => new FaultFs(baseDir, tmpDir, control), get chestnutRoot(): string { return getChestnutRoot(); },
   };
   const store = createLLMConfigurationDocumentStore(fsDeps);
   const initialized = await store.commitExplicitProvider(
@@ -156,7 +158,7 @@ async function saveRealConfiguration() {
     ...fsDeps,
     llmConfiguration: { readRevision: () => store.readRevision() },
   };
-  const rawText = fs.readFileSync(getLLMConfigurationPath(), 'utf8');
+  const rawText = fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8');
   const credentialsText = fs.readFileSync(CREDENTIALS_PATH(), 'utf8');
 
   const identity = captureOwnedProcessRef(process.pid);
@@ -199,7 +201,7 @@ function readNotification(fixture: SavedFixture): LLMNotificationFact | undefine
 function expectConfigurationUnchanged(fixture: SavedFixture): void {
   expect(fixture.store.read()).toEqual(fixture.saved.document);
   expect(fixture.store.readRevision()).toEqual(fixture.saved.revision);
-  expect(fs.readFileSync(getLLMConfigurationPath(), 'utf8')).toBe(fixture.rawText);
+  expect(fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8')).toBe(fixture.rawText);
   expect(fs.readFileSync(CREDENTIALS_PATH(), 'utf8')).toBe(fixture.credentialsText);
 }
 

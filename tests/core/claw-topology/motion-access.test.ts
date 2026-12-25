@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { getChestnutRoot } from '../../helpers/instance-root.js';
+
 import {
   AgentAccessMismatchError,
   createCapturedAgentMotionAccess,
@@ -115,22 +117,22 @@ describe('Motion access capability', () => {
   });
 
   it('direct Motion resolvers require capability', () => {
-    expect(() => resolveClawLocation(MOTION_CLAW_ID)).toThrowError(MotionAccessDeniedError);
-    expect(() => resolveClawDaemonDir(MOTION_CLAW_ID)).toThrowError(MotionAccessDeniedError);
-    expect(resolveClawLocation(MOTION_CLAW_ID, createUserMotionAccess('read')).kind).toBe('motion');
-    expect(resolveClawDaemonDir(MOTION_CLAW_ID, createUserMotionAccess('read')))
+    expect(() => resolveClawLocation(getChestnutRoot(), MOTION_CLAW_ID)).toThrowError(MotionAccessDeniedError);
+    expect(() => resolveClawDaemonDir(getChestnutRoot(), MOTION_CLAW_ID)).toThrowError(MotionAccessDeniedError);
+    expect(resolveClawLocation(getChestnutRoot(), MOTION_CLAW_ID, createUserMotionAccess('read')).kind).toBe('motion');
+    expect(resolveClawDaemonDir(getChestnutRoot(), MOTION_CLAW_ID, createUserMotionAccess('read')))
       .toContain(MOTION_CLAW_ID);
   });
 
   it('direct resolver validates the requested operation', () => {
     expect(() => resolveClawLocation(
-      MOTION_CLAW_ID,
+      getChestnutRoot(), MOTION_CLAW_ID,
       createUserMotionAccess('read'),
       'configure',
     )).toThrowError(expect.objectContaining({ operation: 'configure' }));
   });
 
   it('ordinary claw topology remains capability-free', () => {
-    expect(resolveClawLocation(makeClawId('ordinary')).kind).toBe('claw');
+    expect(resolveClawLocation(getChestnutRoot(), makeClawId('ordinary')).kind).toBe('claw');
   });
 });

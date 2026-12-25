@@ -228,7 +228,7 @@ export async function createMotionAddons(
     authorized: true,
     // phase 1864 Step I（CT-D12）：最小 sink（AuditLog 结构兼容）。
     sink: auditWriter,
-    clawLiveness: (clawId: string) => core.processManager.liveness(resolveClawDaemonDir(makeClawId(clawId), createInternalSystemMotionAccess('read'))), // phase 232
+    clawLiveness: (clawId: string) => core.processManager.liveness(resolveClawDaemonDir(makeChestnutRoot(core.chestnutRoot), makeClawId(clawId), createInternalSystemMotionAccess('read'))), // phase 232
     formatClawStatusHint, // phase 232: M#1 single source
     clawExists: (clawId: string) => parentFs.existsSync(getRelativeClawDir(clawId)), // phase 241
     hasActiveContract: (clawId: string) => { // phase 241
@@ -443,9 +443,9 @@ export async function createMotionAddons(
               fsFactory,
               recoveryStateFactory: createSupervisorRecoveryStore,
               audit: auditWriter,
-              liveness: (rawId) => core.processManager.liveness(resolveClawDaemonDir(makeClawId(rawId), createInternalSystemMotionAccess('read'))),
+              liveness: (rawId) => core.processManager.liveness(resolveClawDaemonDir(makeChestnutRoot(core.chestnutRoot), makeClawId(rawId), createInternalSystemMotionAccess('read'))),
               ensureDaemon: async (rawId) => {
-                const daemonDir = resolveClawDaemonDir(
+                const daemonDir = resolveClawDaemonDir(makeChestnutRoot(core.chestnutRoot), 
                   makeClawId(rawId),
                   createInternalSystemMotionAccess('read'),
                 );
@@ -472,7 +472,7 @@ export async function createMotionAddons(
                 );
               },
               stopDaemon: (rawId) => {
-                const daemonDir = resolveClawDaemonDir(
+                const daemonDir = resolveClawDaemonDir(makeChestnutRoot(core.chestnutRoot), 
                   makeClawId(rawId),
                   createInternalSystemMotionAccess('read'),
                 );

@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getChestnutRoot } from '../helpers/instance-root.js';
+
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
@@ -10,7 +12,7 @@ import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../utils/temp.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
-const deps = { fsFactory };
+const deps = { fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } };
 let tempDir: string;
 
 beforeEach(() => {

@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getChestnutRoot } from '../../helpers/instance-root.js';
+
 import * as fs from 'node:fs';
 import {
   createLLMConfigurationDocumentStore,
@@ -15,7 +17,7 @@ import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../../utils/temp.js';
 import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
 
-const deps = { fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }) };
+const deps = { fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }), get chestnutRoot(): string { return getChestnutRoot(); } };
 let projectDir: string;
 let configPath: string;
 
@@ -54,7 +56,7 @@ async function awaitBarrier(promise: Promise<void>, label: string): Promise<void
 beforeEach(() => {
   projectDir = createTrackedTempDirSync('chestnut-provider-replace-failure-');
   vi.stubEnv('CHESTNUT_ROOT', projectDir);
-  configPath = getLLMConfigurationPath();
+  configPath = getLLMConfigurationPath(getChestnutRoot());
 });
 
 afterEach(() => {
@@ -94,7 +96,7 @@ describe('provider replace transaction failures', () => {
             throw error;
           }
         }
-      })({ baseDir }),
+      })({ baseDir }), get chestnutRoot(): string { return getChestnutRoot(); },
     };
     const competitor = createLLMConfigurationDocumentStore(competitorDeps);
     const staleCommit = competitor.commitExplicitProvider(
@@ -130,7 +132,7 @@ describe('provider replace transaction failures', () => {
           }
           return super.writeAtomicSync(relativePath, content);
         }
-      })({ baseDir }),
+      })({ baseDir }), get chestnutRoot(): string { return getChestnutRoot(); },
     };
     const store = createLLMConfigurationDocumentStore(faultDeps);
     await store.commitExplicitProvider({ kind: 'initialize' }, provider('before'));
@@ -179,7 +181,7 @@ describe('provider replace transaction failures', () => {
           }
           return actual;
         }
-      })({ baseDir }),
+      })({ baseDir }), get chestnutRoot(): string { return getChestnutRoot(); },
     };
     const store = createLLMConfigurationDocumentStore(faultDeps);
     await store.commitExplicitProvider({ kind: 'initialize' }, provider('before'));

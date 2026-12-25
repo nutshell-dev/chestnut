@@ -466,7 +466,7 @@ async function attemptMotionRestart(
     //     (a) 真 stale PID 文件 → safe to ignore (audit captures)
     //     (b) motion 仍活（race / 另 watchdog instance spawn 中）→ spawn 抛 ProcessSpawnConflictError、捕获后 reset 计数
     //   - cleanup 失败不阻塞 respawn / spawn 自身判 race / failure 仅 audit observability
-    await pm.stop(resolveClawDaemonDir(
+    await pm.stop(resolveClawDaemonDir(getWatchdogChestnutRoot(), 
       MOTION_CLAW_ID,
       createInternalSystemMotionAccess('stop'),
       'stop',
@@ -478,7 +478,7 @@ async function attemptMotionRestart(
     // Phase 1464 Step B: spawn specification 归 Daemon 唯一 owner；CLI 入口与
     // watchdog 统一经 createDaemonSpawnOptions 取得 log/env/cwd 协议（phase 458
     // 显式 cwd 语义由 helper 兑现，不再本地组装）。
-    const pid = await pm.spawn(resolveClawDaemonDir(
+    const pid = await pm.spawn(resolveClawDaemonDir(getWatchdogChestnutRoot(), 
       MOTION_CLAW_ID,
       createInternalSystemMotionAccess('start'),
       'start',
@@ -631,7 +631,7 @@ export async function runWatchdogLoop(
       return;
     }
     // 1. Check motion liveness
-    const status = pm.liveness(resolveClawDaemonDir(
+    const status = pm.liveness(resolveClawDaemonDir(getWatchdogChestnutRoot(), 
       MOTION_CLAW_ID,
       createInternalSystemMotionAccess('read'),
     ));
@@ -716,7 +716,7 @@ export async function runWatchdogLoop(
     if (supervisionCoverage.kind === 'known') {
       presentClawIds = [...supervisionCoverage.clawIds];
       for (const clawId of presentClawIds) {
-        if (pm.liveness(resolveClawDaemonDir(clawId)).kind === 'alive') {
+        if (pm.liveness(resolveClawDaemonDir(getWatchdogChestnutRoot(), clawId)).kind === 'alive') {
           aliveIds.push(clawId);
         }
       }
@@ -744,7 +744,7 @@ export async function runWatchdogLoop(
     // waiting/pending never restarts, stopped suppresses it, and unknown is not
     // healthy. External SIGTERM leaves the running intent intact, so the next
     // eligible observation resumes the normal backoff path.
-    const motionLifecycle = pm.inspectLifecycle(resolveClawDaemonDir(
+    const motionLifecycle = pm.inspectLifecycle(resolveClawDaemonDir(getWatchdogChestnutRoot(), 
       MOTION_CLAW_ID,
       createInternalSystemMotionAccess('read'),
     ));

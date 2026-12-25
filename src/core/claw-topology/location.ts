@@ -13,8 +13,8 @@
  * CLI 资源路径与 audit 落点统一消费本出口（Step C）。
  */
 
-import { getClawDir, getNamedSubrootDir, getRelativeClawDir } from '../../foundation/claw-identity/index.js';
-import type { ClawId } from '../../foundation/claw-identity/index.js';
+import { resolveClawDir, resolveNamedSubrootDir, getRelativeClawDir } from '../../foundation/claw-identity/index.js';
+import type { ChestnutRoot, ClawId } from '../../foundation/claw-identity/index.js';
 import { MOTION_CLAW_ID } from './motion-claw-id.js';
 import {
   requireMotionAccess,
@@ -45,11 +45,12 @@ export function isMotionClawLocation(location: ClawLocation): boolean {
 }
 
 export function resolveClawLocation(
+  chestnutRoot: ChestnutRoot,
   clawId: ClawId,
   motionAccess?: MotionAccessCapability,
   operation: MotionOperation = 'read',
 ): ClawLocation {
-  if (clawId !== MOTION_CLAW_ID) return { kind: 'claw', clawDir: getClawDir(clawId) };
+  if (clawId !== MOTION_CLAW_ID) return { kind: 'claw', clawDir: resolveClawDir(chestnutRoot, clawId) };
   requireMotionAccess(motionAccess, operation, 'resolve-claw-location');
-  return { kind: 'motion', clawDir: getNamedSubrootDir(MOTION_CLAW_ID) };
+  return { kind: 'motion', clawDir: resolveNamedSubrootDir(chestnutRoot, MOTION_CLAW_ID) };
 }

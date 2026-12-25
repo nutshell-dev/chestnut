@@ -6,6 +6,7 @@
  */
 
 import type { FileSystem } from '../foundation/fs/index.js';
+import { getCliChestnutRoot } from './instance-root.js';
 import {
   deriveCredentialRef,
   isCredentialsError,
@@ -39,7 +40,7 @@ export async function storeKeyAsCredential(
 ): Promise<string> {
   const trimmed = input.trim();
   const ref = ctx.envVar ?? deriveCredentialRef(ctx.seed ?? 'primary');
-  const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory, env: process.env });
+  const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory, chestnutRoot: getCliChestnutRoot(), env: process.env });
   try {
     const result = await storeCredentialInput(
       authentication,

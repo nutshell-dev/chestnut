@@ -26,11 +26,7 @@ export {
 // Phase 1930 Step B：workspace root（父目录身份）公开 API 退役，跨模块只传 ChestnutRoot。
 export {
   CONFIG_YAML_FILE,
-  getChestnutRoot,
-  getNamedSubrootDir,
-  getClawDir,
   getRelativeClawDir,
-  getClawConfigPath,
   makeChestnutRoot,
   resolveChestnutRoot,
   resolveChestnutRootFromHost,

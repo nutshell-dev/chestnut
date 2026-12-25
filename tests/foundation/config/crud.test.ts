@@ -1,3 +1,4 @@
+import { getClawConfigPath } from '../../helpers/instance-root.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -5,7 +6,6 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
-import { getClawConfigPath } from '../../../src/foundation/claw-identity/index.js';
 
 const { loadGlobalConfig, loadClawConfig, patchGlobalConfigPrimary } = await import('../../../src/assembly/config/config-load.js');
 const { resolveLLMConfig } = await import('../../../src/core/llm-configuration/index.js');

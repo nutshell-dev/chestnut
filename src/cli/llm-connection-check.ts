@@ -1,5 +1,6 @@
 /** Whole-configuration connection checks and the primary repair compatibility entry. */
 import type * as readline from 'readline';
+import { getCliChestnutRoot } from './instance-root.js';
 import type { LLMConfigurationAdmin, LLMConfigSnapshot } from '../core/llm-configuration/index.js';
 import {
   createAuthenticationCapability,
@@ -47,9 +48,9 @@ export async function checkLLMConnection(deps: LLMConfigDeps): Promise<
   { ok: true; model: string; identity: string } |
   { ok: false; errorType: LLMErrorType; message: string; provider: string; identity: string }
 > {
-  const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory, env: process.env });
+  const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory, chestnutRoot: getCliChestnutRoot(), env: process.env });
   const snapshot = snapshotLLMConfig(deps.llmConfiguration.loadGlobal(), undefined, {
-    credentials: createAuthenticationCapability({ fsFactory: deps.fsFactory, env: process.env }),
+    credentials: createAuthenticationCapability({ fsFactory: deps.fsFactory, chestnutRoot: getCliChestnutRoot(), env: process.env }),
   });
   return probeLLMConnection(snapshot, { authentication });
 }

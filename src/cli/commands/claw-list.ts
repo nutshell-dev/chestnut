@@ -137,7 +137,7 @@ export async function listCommand(deps: ClawCommandDeps, opts?: { json?: boolean
   }
 
   async function readPidField(clawName: string): Promise<FieldValue> {
-    const daemonDir = resolveClawDaemonDir(makeClawId(clawName), getCapturedCliMotionAccess('read'));
+    const daemonDir = resolveClawDaemonDir(getCliChestnutRoot(), makeClawId(clawName), getCapturedCliMotionAccess('read'));
     try {
       const spawning = processManager.inspectSpawning(daemonDir);
       if (spawning.status === 'ok') {
@@ -183,7 +183,7 @@ export async function listCommand(deps: ClawCommandDeps, opts?: { json?: boolean
 
   for (const entry of entries) {
     const isMotion = entry === MOTION_CLAW_ID;
-    const clawFs = deps.fsFactory(resolveClawLocation(
+    const clawFs = deps.fsFactory(resolveClawLocation(getCliChestnutRoot(), 
       makeClawId(entry),
       getCapturedCliMotionAccess('read'),
     ).clawDir);
@@ -192,7 +192,7 @@ export async function listCommand(deps: ClawCommandDeps, opts?: { json?: boolean
       continue;
     }
     {
-      const liveness = processManager.liveness(resolveClawDaemonDir(
+      const liveness = processManager.liveness(resolveClawDaemonDir(getCliChestnutRoot(), 
         makeClawId(entry),
         getCapturedCliMotionAccess('read'),
       ));
@@ -264,7 +264,7 @@ export async function listCommand(deps: ClawCommandDeps, opts?: { json?: boolean
 
   // Helper: get a FileSystem scoped to a specific claw directory
   function clawFsForClaw(name: string): FileSystem {
-    return deps.fsFactory(resolveClawLocation(
+    return deps.fsFactory(resolveClawLocation(getCliChestnutRoot(), 
       makeClawId(name),
       getCapturedCliMotionAccess('read'),
     ).clawDir);

@@ -14,7 +14,7 @@
  * （resolver 文件已随 phase 1893 删除：694 直调化后零运行消费。）
  */
 
-import type { ClawId } from '../../foundation/claw-identity/index.js';
+import type { ChestnutRoot, ClawId } from '../../foundation/claw-identity/index.js';
 import { type DaemonDir, makeDaemonDirFromLocation } from '../../foundation/process-manager/index.js';
 import { resolveClawLocation } from './location.js';
 import type { MotionAccessCapability, MotionOperation } from './motion-access.js';
@@ -32,10 +32,11 @@ import type { MotionAccessCapability, MotionOperation } from './motion-access.js
  * 构造；本函数只解析位置。
  */
 export function resolveClawDaemonDir(
+  chestnutRoot: ChestnutRoot,
   clawId: ClawId,
   motionAccess?: MotionAccessCapability,
   operation: MotionOperation = 'read',
 ): DaemonDir {
-  const clawDir = resolveClawLocation(clawId, motionAccess, operation).clawDir;
+  const clawDir = resolveClawLocation(chestnutRoot, clawId, motionAccess, operation).clawDir;
   return makeDaemonDirFromLocation({ kind: 'local', clawDir });
 }

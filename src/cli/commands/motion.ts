@@ -223,7 +223,7 @@ export async function chatCommand(deps: MotionRuntimeDeps): Promise<void> {
 
   await runChatViewport({
     clawId: MOTION_CLAW_ID,
-    location: resolveClawLocation(MOTION_CLAW_ID, getCapturedCliMotionAccess('start'), 'start'),
+    location: resolveClawLocation(getCliChestnutRoot(), MOTION_CLAW_ID, getCapturedCliMotionAccess('start'), 'start'),
     label: MOTION_CLAW_ID,
     audit: systemAudit,
     fsFactory: deps.fsFactory,
@@ -231,7 +231,7 @@ export async function chatCommand(deps: MotionRuntimeDeps): Promise<void> {
       const pm = createProcessManagerForCLI({ ...deps, baseDir: getCliChestnutRoot() });
       // Phase 1936 Step B: ensureDaemon 改由 viewport 在 TUI 可见后后台运行，
       // 启动中/失败文案归 viewport 系统消息——本回调不再 console.log（会破坏 TUI 帧）。
-      const daemonDir = resolveClawDaemonDir(
+      const daemonDir = resolveClawDaemonDir(getCliChestnutRoot(), 
         MOTION_CLAW_ID,
         getCapturedCliMotionAccess('start'),
         'start',
@@ -298,7 +298,7 @@ export async function stopCommand(
   const pm = createProcessManagerForCLI({ ...deps, baseDir: getCliChestnutRoot() });
 
   console.log('Stopping Motion daemon...');
-  const motionDaemonDir = resolveClawDaemonDir(
+  const motionDaemonDir = resolveClawDaemonDir(getCliChestnutRoot(), 
     MOTION_CLAW_ID,
     getCapturedCliMotionAccess('stop'),
     'stop',

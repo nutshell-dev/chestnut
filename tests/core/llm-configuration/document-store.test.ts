@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getChestnutRoot } from '../../helpers/instance-root.js';
+
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as yaml from 'js-yaml';
@@ -28,7 +30,7 @@ import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../../utils/temp.js';
 
 const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
-const deps = { fsFactory, env: process.env };
+const deps = { fsFactory, env: process.env, get chestnutRoot(): string { return getChestnutRoot(); } };
 const ENTRY_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 let projectDir: string;
@@ -77,7 +79,7 @@ describe('LLM configuration document reads', () => {
     const store = makeStore();
     const source = referencedSource();
     store.createFromSource(source, 'test-seed');
-    const before = fs.readFileSync(getLLMConfigurationPath(), 'utf8');
+    const before = fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8');
 
     const raw = store.read();
 
@@ -86,12 +88,12 @@ describe('LLM configuration document reads', () => {
     expect(raw.primary.extra_headers).toBeUndefined();
     expect(raw.primary.temperature).toBeUndefined();
     expect(raw.retry_attempts).toBeUndefined();
-    expect(fs.readFileSync(getLLMConfigurationPath(), 'utf8')).toBe(before);
+    expect(fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8')).toBe(before);
   });
 
   it('旧文档 read/readResolved 只读兼容，不生成 entry_id 或写盘', () => {
     const source = referencedSource();
-    const configPath = getLLMConfigurationPath();
+    const configPath = getLLMConfigurationPath(getChestnutRoot());
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
     fs.writeFileSync(configPath, yaml.dump({ ...source, schema_version: 1, revision: 4 }));
     const before = fs.readFileSync(configPath, 'utf8');
@@ -109,7 +111,7 @@ describe('LLM configuration document reads', () => {
     const existingId = 'f66ad270-2747-4b0e-b2e2-e08dd768b6f8';
     const source = referencedSource();
     source.primary.entry_id = existingId;
-    const configPath = getLLMConfigurationPath();
+    const configPath = getLLMConfigurationPath(getChestnutRoot());
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
     fs.writeFileSync(configPath, yaml.dump({ ...source, schema_version: 1, revision: 4 }));
     const store = makeStore();
@@ -171,7 +173,7 @@ describe('LLM configuration document reads', () => {
   it('workspace 文件轮换在 config revision 不变时产生新 credential fact 与 operational identity', async () => {
     vi.stubEnv('LLM_DOCUMENT_TEST_KEY', undefined);
     vi.stubEnv('LLM_DOCUMENT_TEST_HEADER', undefined);
-    const setup = createAuthenticationSetup({ fsFactory, env: {} });
+    const setup = createAuthenticationSetup({ fsFactory, env: {}, get chestnutRoot(): string { return getChestnutRoot(); } });
     await setup.set('LLM_DOCUMENT_TEST_KEY', 'file-secret-one');
     makeStore().createFromSource({
       primary: {
@@ -308,7 +310,7 @@ describe('LLM configuration document mutations', () => {
 
   it('首次业务写在同一 revision 补全所有 ID，后续写保持稳定', async () => {
     const source = referencedSource();
-    const configPath = getLLMConfigurationPath();
+    const configPath = getLLMConfigurationPath(getChestnutRoot());
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
     fs.writeFileSync(configPath, yaml.dump({ ...source, schema_version: 1, revision: 4 }));
     const store = makeStore();
@@ -389,18 +391,18 @@ describe('LLM configuration document mutations', () => {
     const duplicateId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     const store = makeStore();
     store.createFromSource(referencedSource(), 'entry-id-duplicate-write');
-    const before = fs.readFileSync(getLLMConfigurationPath(), 'utf8');
+    const before = fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8');
 
     await expect(store.mutate(fresh => ({
       ...fresh,
       primary: { ...fresh.primary, entry_id: duplicateId },
       fallbacks: [{ ...fresh.fallbacks![0]!, entry_id: duplicateId }],
     }))).rejects.toBeInstanceOf(LLMProviderEntryIdAlreadyExistsError);
-    expect(fs.readFileSync(getLLMConfigurationPath(), 'utf8')).toBe(before);
+    expect(fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8')).toBe(before);
     expect(store.readRevision().revision).toBe(1);
 
     const legacy = referencedSource();
-    fs.writeFileSync(getLLMConfigurationPath(), yaml.dump({
+    fs.writeFileSync(getLLMConfigurationPath(getChestnutRoot()), yaml.dump({
       ...legacy,
       primary: { ...legacy.primary, preset: 'anthropic', entry_id: duplicateId },
       fallbacks: [{ ...legacy.fallbacks![0]!, entry_id: duplicateId }],
@@ -413,8 +415,8 @@ describe('LLM configuration document mutations', () => {
   it('非法 entry_id 在 legacy raw fallback 读取同样明确拒绝', () => {
     const store = makeStore();
     const source = referencedSource();
-    fs.mkdirSync(path.dirname(getLLMConfigurationPath()), { recursive: true });
-    fs.writeFileSync(getLLMConfigurationPath(), yaml.dump({
+    fs.mkdirSync(path.dirname(getLLMConfigurationPath(getChestnutRoot())), { recursive: true });
+    fs.writeFileSync(getLLMConfigurationPath(getChestnutRoot()), yaml.dump({
       ...source,
       primary: { ...source.primary, preset: 'anthropic', entry_id: 'not-a-uuid' },
       schema_version: 1,
@@ -428,21 +430,21 @@ describe('LLM configuration document mutations', () => {
   it('正常 mutate/commit 拒绝空标签，raw 历史读取仍可用', async () => {
     const store = makeStore();
     store.createFromSource(referencedSource(), 'labels-required');
-    const before = fs.readFileSync(getLLMConfigurationPath(), 'utf8');
+    const before = fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8');
 
     await expect(store.patchPrimary({ label: undefined }))
       .rejects.toBeInstanceOf(LLMConfigurationLabelRequiredError);
     await expect(store.commitExplicitProvider({ kind: 'initialize' }, {
       ...referencedSource().primary, label: undefined,
     })).rejects.toBeInstanceOf(LLMConfigurationLabelRequiredError);
-    expect(fs.readFileSync(getLLMConfigurationPath(), 'utf8')).toBe(before);
+    expect(fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8')).toBe(before);
   });
 
   it('历史双无名条目按 revision/slot/fingerprint 逐条补名，冲突零写入', async () => {
     const store = makeStore();
     const source = referencedSource();
-    fs.mkdirSync(path.dirname(getLLMConfigurationPath()), { recursive: true });
-    fs.writeFileSync(getLLMConfigurationPath(), yaml.dump({
+    fs.mkdirSync(path.dirname(getLLMConfigurationPath(getChestnutRoot())), { recursive: true });
+    fs.writeFileSync(getLLMConfigurationPath(getChestnutRoot()), yaml.dump({
       primary: { ...source.primary, label: undefined, provider_id: 'custom:shared' },
       fallbacks: [{ ...source.fallbacks![0]!, label: undefined, provider_id: 'custom:shared' }],
       schema_version: 1,
@@ -455,14 +457,14 @@ describe('LLM configuration document mutations', () => {
     expect(initial.fallbacks?.[0]?.entry_id).toBeUndefined();
     expect(() => store.readSnapshot()).toThrow(LLMConfigurationLabelRequiredError);
 
-    const beforeFailedGuard = fs.readFileSync(getLLMConfigurationPath(), 'utf8');
+    const beforeFailedGuard = fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8');
     await expect(store.assignMissingLabel({
       slot: { role: 'primary' },
       expectedRevisionId: '1',
       expectedFingerprint: 'stale-target',
       label: 'named-primary',
     })).rejects.toBeInstanceOf(LLMProviderTargetChangedError);
-    expect(fs.readFileSync(getLLMConfigurationPath(), 'utf8')).toBe(beforeFailedGuard);
+    expect(fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8')).toBe(beforeFailedGuard);
 
     const primary = await store.assignMissingLabel({
       slot: { role: 'primary' },
@@ -479,7 +481,7 @@ describe('LLM configuration document mutations', () => {
     expect(primary.document.fallbacks?.[0]?.entry_id).toMatch(ENTRY_ID_PATTERN);
     expect(() => store.readSnapshot()).toThrow(LLMConfigurationLabelRequiredError);
 
-    const beforeConflict = fs.readFileSync(getLLMConfigurationPath(), 'utf8');
+    const beforeConflict = fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8');
     await expect(store.assignMissingLabel({
       slot: { role: 'fallback', index: 0 },
       expectedRevisionId: '1',
@@ -498,7 +500,7 @@ describe('LLM configuration document mutations', () => {
       expectedFingerprint: llmProviderTargetFingerprint(primary.document, { role: 'fallback', index: 0 }),
       label: 'named-primary',
     })).rejects.toBeInstanceOf(LLMProviderLabelAlreadyExistsError);
-    expect(fs.readFileSync(getLLMConfigurationPath(), 'utf8')).toBe(beforeConflict);
+    expect(fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8')).toBe(beforeConflict);
 
     const fallback = await store.assignMissingLabel({
       slot: { role: 'fallback', index: 0 },
@@ -515,7 +517,7 @@ describe('LLM configuration document mutations', () => {
 
 describe('migrateLegacyDocument', () => {
   function writeRawDocument(source: unknown, revision: number, schemaVersion = 1): void {
-    const configPath = getLLMConfigurationPath();
+    const configPath = getLLMConfigurationPath(getChestnutRoot());
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
     fs.writeFileSync(configPath, yaml.dump({
       ...(source as Record<string, unknown>),
@@ -583,7 +585,7 @@ describe('migrateLegacyDocument', () => {
     const evidencePath = path.join(
       projectDir, '.chestnut', 'llm', 'migration', `${migrated.migrationId}.yaml`,
     );
-    const targetBefore = fs.readFileSync(getLLMConfigurationPath(), 'utf8');
+    const targetBefore = fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8');
     const evidenceBefore = fs.readFileSync(evidencePath, 'utf8');
     expect(evidenceBefore).not.toContain('sk-document-migration-secret');
     expect(evidenceBefore).not.toContain('document-header-secret');
@@ -595,7 +597,7 @@ describe('migrateLegacyDocument', () => {
     });
 
     await expect(store.migrateLegacyDocument()).resolves.toEqual({ outcome: 'noop' });
-    expect(fs.readFileSync(getLLMConfigurationPath(), 'utf8')).toBe(targetBefore);
+    expect(fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8')).toBe(targetBefore);
     expect(fs.readFileSync(evidencePath, 'utf8')).toBe(evidenceBefore);
     expect(store.readRevision().revision).toBe(8);
   });
@@ -616,9 +618,9 @@ describe('migrateLegacyDocument', () => {
   ])('不支持旧连接 $name 停写并保留 revision/原文', async ({ code, primary }) => {
     const source = { primary };
     writeRawDocument(source, 12);
-    const before = fs.readFileSync(getLLMConfigurationPath(), 'utf8');
+    const before = fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8');
     await expect(makeStore().migrateLegacyDocument()).rejects.toMatchObject({ code });
-    expect(fs.readFileSync(getLLMConfigurationPath(), 'utf8')).toBe(before);
+    expect(fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8')).toBe(before);
     expect(makeStore().readRevision().revision).toBe(12);
     expect(readLLMMigrationRecord(deps, documentMigrationId(source))).toMatchObject({
       outcome: 'failed', source_revision: 12, target_write: 'not_written', migration_error: `${code}: primary`,
@@ -640,7 +642,7 @@ describe('migrateLegacyDocument', () => {
     const crashingDeps = {
       fsFactory: (baseDir: string) => new (class extends NodeFileSystem {
         override writeAtomicSync(relativePath: string, content: string) {
-          if (this.resolve(relativePath) === getLLMConfigurationPath()) {
+          if (this.resolve(relativePath) === getLLMConfigurationPath(getChestnutRoot())) {
             pending = readLLMMigrationRecord(deps, id);
           }
           if (this.resolve(relativePath) === evidencePath && content.includes('outcome: migrated')) {
@@ -648,7 +650,7 @@ describe('migrateLegacyDocument', () => {
           }
           return super.writeAtomicSync(relativePath, content);
         }
-      })({ baseDir }),
+      })({ baseDir }), get chestnutRoot(): string { return getChestnutRoot(); },
     };
 
     await expect(createLLMConfigurationDocumentStore(crashingDeps).migrateLegacyDocument())
@@ -682,7 +684,7 @@ describe('migrateLegacyDocument', () => {
 
   it('不存在的 shared 文档 no-op，不创建配置', async () => {
     await expect(makeStore().migrateLegacyDocument()).resolves.toEqual({ outcome: 'noop' });
-    expect(fs.existsSync(getLLMConfigurationPath())).toBe(false);
+    expect(fs.existsSync(getLLMConfigurationPath(getChestnutRoot()))).toBe(false);
   });
 
   it('未知 preset fail-closed，源 bytes/revision 不变且失败证据无 secret', async () => {
@@ -695,11 +697,11 @@ describe('migrateLegacyDocument', () => {
       },
     };
     writeRawDocument(source, 11);
-    const before = fs.readFileSync(getLLMConfigurationPath(), 'utf8');
+    const before = fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8');
 
     await expect(makeStore().migrateLegacyDocument()).rejects.toBeInstanceOf(LegacyPresetMigrationError);
 
-    expect(fs.readFileSync(getLLMConfigurationPath(), 'utf8')).toBe(before);
+    expect(fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8')).toBe(before);
     expect(yaml.load(before)).toMatchObject({ revision: 11 });
     const id = documentMigrationId(source);
     expect(readLLMMigrationRecord(deps, id)).toMatchObject({
@@ -732,11 +734,11 @@ describe('migrateLegacyDocument', () => {
       },
     };
     writeRawDocument(source, 9, 2);
-    const before = fs.readFileSync(getLLMConfigurationPath(), 'utf8');
+    const before = fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8');
 
     await expect(makeStore().migrateLegacyDocument()).rejects.toThrow();
 
-    expect(fs.readFileSync(getLLMConfigurationPath(), 'utf8')).toBe(before);
+    expect(fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8')).toBe(before);
     const id = documentMigrationId(source);
     expect(readLLMMigrationRecord(deps, id)).toMatchObject({
       outcome: 'failed',
@@ -836,7 +838,7 @@ describe('commitExplicitProvider', () => {
             }
             return super.writeAtomicSync(relativePath, content);
           }
-        })({ baseDir }),
+        })({ baseDir }), get chestnutRoot(): string { return getChestnutRoot(); },
       };
       const store = createLLMConfigurationDocumentStore(uncertainDeps);
 
@@ -877,7 +879,7 @@ describe('commitExplicitProvider', () => {
   it('锁内 label/CAS 失败不写盘；legacy preset 不能绕过显式提交边界', async () => {
     const store = makeStore();
     await store.commitExplicitProvider({ kind: 'initialize' }, explicitProvider('first'));
-    const before = fs.readFileSync(getLLMConfigurationPath(), 'utf8');
+    const before = fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8');
 
     await expect(store.commitExplicitProvider({ kind: 'fallback' }, explicitProvider('first')))
       .rejects.toBeInstanceOf(LLMProviderLabelAlreadyExistsError);
@@ -887,7 +889,7 @@ describe('commitExplicitProvider', () => {
       preset: 'anthropic', model: 'claude', api_key: '${LLM_DOCUMENT_TEST_KEY}',
     } as unknown as SharedLLMInput['primary'])).rejects.toThrow();
 
-    expect(fs.readFileSync(getLLMConfigurationPath(), 'utf8')).toBe(before);
+    expect(fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8')).toBe(before);
     expect(store.readRevision().revision).toBe(1);
   });
 });
@@ -898,12 +900,12 @@ describe('createFromSource migration', () => {
     const source = referencedSource();
     const migrationId = 'migration-idempotent';
     store.createFromSource(source, migrationId);
-    const before = fs.readFileSync(getLLMConfigurationPath(), 'utf8');
+    const before = fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8');
     const firstEvidence = readLLMMigrationRecord(deps, migrationId);
 
     store.createFromSource(source, migrationId);
 
-    expect(fs.readFileSync(getLLMConfigurationPath(), 'utf8')).toBe(before);
+    expect(fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8')).toBe(before);
     expect(store.read()).toEqual({ ...source, schema_version: 1, revision: 1 });
     expect(readLLMMigrationRecord(deps, migrationId)).toEqual(firstEvidence);
     expect(firstEvidence).toMatchObject({
@@ -918,7 +920,7 @@ describe('createFromSource migration', () => {
     const original = referencedSource();
     store.createFromSource(original, 'test-seed');
     const beforeDocument = store.read();
-    const beforeBytes = fs.readFileSync(getLLMConfigurationPath(), 'utf8');
+    const beforeBytes = fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8');
     const conflicting: SharedLLMInput = {
       ...original,
       primary: { ...original.primary, model: 'conflicting-model' },
@@ -928,7 +930,7 @@ describe('createFromSource migration', () => {
       .toThrowError(LLMConfigurationMigrationError);
 
     expect(store.read()).toEqual(beforeDocument);
-    expect(fs.readFileSync(getLLMConfigurationPath(), 'utf8')).toBe(beforeBytes);
+    expect(fs.readFileSync(getLLMConfigurationPath(getChestnutRoot()), 'utf8')).toBe(beforeBytes);
     expect(readLLMMigrationRecord(deps, 'migration-conflict')).toBeUndefined();
   });
 
@@ -966,7 +968,7 @@ describe('createFromSource migration', () => {
       target_write: 'not_written',
       source_cleanup: 'pending',
     });
-    expect(fs.existsSync(getLLMConfigurationPath())).toBe(false);
+    expect(fs.existsSync(getLLMConfigurationPath(getChestnutRoot()))).toBe(false);
     const evidencePath = path.join(
       projectDir, '.chestnut', 'llm', 'migration', `${migrationId}.yaml`,
     );
@@ -989,7 +991,7 @@ describe('createFromSource migration', () => {
 
     expect(() => store.createFromSource(source, 'migration-incomplete-preset'))
       .toThrow(LegacyPresetMigrationError);
-    expect(fs.existsSync(getLLMConfigurationPath())).toBe(false);
+    expect(fs.existsSync(getLLMConfigurationPath(getChestnutRoot()))).toBe(false);
     expect(readLLMMigrationRecord(deps, 'migration-incomplete-preset')).toMatchObject({
       target_write: 'not_written',
       migration_error: 'incomplete_mapping: primary',
@@ -1004,7 +1006,7 @@ describe('createFromSource migration', () => {
 
     expect(() => store.createFromSource(source, 'migration-unknown-preset'))
       .toThrow(LegacyPresetMigrationError);
-    expect(fs.existsSync(getLLMConfigurationPath())).toBe(false);
+    expect(fs.existsSync(getLLMConfigurationPath(getChestnutRoot()))).toBe(false);
     const evidence = readLLMMigrationRecord(deps, 'migration-unknown-preset');
     expect(evidence).toMatchObject({
       source_digest: llmConfigurationSourceDigest(source),

@@ -1,3 +1,4 @@
+import { getClawDir } from '../helpers/instance-root.js';
 /**
  * Phase 2257 Step L: S11-S18 through the real daemon driver/coordinator.
  * Process exit is a stub. The daemonCommand case uses real signal registrations,
@@ -38,7 +39,7 @@ import {
   createAgentProcessManager,
   PROCESS_GENERATION_ENV,
 } from '../../src/foundation/process-manager/index.js';
-import { getClawDir } from '../../src/foundation/claw-identity/index.js';
+
 import {
   createShutdownCoordinator,
   decodeDaemonShutdownSummary,
@@ -66,7 +67,6 @@ import { makeAudit } from '../helpers/audit.js';
 import { buildTestGlobalConfig } from '../helpers/global-config.js';
 import { getClawConfigSchema } from '../../src/assembly/config/compose-config.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
-
 
 interface Deferred<T> {
   readonly promise: Promise<T>;

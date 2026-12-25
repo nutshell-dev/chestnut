@@ -58,7 +58,7 @@ describe('L2+ TypeScript compiler-level external boundary gate (phase 2402 step 
       [providerPath]: 'export const p = process.platform;',
       [procExecPath]: "export const allOk = [process.platform, process.arch, process.kill(1), process.pid, process.env.X]; process.on('SIGINT', () => {});",
       'src/cli/__ok__.ts': "export const ok = [process.pid, process.env.X, process.cwd()];",
-      'src/foundation/claw-identity/instance-paths.ts': 'export const ok = [process.env.X, process.cwd()];',
+      'src/foundation/claw-identity/instance-paths.ts': 'export const bad = [process.env.X, process.cwd()];',
     }, { forbiddenProcessMembers: undefined });
     const hits = result.violations.filter(v => v.file === l2Path);
     expect(hits.map(v => [v.line, v.target])).toEqual([
@@ -69,7 +69,7 @@ describe('L2+ TypeScript compiler-level external boundary gate (phase 2402 step 
     expect(hits.every(v => v.kind === 'process-member')).toBe(true);
     expect(result.violations.filter(v => v.file === fsPath).map(v => v.target)).toEqual(['process.on', 'process.kill']);
     expect(result.violations.filter(v => v.file === providerPath).map(v => v.target)).toEqual(['process.platform']);
-    expect(result.violations.some(v => v.file === procExecPath || v.file === 'src/cli/__ok__.ts' || v.file === 'src/foundation/claw-identity/instance-paths.ts')).toBe(false);
+    expect([result.violations.some(v => v.file === procExecPath || v.file === 'src/cli/__ok__.ts'), result.violations.filter(v => v.file === 'src/foundation/claw-identity/instance-paths.ts').map(v => [v.kind, v.target])]).toEqual([false, [['process-member', 'process.env'], ['process-member', 'process.cwd']]]);
   });
 
   it('enforces global crypto/fetch/WebSocket ownership per L1 including globalThis forms and local shadowing safety', () => {

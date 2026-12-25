@@ -1,5 +1,7 @@
 /** Phase 2277: setup protocol ownership and actual OpenAI-compatible SDK paths. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getChestnutRoot } from '../helpers/instance-root.js';
+
 import {
   createExplicitSetupDraft,
   findSetupProvider,
@@ -175,7 +177,7 @@ describe('setup commit protocol consistency', () => {
         { status: 200, headers: { 'content-type': 'text/event-stream' } },
       );
     });
-    const deps = { fsFactory: (baseDir: string) => createNoFsyncFileSystem(baseDir) };
+    const deps = { fsFactory: (baseDir: string) => createNoFsyncFileSystem(baseDir), get chestnutRoot(): string { return getChestnutRoot(); } };
     const store = createLLMConfigurationDocumentStore(deps);
     const probe = makeLLMSetupWorkflowProbe(deps);
     const draft = makeExplicitSetupDraft(createExplicitSetupDraft(findSetupProvider('openai')!, {

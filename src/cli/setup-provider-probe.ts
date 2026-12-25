@@ -8,6 +8,7 @@
  */
 
 import { DEFAULT_LLM_TIMEOUT_MS } from '../foundation/llm-orchestrator/index.js';
+import { getCliChestnutRoot } from './instance-root.js';
 import {
   snapshotLLMProviderDraft,
   type LLMSetupDraft,
@@ -144,7 +145,7 @@ function setupDraftSnapshot(
   draft: LLMSetupDraft,
   probeCandidate: boolean,
 ) {
-  return snapshotLLMProviderDraft({ ...deps, env: process.env }, draft.provider, {
+  return snapshotLLMProviderDraft({ ...deps, chestnutRoot: getCliChestnutRoot(), env: process.env }, draft.provider, {
     ...(probeCandidate ? {
       timeoutMs: Math.min(
         draft.provider.timeout_ms ?? DEFAULT_LLM_TIMEOUT_MS,
@@ -178,7 +179,7 @@ export function makeLLMSetupWorkflowProbe(
       return failure;
     }
     const result = await probeLLMConnection(snapshot, {
-      authentication: createAuthenticationSetup({ fsFactory: deps.fsFactory, env: process.env }),
+      authentication: createAuthenticationSetup({ fsFactory: deps.fsFactory, chestnutRoot: getCliChestnutRoot(), env: process.env }),
     });
     if (result.ok) return { ok: true, model: result.model, snapshot };
     const failure = {

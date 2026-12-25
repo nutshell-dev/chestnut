@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getChestnutRoot } from '../helpers/instance-root.js';
+
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -38,7 +40,7 @@ function makeDeps() {
   return {
     fsFactory,
     rootConfig: createRootConfig({ fsFactory }),
-    llmConfiguration: createLLMConfiguration({ fsFactory }),
+    llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
   };
 }
 function request(action: 'status' | 'select_provider' | 'submit' | 'retry' | 'cancel', payload?: Record<string, unknown>) {

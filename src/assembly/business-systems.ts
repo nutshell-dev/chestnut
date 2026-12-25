@@ -401,7 +401,7 @@ export async function createBusinessSystems(input: BusinessSysInput): Promise<Bu
       defaultSource: MOTION_CLAW_ID,
       authorized: false,
       sink: auditWriter,
-      clawLiveness: (target) => processManager.liveness(resolveClawDaemonDir(makeClawId(target), createInternalSystemMotionAccess('read'))),
+      clawLiveness: (target) => processManager.liveness(resolveClawDaemonDir(chestnutRoot, makeClawId(target), createInternalSystemMotionAccess('read'))),
       formatClawStatusHint,
       clawExists: (target) => parentFs.existsSync(getRelativeClawDir(target)),
       hasActiveContract: (target) => hasActiveContract(fsFactory(path.join(chestnutRoot, getRelativeClawDir(target))), '.'),

@@ -1,3 +1,4 @@
+import { getClawConfigPath, getChestnutRoot } from '../helpers/instance-root.js';
 /**
  * Phase 2321 Step H09: real Assembly injection of the L1 response audit sink.
  *
@@ -16,7 +17,7 @@ import {
   type SharedLLMInput,
 } from '../../src/core/llm-configuration/index.js';
 import { createAuthenticationSetup } from '../../src/core/llm-configuration/setup.js';
-import { getClawConfigPath } from '../../src/foundation/claw-identity/index.js';
+
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import type {
   DurableLLMOrchestratorOwner,
@@ -95,13 +96,13 @@ async function makeFixture(): Promise<Fixture> {
   roots.add(root);
   vi.stubEnv('CHESTNUT_ROOT', root);
   vi.stubEnv(CREDENTIAL_REF, undefined);
-  const authentication = createAuthenticationSetup({ fsFactory, env: {} });
+  const authentication = createAuthenticationSetup({ fsFactory, env: {}, get chestnutRoot(): string { return getChestnutRoot(); } });
   await authentication.set(CREDENTIAL_REF, 'FAKE-KEY');
 
   const rootConfig = createRootConfig({ fsFactory });
   rootConfig.saveGlobalExclusive({ version: '1', llm: sharedSource() });
   const globalConfig = rootConfig.loadGlobal();
-  const store = createLLMConfigurationDocumentStore({ fsFactory });
+  const store = createLLMConfigurationDocumentStore({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } });
   await store.ensureEntryIds();
 
   const clawPath = getClawConfigPath(CLAW_ID);

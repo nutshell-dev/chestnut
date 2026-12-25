@@ -24,7 +24,7 @@ export async function chatCommand(deps: ClawCommandDeps, name: string): Promise<
   const systemAudit = createViewportAudit(deps.fsFactory(clawDir), clawDir);
   await runChatViewport({
     clawId: target.clawId,
-    location: resolveClawLocation(target.clawId, getCapturedCliMotionAccess('start'), 'start'),
+    location: resolveClawLocation(getCliChestnutRoot(), target.clawId, getCapturedCliMotionAccess('start'), 'start'),
     label: name,
     audit: systemAudit,
     fsFactory: deps.fsFactory,
@@ -32,7 +32,7 @@ export async function chatCommand(deps: ClawCommandDeps, name: string): Promise<
       const baseDir = getCliChestnutRoot();
       const pm = createProcessManagerForCLI({ ...deps, baseDir });
       const clawId = target.clawId;
-      const daemonDir = resolveClawDaemonDir(
+      const daemonDir = resolveClawDaemonDir(getCliChestnutRoot(), 
         clawId,
         getCapturedCliMotionAccess('start'),
         'start',

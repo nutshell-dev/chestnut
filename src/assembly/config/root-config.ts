@@ -31,6 +31,7 @@ import type {
 } from './compose-config.js';
 import type { AtomicWriteResult, FileSystem } from '../../foundation/fs/index.js';
 import { createLLMConfiguration } from '../../core/llm-configuration/index.js';
+import { getAssemblyChestnutRoot } from './instance-root.js';
 
 /** RootConfig 只读面：日常 init/start 分支判断与读盘。 */
 export interface RootConfigReader {
@@ -97,7 +98,7 @@ export function createRootConfig(deps: RootConfigDeps): RootConfigAdmin {
     saveGlobalExclusive: (config) => saveGlobalConfigExclusive(deps, config),
     migrateLLMConfiguration: () => migrateRootLLMConfigLocked(deps),
     migrateClawLegacyApiKeys: (configPath) => migrateClawLegacyApiKeys(deps, configPath),
-    migrateLegacyApiKeys: async () => { await createLLMConfiguration({ ...deps, env: process.env }).migrateLegacyApiKeys(); },
+    migrateLegacyApiKeys: async () => { await createLLMConfiguration({ ...deps, chestnutRoot: getAssemblyChestnutRoot(), env: process.env }).migrateLegacyApiKeys(); },
     saveClaw: (configPath, config) => saveClawConfig(deps, configPath, config),
     saveClawExclusive: (configPath, config) => saveClawConfigExclusive(deps, configPath, config),
     getInitializationState: () => getInitializationState(deps),

@@ -1,3 +1,4 @@
+import { getWatchdogNamedSubrootDir } from '../../src/watchdog/instance-root.js';
 /**
  * Phase 1203 Step B: 子进程持有 ownership — generation lifecycle 测试。
  * Phase 1203 Step E: active 目录为唯一 owner authority — liveness-based stale 判断。
@@ -17,11 +18,11 @@ import * as os from 'os';
 import { randomUUID } from 'crypto';
 import { aliveLiveness } from '../helpers/liveness-fixtures.js';
 
-vi.mock('../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/foundation/claw-identity/instance-paths.js')>();
+vi.mock('../../src/watchdog/instance-root.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/watchdog/instance-root.js')>();
   return {
     ...actual,
-    getNamedSubrootDir: vi.fn(),
+    getWatchdogNamedSubrootDir: vi.fn(),
   };
 });
 vi.mock('../../src/assembly/config/config-load.js', async () => ({
@@ -58,7 +59,7 @@ import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import type { ProcessManager } from '../../src/foundation/process-manager/index.js';
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
-import { getNamedSubrootDir } from '../../src/foundation/claw-identity/index.js';
+
 import { readWorkspaceWatchdogConfig } from '../../src/watchdog/workspace-config.js';
 import { WATCHDOG_AUDIT_EVENTS } from '../../src/watchdog/audit-events.js';
 import { WATCHDOG_PATHS } from '../../src/watchdog/layout.js';
@@ -143,7 +144,7 @@ beforeEach(() => {
   chestnutDir = path.join(tmpDir, '.chestnut');
   fs.mkdirSync(path.join(chestnutDir, 'motion', 'logs'), { recursive: true });
   fs.mkdirSync(path.join(chestnutDir, 'logs'), { recursive: true });
-  vi.mocked(getNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
+  vi.mocked(getWatchdogNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
   vi.mocked(readWorkspaceWatchdogConfig).mockReturnValue({
     interval_ms: 5_000,
   });

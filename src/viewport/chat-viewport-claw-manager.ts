@@ -1,4 +1,5 @@
 import * as path from 'path';
+import { getViewportChestnutRoot } from './chat-viewport-utils.js';
 import { decodeUtf8Bytes, formatErr } from "../foundation/node-utils/index.js";
 
 import { getActiveContractTimestamp } from '../core/contract/index.js';
@@ -299,7 +300,7 @@ export const createClawManager = (deps: ClawManagerDeps): ClawManager => {
       }
       const track = clawTrackMap.get(clawId)!;
       try {
-        const daemonDir = resolveClawDaemonDir(makeClawId(clawId));
+        const daemonDir = resolveClawDaemonDir(getViewportChestnutRoot(), makeClawId(clawId));
         const spawning = pm.inspectSpawning(daemonDir);
         if (spawning.status === 'ok') {
           track.daemonStatus = 'starting';

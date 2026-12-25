@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getChestnutRoot } from '../helpers/instance-root.js';
+
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as yaml from 'js-yaml';
@@ -20,7 +22,7 @@ import {
 } from '../utils/temp.js';
 
 const fsFactory = (baseDir: string) => new NodeFileSystem({ baseDir });
-const deps = { fsFactory };
+const deps = { fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } };
 
 let projectDir: string;
 
@@ -283,7 +285,7 @@ describe('legacy root LLM migration', () => {
           if (this.resolve(relativePath) === rootConfigPath()) throw new Error('injected root cleanup failure');
           return super.writeAtomicSync(relativePath, content);
         }
-      })({ baseDir }),
+      })({ baseDir }), get chestnutRoot(): string { return getChestnutRoot(); },
     };
 
     expect(() => loadGlobalConfig(failingDeps)).toThrow('injected root cleanup failure');

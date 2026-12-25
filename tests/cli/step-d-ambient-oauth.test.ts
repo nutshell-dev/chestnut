@@ -10,6 +10,8 @@
  * - init 向导：ambient preset 跳过 key 步骤；OAuth preset 引导登录（缝 mock）。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { getChestnutRoot } from '../helpers/instance-root.js';
+
 import { llmProviderCall } from '../../src/foundation/llm-provider/index.js';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -23,7 +25,7 @@ const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 const commandDeps = {
   fsFactory,
   rootConfig: createRootConfig({ fsFactory }),
-  llmConfiguration: createLLMConfiguration({ fsFactory }),
+  llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
 };
 
 // ── readline mock ──────────────────────────────────────────────────────────────

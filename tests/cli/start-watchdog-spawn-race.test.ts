@@ -19,6 +19,8 @@
  * 此时 winner 才写 ready + activate —— 保证走的是 join 而非 already_ready。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { getChestnutRoot } from '../helpers/instance-root.js';
+
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -229,7 +231,7 @@ describe('start watchdog winner spawn race (phase 1282)', () => {
     const { startCommand } = await import('../../src/cli/commands/start.js');
     const { resolveClawDaemonDir, MOTION_CLAW_ID } = await import('../../src/core/claw-topology/index.js');
 
-    const motionDaemonDir = resolveClawDaemonDir(MOTION_CLAW_ID, createUserMotionAccess('read'));
+    const motionDaemonDir = resolveClawDaemonDir(getChestnutRoot(), MOTION_CLAW_ID, createUserMotionAccess('read'));
 
     // --- Watchdog 侧：真实存活 child + 真实 generation 协议提交 spawning winner ---
     const { audit: winnerAudit } = makeAudit();
@@ -315,7 +317,7 @@ describe('start watchdog winner spawn race (phase 1282)', () => {
     const { startCommand } = await import('../../src/cli/commands/start.js');
     const { resolveClawDaemonDir, MOTION_CLAW_ID } = await import('../../src/core/claw-topology/index.js');
 
-    const motionDaemonDir = resolveClawDaemonDir(MOTION_CLAW_ID, createUserMotionAccess('read'));
+    const motionDaemonDir = resolveClawDaemonDir(getChestnutRoot(), MOTION_CLAW_ID, createUserMotionAccess('read'));
 
     // --- Watchdog 侧：真实存活 child + spawning winner（不写 business.json，
     //     模拟旧 daemon 或早期版本的 watchdog winner）---

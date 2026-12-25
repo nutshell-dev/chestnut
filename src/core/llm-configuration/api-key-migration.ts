@@ -69,6 +69,7 @@ function migrationError(
 export async function migrateLegacyApiKeysAtPath(
   deps: {
     fsFactory(baseDir: string): FileSystem;
+    chestnutRoot: string;
     readonly env?: Readonly<Record<string, string | undefined>>;
   },
   configPath: string,

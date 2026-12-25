@@ -186,7 +186,7 @@ export async function stopAllCommand(
     if (running.length > 0 && !downstreamBlocked) {
       console.log(`Stopping ${running.length} claw(s): ${running.join(', ')}...`);
       await Promise.all(running.map(async name => {
-        const daemonDir = resolveClawDaemonDir(name);
+        const daemonDir = resolveClawDaemonDir(getCliChestnutRoot(), name);
         try {
           // Phase 2280 C02: each stop commits the owner intent first, then
           // targets only the generation + revision observed in that commit.
@@ -244,7 +244,7 @@ export async function stopAllCommand(
     if (!downstreamBlocked) {
       for (const name of running) {
         try {
-          const receipt = await pm.reconcileProcesses(resolveClawDaemonDir(name), {
+          const receipt = await pm.reconcileProcesses(resolveClawDaemonDir(getCliChestnutRoot(), name), {
             cause: 'requested_stop',
             selection: 'retired',
           });

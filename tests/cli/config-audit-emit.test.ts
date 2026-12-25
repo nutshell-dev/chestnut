@@ -6,6 +6,8 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { getChestnutRoot } from '../helpers/instance-root.js';
+
 import * as fs from 'fs';
 import * as path from 'path';
 import { tmpdir } from 'os';
@@ -19,7 +21,7 @@ const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
 const configDeps = {
   fsFactory,
   rootConfig: createRootConfig({ fsFactory }),
-  llmConfiguration: createLLMConfiguration({ fsFactory }),
+  llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
 };
 
 // config provider commands use action('required') → ensureWatchdog at CLI boundary;

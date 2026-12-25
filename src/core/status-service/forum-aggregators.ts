@@ -24,7 +24,7 @@ import {
   type ProcessStartTimeFact,
   type ProcessStartTimeUnavailableReason,
 } from '../../foundation/process-exec/index.js';
-import { makeClawId } from '../../foundation/claw-identity/index.js';
+import { makeClawId, resolveChestnutRoot } from '../../foundation/claw-identity/index.js';
 import { listAuditFiles } from '../../foundation/audit/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { createInboxReader } from '../../foundation/messaging/index.js';
@@ -280,8 +280,9 @@ export async function computeForumStatusView(deps: ForumStatusDeps): Promise<For
   };
 
   // ── System: motion ──
+  const chestnutRoot = resolveChestnutRoot(deps.motionDir, true);
   // phase 1773: liveness discriminant；probe_unavailable/malformed 不伪装 alive
-  const motionLiveness = deps.pm.liveness(resolveClawDaemonDir(
+  const motionLiveness = deps.pm.liveness(resolveClawDaemonDir(chestnutRoot, 
     MOTION_CLAW_ID,
     createInternalSystemMotionAccess('read'),
   ));
@@ -313,7 +314,7 @@ export async function computeForumStatusView(deps: ForumStatusDeps): Promise<For
 
   for (const clawId of allClawIds) {
     try {
-      const s = deps.pm.liveness(resolveClawDaemonDir(makeClawId(clawId)));
+      const s = deps.pm.liveness(resolveClawDaemonDir(chestnutRoot, makeClawId(clawId)));
       if (s.kind !== 'alive') continue;
       trackedPids.push(s.pid);
       const location = deps.clawTopology.resolve(makeClawId(clawId));

@@ -6,6 +6,7 @@
  */
 
 import * as path from 'path';
+import { getViewportChestnutRoot } from './chat-viewport-utils.js';
 import { formatErr } from "../foundation/node-utils/index.js";
 import { getActiveContractTimestamp } from '../core/contract/index.js';
 import { makeClawTrack, buildClawLine, type ClawTrack } from './chat-viewport-claw-line.js';
@@ -113,7 +114,7 @@ export function createRescanClawsDir(deps: RescanClawsDirDeps) {
           deps.clawTrackMap.set(clawId, t);
           let watchStream = false;
           try {
-            const daemonDir = resolveClawDaemonDir(clawId);
+            const daemonDir = resolveClawDaemonDir(getViewportChestnutRoot(), clawId);
             const spawning = deps.pm.inspectSpawning(daemonDir);
             if (spawning.status === 'ok') {
               t.daemonStatus = 'starting';

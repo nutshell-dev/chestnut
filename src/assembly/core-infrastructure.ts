@@ -239,7 +239,7 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
     let llmSnapshot: LLMDurableConfigSnapshot;
     let llmApplication: AssembledConfigApplication;
     try {
-      const configuration = createLLMConfiguration({ fsFactory, env: process.env });
+      const configuration = createLLMConfiguration({ fsFactory, chestnutRoot: resolveChestnutRoot(clawDir, isMotion), env: process.env });
       // Durable handles wait for the shared-document L4 owner and claw Assembly owner.
       await configuration.ensureEntryIds();
       if (!isMotion && clawConfig?.llm?.primary !== undefined) {
@@ -254,7 +254,7 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
         freshClaw,
         {
           clawId,
-          credentials: createAuthenticationCapability({ fsFactory, env: process.env }),
+          credentials: createAuthenticationCapability({ fsFactory, chestnutRoot: resolveChestnutRoot(clawDir, isMotion), env: process.env }),
         },
       );
       llmSnapshot = snapshot;
@@ -313,7 +313,7 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
       const auditLog = auditWriter;
       const llmEvents = createLLMEventSink(auditWriter, streamWriter);
       // setup/assembly 组合闭包内固定创建一次 raw store；公共输出只保留中性 ProviderFactory。
-      const authentication = createAuthenticationSetup({ fsFactory, env: process.env });
+      const authentication = createAuthenticationSetup({ fsFactory, chestnutRoot: resolveChestnutRoot(clawDir, isMotion), env: process.env });
       const credentialStore = llmProviderCredentialRuntime.createStore(authentication);
       const providerFactory: llmProviderCall.ProviderFactory =
         llmProviderCredentialRuntime.createProviderInputFactory(

@@ -1,10 +1,11 @@
+import { getClawDir } from '../../helpers/instance-root.js';
 import { readFileSync } from 'node:fs';
 import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
-import { getClawDir } from '../../../src/foundation/claw-identity/index.js';
+
 import { viewportConfigSchema, VIEWPORT_USER_INPUT_INLINE_MAX_CHARS_DEFAULT } from '../../../src/cli-protocol/index.js';
 import { llmOrchestratorConfigSchema } from '../../../src/core/llm-configuration/config-schema.js';
 import { DEFAULT_RESET_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';

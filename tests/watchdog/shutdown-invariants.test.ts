@@ -1,3 +1,4 @@
+import { getWatchdogNamedSubrootDir } from '../../src/watchdog/instance-root.js';
 /**
  * shutdown invariants — mechanical merge of the following source files
  * (no assertion logic changed):
@@ -12,18 +13,18 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { _resetShutdownGuard, runWatchdogLoop } from '../../src/watchdog/watchdog.js';
 import { createProcessManagerForCLI } from '../../src/foundation/process-manager/factories.js';
-import { getNamedSubrootDir } from '../../src/foundation/claw-identity/index.js';
+
 import { readWorkspaceWatchdogConfig } from '../../src/watchdog/workspace-config.js';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { setTimeout as setTimeoutP } from 'timers/promises';
 import { aliveLiveness } from '../helpers/liveness-fixtures.js';
 import { aliveWatchdogProcessDeps, lifecycleForLiveness } from '../helpers/watchdog-loop.js';
 
-vi.mock('../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/foundation/claw-identity/instance-paths.js')>();
+vi.mock('../../src/watchdog/instance-root.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/watchdog/instance-root.js')>();
   return {
     ...actual,
-    getNamedSubrootDir: vi.fn(),
+    getWatchdogNamedSubrootDir: vi.fn(),
   };
 });
 
@@ -77,7 +78,7 @@ describe('watchdog-shutdown-guard', () => {
       const chestnutDir = path.join(tmpDir, '.chestnut');
       fs.mkdirSync(path.join(chestnutDir, 'motion', 'logs'), { recursive: true });
       fs.mkdirSync(path.join(chestnutDir, 'logs'), { recursive: true });
-      vi.mocked(getNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
+      vi.mocked(getWatchdogNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
       vi.mocked(readWorkspaceWatchdogConfig).mockReturnValue({
         interval_ms: 100,
       });
@@ -150,7 +151,7 @@ describe('handler-idempotent-install', () => {
       const chestnutDir = path.join(tmpDir, '.chestnut');
       fs.mkdirSync(path.join(chestnutDir, 'motion', 'logs'), { recursive: true });
       fs.mkdirSync(path.join(chestnutDir, 'logs'), { recursive: true });
-      vi.mocked(getNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
+      vi.mocked(getWatchdogNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
       vi.mocked(readWorkspaceWatchdogConfig).mockReturnValue({
         interval_ms: 100,
       });

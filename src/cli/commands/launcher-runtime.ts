@@ -29,7 +29,7 @@ export interface LauncherCommandDeps {
 export function readLauncherDaemon(deps: LauncherCommandDeps, name: ClawId = MOTION_CLAW_ID): LauncherDaemonPayload {
   try {
     const pm = createProcessManagerForCLI({ ...deps, baseDir: getCliChestnutRoot() });
-    const daemonDir = resolveClawDaemonDir(name, getCapturedCliMotionAccess('read'));
+    const daemonDir = resolveClawDaemonDir(getCliChestnutRoot(), name, getCapturedCliMotionAccess('read'));
     const liveness = pm.liveness(daemonDir);
     if (liveness.kind === 'alive') {
       const readiness = pm.readiness(daemonDir);
