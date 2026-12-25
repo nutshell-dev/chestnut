@@ -48,3 +48,9 @@ export {
 // Cross-platform owner-only permissions (Phase 2402 Step B)
 export { inspectOwnerOnlyMode, restrictToOwnerSync } from './permissions.js';
 export type { OwnerOnlyModeInspection, OwnerOnlyTargetKind } from './permissions.js';
+
+// Host and portable POSIX path primitives (Phase 2411 Step B)
+export { hostPath } from './host-path.js';
+export type { HostPathPrimitives } from './host-path.js';
+export { posixPath } from './posix-path.js';
+export type { PosixPathPrimitives } from './posix-path.js';
