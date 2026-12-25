@@ -40,6 +40,7 @@ import type {
   SubagentStopQuery,
   SubagentStopRequest,
 } from './execution-types.js';
+import { writeHostStderr } from '../../foundation/process-exec/index.js';
 
 const { ExternalAbortError, isAbortError } = llmProviderAbort;
 
@@ -228,7 +229,7 @@ export class SubagentExecutionRunner implements SubagentRunner {
   private settlementError(error: unknown, ref: SubagentExecutionReference): void {
     // Settlement/close failures cannot be rewritten into a fictitious outcome.
     if (this.options.onObserverError) this.options.onObserverError(error, ref.identity);
-    else process.stderr.write(`[subagent] execution settlement failed for ${ref.identity.runId}/${ref.identity.attemptId}: ${formatErr(error)}\n`);
+    else writeHostStderr(`[subagent] execution settlement failed for ${ref.identity.runId}/${ref.identity.attemptId}: ${formatErr(error)}\n`);
   }
 
   private async drive(

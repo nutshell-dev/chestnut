@@ -4,7 +4,8 @@
  * Disk is authoritative; in-memory writer/reference state is only a projection.
  */
 
-import { hostPath, posixPath } from '../../foundation/fs/index.js';
+import {
+ hostPath, posixPath } from '../../foundation/fs/index.js';
 import { z } from 'zod';
 import {
   isFileNotFound,
@@ -18,6 +19,7 @@ import {
   decodeProcessRef,
   inspectProcessRef,
   type ProcessRef,
+  writeHostStderr,
 } from '../../foundation/process-exec/index.js';
 import { SUBAGENT_AUDIT_EVENTS } from './audit-events.js';
 import { SUBAGENT_EXECUTION_DIR } from './constants.js';
@@ -350,7 +352,7 @@ export class SubagentExecutionStore {
     try {
       this.auditWriter?.write(event, ...columns);
     } catch (error) {
-      process.stderr.write(`[subagent] execution audit failed: ${formatErr(error)}\n`);
+      writeHostStderr(`[subagent] execution audit failed: ${formatErr(error)}\n`);
     }
   }
 

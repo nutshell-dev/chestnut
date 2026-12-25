@@ -17,6 +17,7 @@ import type { TraceId } from '../../foundation/audit/index.js';
 import { clipMessage, clipSummary } from '../../foundation/audit/index.js';
 import { formatErr, utf8ByteLength } from '../../foundation/node-utils/index.js';
 import { SUBAGENT_AUDIT_EVENTS, REACT_LOOP_AUDIT_EVENTS } from './audit-events.js';
+import { writeHostStderr } from '../../foundation/process-exec/index.js';
 
 type PartialAssistantDiscardCause = 'all_providers_failed' | 'idle_timeout' | 'unknown';
 
@@ -90,7 +91,7 @@ export function createSubAgentLifecycleSink(opts: SubAgentLifecycleSinkOptions):
     try {
       auditWriter.write(event, ...cols);
     } catch (auditErr) {
-      process.stderr.write(`[subagent] audit write failed: ${event}: ${formatErr(auditErr)}\n`);
+      writeHostStderr(`[subagent] audit write failed: ${event}: ${formatErr(auditErr)}\n`);
     }
   };
 

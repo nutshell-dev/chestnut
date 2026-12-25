@@ -16,6 +16,7 @@ import { DIALOG_AUDIT_EVENTS } from './audit-events.js';
 import { formatErr } from '../node-utils/index.js';
 import { BlockIdIndex } from './block-id-index.js';
 import { CURRENT_DIALOG_FILE, DIALOG_ARCHIVE_SUBDIR } from './dirs.js';
+import { writeHostStderr } from '../process-exec/index.js';
 
 /** Lookup result discriminated union (phase 147 / 4 级降级路径 + phase 985 io_error + phase 1850 corrupted). */
 export type LookupResult =
@@ -246,7 +247,7 @@ function lookupInArchive(
     entries = fs.listSync(archiveDir);
   } catch (err) {
     if (isFileNotFound(err)) {
-      process.stderr.write(`[dialog-lookup] archive list failed: ${err}\n`); // silent: fallback log, non-critical
+      writeHostStderr(`[dialog-lookup] archive list failed: ${err}\n`); // silent: fallback log, non-critical
       return { found: false, inaccessible: true, ioError: false, corruptedFiles: [] };
     }
     // Phase 990: any non-ENOENT list fault is an I/O error.
@@ -278,7 +279,7 @@ function lookupInArchive(
       raw = fs.readSync(sessionPath);
     } catch (err) {
       if (isFileNotFound(err)) {
-        process.stderr.write(`[dialog-lookup] archive ${entry.name} read failed: ${err}\n`);
+        writeHostStderr(`[dialog-lookup] archive ${entry.name} read failed: ${err}\n`);
         continue;
       }
       // Phase 990: any non-ENOENT read fault is an I/O error.
@@ -456,7 +457,7 @@ function lookupBlockIdInArchive(
     entries = fs.listSync(archiveDir);
   } catch (err) {
     if (isFileNotFound(err)) {
-      process.stderr.write(`[dialog-lookup] archive list failed: ${err}\n`);
+      writeHostStderr(`[dialog-lookup] archive list failed: ${err}\n`);
       return { found: false, ioError: false, corruptedFiles: [] };
     }
     audit?.write?.(
@@ -485,7 +486,7 @@ function lookupBlockIdInArchive(
       raw = fs.readSync(sessionPath);
     } catch (err) {
       if (isFileNotFound(err)) {
-        process.stderr.write(`[dialog-lookup] archive ${entry.name} read failed: ${err}\n`);
+        writeHostStderr(`[dialog-lookup] archive ${entry.name} read failed: ${err}\n`);
         continue;
       }
       audit?.write?.(

@@ -15,6 +15,7 @@
 import { sleep as clockSleep, systemClock } from '../clock/index.js';
 import { getHostTempDirectory, listHostTempEntriesSync, statHostTempFileSync, hostPath } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
+import { writeHostStderr } from '../process-exec/index.js';
 
 export interface AuditReader {
   readonly __brand: 'AuditReader';
@@ -263,17 +264,17 @@ function *parseChunk(chunk: string, opts: ReadOptions): Generator<AuditRecord> {
 function parseLine(line: string): AuditRecord | null {
   const parts = line.split('\t');
   if (parts.length < 3) {
-    process.stderr.write(`[audit-reader] malformed row skipped: ${line.slice(0, 80)}\n`);
+    writeHostStderr(`[audit-reader] malformed row skipped: ${line.slice(0, 80)}\n`);
     return null;
   }
   const ts = parts[0];
   if (!parts[1].startsWith('seq=')) {
-    process.stderr.write(`[audit-reader] missing seq col: ${line.slice(0, 80)}\n`);
+    writeHostStderr(`[audit-reader] missing seq col: ${line.slice(0, 80)}\n`);
     return null;
   }
   const seq = parseInt(parts[1].slice(4), 10);
   if (Number.isNaN(seq)) {
-    process.stderr.write(`[audit-reader] invalid seq: ${line.slice(0, 80)}\n`);
+    writeHostStderr(`[audit-reader] invalid seq: ${line.slice(0, 80)}\n`);
     return null;
   }
   const type = unesc(parts[2]);

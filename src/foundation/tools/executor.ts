@@ -46,6 +46,7 @@ import type {
   ExecuteOptions,
   IToolExecutor,
   ToolExecutorOptions } from './types.js';
+import { writeHostStderr } from '../process-exec/index.js';
 
 const CALLER_SNAPSHOT_ACCESS_GATE_SITE =
   'site=tools/executor:caller_snapshot_access_gate';
@@ -95,7 +96,7 @@ export class ToolExecutorImpl implements IToolExecutor {
     const executionId = newShortUuid();
     const store = new ToolExecutionStore(ctx, executionId);
     const onObserverError = (error: unknown) => {
-      process.stderr.write(`[tools] execution observer failed: ${formatErr(error)}\n`);
+      writeHostStderr(`[tools] execution observer failed: ${formatErr(error)}\n`);
     };
     const reject = async (
       presentedResult: ToolResult,
@@ -149,7 +150,7 @@ export class ToolExecutorImpl implements IToolExecutor {
           `trace_id=${String(ctx.trace_id ?? '')}`,
         );
       } catch (auditError) {
-        process.stderr.write(`[tools] gate denial audit failed: ${formatErr(auditError)}\n`);
+        writeHostStderr(`[tools] gate denial audit failed: ${formatErr(auditError)}\n`);
       }
       return reject(await enforceToolResultBounds(ctx, toolName, {
         success: false,

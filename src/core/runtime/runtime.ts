@@ -5,7 +5,7 @@
  * 详 design/architecture.md + design/modules/l4_runtime.md。
  */
 
-import { getCurrentProcessId } from '../../foundation/process-exec/index.js';
+import { getCurrentProcessId, writeHostStderr } from '../../foundation/process-exec/index.js';
 import { hostPath } from '../../foundation/fs/index.js';
 import { randomHex, sha256Hex } from '../../foundation/node-utils/index.js';
 
@@ -471,7 +471,7 @@ export class Runtime implements RuntimeStopPort {
       `policyRevision=${access.policyRevision}`,
     );
     if (rootBinding.kind === 'committed_with_retention_failure') {
-      process.stderr.write(`[runtime] root access binding is durable; retention failed: ${formatErr(rootBinding.error)}\n`);
+      writeHostStderr(`[runtime] root access binding is durable; retention failed: ${formatErr(rootBinding.error)}\n`);
     } else if (rootBinding.kind !== 'durable') {
       throw new Error(`Runtime root access binding was not durable: ${rootBinding.kind}`, {
         cause: rootBinding.error,

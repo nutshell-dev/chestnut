@@ -46,6 +46,7 @@ import {
   buildVerificationOutcome,
   type SerializableErrorFact,
 } from './verification-outcome.js';
+import { writeHostStderr } from '../../foundation/process-exec/index.js';
 
 /**
  * phase 1829 Z 补修：提交后副作用失败的兜底记录。audit 自身也可能失败——此时降级
@@ -85,7 +86,7 @@ export function recordVerificationSideEffectFailure(
         : detail.error,
     });
   } catch (reportErr) {
-    process.stderr.write(
+    writeHostStderr(
       `[verification] side-effect failure report error: ${JSON.stringify({ detail, auditError, reportError: formatErr(reportErr) })}\n`,
     );
   }

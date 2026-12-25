@@ -49,6 +49,7 @@ import type {
   SubagentStopRequest,
   SubagentTransition,
 } from './execution-types.js';
+import { writeHostStderr } from '../../foundation/process-exec/index.js';
 
 type Listener = (view: SubagentExecutionView) => void;
 
@@ -230,9 +231,9 @@ export class SubagentExecutionReference implements SubagentExecutionRef, Subagen
   private observerError(error: unknown): void {
     try {
       if (this.onObserverError) this.onObserverError(error, this.identity);
-      else process.stderr.write(`[subagent] execution observer failed for ${this.identity.runId}/${this.identity.attemptId}: ${formatErr(error)}\n`);
+      else writeHostStderr(`[subagent] execution observer failed for ${this.identity.runId}/${this.identity.attemptId}: ${formatErr(error)}\n`);
     } catch (nested) {
-      process.stderr.write(`[subagent] observer error handler failed: ${formatErr(nested)}\n`);
+      writeHostStderr(`[subagent] observer error handler failed: ${formatErr(nested)}\n`);
     }
   }
 }

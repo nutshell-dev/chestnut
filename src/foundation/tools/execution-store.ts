@@ -15,6 +15,7 @@ import type {
   ToolExecutionPersistence,
   ToolExecutionWriteEvidence,
 } from './types.js';
+import { writeHostStderr } from '../process-exec/index.js';
 
 export type ToolExecutionFinalDocument = Omit<ToolExecutionFinal, 'persistence'> & {
   readonly persistence: Omit<ToolExecutionPersistence, 'final'>;
@@ -156,7 +157,7 @@ export class ToolExecutionStore {
       );
     } catch (error) {
       // Audit failure is additional degraded evidence on stderr, never a fake durable write.
-      process.stderr.write(`[tools] execution journal audit failed: ${formatErr(error)}\n`);
+      writeHostStderr(`[tools] execution journal audit failed: ${formatErr(error)}\n`);
     }
     return evidence;
   }

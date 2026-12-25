@@ -34,6 +34,7 @@ import {
   buildFailedIntent,
 } from './lifecycle-intent.js';
 import { newShortUuid } from '../../foundation/node-utils/index.js';
+import { writeHostStderr } from '../../foundation/process-exec/index.js';
 
 /**
  * Phase 1878 Step D: 终态 transition（cancel / corrupted / fail）的最小上下文。
@@ -102,7 +103,7 @@ function writeCancellationFailureDiagnostic(
   details: Record<string, string>,
 ): void {
   try {
-    process.stderr.write(
+    writeHostStderr(
       `[contract] cancellation ${stage} error: ${JSON.stringify({ contractId, ...details })}\n`,
     );
   } catch (diagnosticError) {

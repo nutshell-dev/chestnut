@@ -18,6 +18,7 @@ import type { LivenessResult } from '../../../foundation/process-manager/index.j
 import type { TopologyEventSink } from '../types.js';
 import { MESSAGING_AUDIT_EVENTS } from '../../../foundation/messaging/index.js';
 import { CLAW_TOPOLOGY_AUDIT_EVENTS } from '../audit-events.js';
+import { writeHostStderr } from '../../../foundation/process-exec/index.js';
 export const NOTIFY_CLAW_TOOL_NAME = 'notify_claw' as const;
 
 const SAFE_WIRE_TOKEN = /^[A-Za-z0-9._:-]+$/;
@@ -161,7 +162,7 @@ export function createNotifyClawTool(deps: NotifyClawDeps): Tool {
       } catch (auditErr) {
         // Audit failure does NOT invalidate successful delivery.
         // Use fallback logging so operators can still discover the audit gap.
-        process.stderr.write(
+        writeHostStderr(
           `[notify_claw] SENT audit failed after successful delivery to ${to}: ${formatErr(auditErr)}\n`,
         );
       }

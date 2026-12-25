@@ -154,6 +154,7 @@ import {
   serializeCreationIntent,
   recoverUnpublishedCreation,
 } from './creation.js';
+import { writeHostStderr } from '../../foundation/process-exec/index.js';
 
 export {
   type ContractYaml,
@@ -411,7 +412,7 @@ export class ContractSystem implements ContractRuntimeLifecycle {
       emitContractVerifierUnregistered(this.audit, { contractId });
     } catch {
       // silent: tracking is correct but leave a trace for audit subsystem diagnosis
-      process.stderr.write(`[contract] unregister verifier audit failed for ${contractId}\n`);
+      writeHostStderr(`[contract] unregister verifier audit failed for ${contractId}\n`);
     }
   }
 
@@ -1051,7 +1052,7 @@ export class ContractSystem implements ContractRuntimeLifecycle {
               error,
             }));
           } else {
-            process.stderr.write(`[verification] unowned notification failure: ${error}\n`);
+            writeHostStderr(`[verification] unowned notification failure: ${error}\n`);
           }
         }
       },
@@ -1072,7 +1073,7 @@ export class ContractSystem implements ContractRuntimeLifecycle {
           return;
         }
         // Resource-only boot/archive contexts have no active work slot; preserve the fact.
-        process.stderr.write(`[verification] unowned work failure: ${JSON.stringify(failure)}\n`);
+        writeHostStderr(`[verification] unowned work failure: ${JSON.stringify(failure)}\n`);
       },
       assertVerificationOpen: () => this._assertVerificationOpen(),
       runScriptVerification: function(scriptFile: string, contractAbsDir: string) {
@@ -1335,7 +1336,7 @@ export class ContractSystem implements ContractRuntimeLifecycle {
               );
             } catch {
               // best-effort audit: leave stderr trace for diagnosis
-              process.stderr.write(`[contract] boot reconcile in_progress reset audit failed for ${contractId}/${stId}\n`);
+              writeHostStderr(`[contract] boot reconcile in_progress reset audit failed for ${contractId}/${stId}\n`);
             }
           }
 

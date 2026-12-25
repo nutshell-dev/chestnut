@@ -2,6 +2,7 @@ import type { AuditLog } from '../audit/index.js';
 import { formatErr } from '../node-utils/index.js';
 import type { VersionEngineDiagnostic } from '../version-engine/index.js';
 import { SNAPSHOT_AUDIT_EVENTS } from './audit-events.js';
+import { writeHostStderr } from '../process-exec/index.js';
 
 // === INIT_FAILED ===
 type SnapshotInitFailedPayload = {
@@ -112,7 +113,7 @@ export function observeSnapshotEngineDiagnostic(
     emitSnapshotGitStderr(audit, { dir, stderr: audit.message(stderr) });
   } catch (err) {
     try {
-      process.stderr.write(
+      writeHostStderr(
         JSON.stringify({ type: 'snapshot_git_stderr_audit_failed', dir, stderr, error: formatErr(err) }) + '\n',
       );
     } catch {

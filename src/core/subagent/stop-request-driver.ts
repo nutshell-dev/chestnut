@@ -33,6 +33,7 @@ import type {
   SubagentJsonValue,
   SubagentStopReceipt,
 } from './execution-types.js';
+import { writeHostStderr } from '../../foundation/process-exec/index.js';
 
 export { STOP_REQUEST_RECHECK_MS } from './constants.js';
 
@@ -194,7 +195,7 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
       this.auditWriter?.write(event, ...columns);
     } catch (error) {
       try {
-        process.stderr.write(`[subagent] stop request audit failed: ${formatErr(error)}\n`);
+        writeHostStderr(`[subagent] stop request audit failed: ${formatErr(error)}\n`);
       } catch {
         // silent: stderr is best-effort and must not replace the receiver fact.
       }

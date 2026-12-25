@@ -8,6 +8,7 @@ import type { AuditLog } from '../../foundation/audit/index.js';
 import { emitContractNotifyFailed } from './audit-emit.js';
 import type { CancellationPostCommitFailure, CancellationTransitionOutcome } from './lifecycle.js';
 import type { ContractNotification, ContractNotificationSink } from './notification.js';
+import { writeHostStderr } from '../../foundation/process-exec/index.js';
 
 export type ContractCancelledEvent = Extract<ContractNotification, { type: 'contract_cancelled' }> & {
   /** Stable durable-delivery identity; never regenerated during recovery. */
@@ -50,7 +51,7 @@ export async function attemptCancellationDelivery(
         `Cancellation delivery failed: ${formatErr(deliveryError)}; failure audit: ${formatErr(auditError)}`,
       );
       try {
-        process.stderr.write(
+        writeHostStderr(
           `[contract] cancellation delivery failure audit error: ${JSON.stringify({
             deliveryError: formatErr(deliveryError),
             auditError: formatErr(auditError),
@@ -87,7 +88,7 @@ export function notifyCancellationObserver(
     } catch (auditError) {
       failures.push({ stage: 'observer_audit', cause: auditError });
       try {
-        process.stderr.write(
+        writeHostStderr(
           `[contract] cancellation observer failure audit error: ${JSON.stringify({
             observerError: formatErr(observerError),
             auditError: formatErr(auditError),

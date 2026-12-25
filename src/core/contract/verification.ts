@@ -38,6 +38,7 @@ import {
   verificationConfigMissingPromptFileFeedback,
   verificationConfigMissingScriptFileFeedback,
 } from '../../templates/messages/index.js';
+import { writeHostStderr } from '../../foundation/process-exec/index.js';
 
 
 export type { VerificationContext } from './verification-types.js';
@@ -518,7 +519,7 @@ export async function runVerificationInBackground(
         );
       }
     } catch (auditErr) {
-      process.stderr.write(`[verification] background failed audit error: ${formatErr(auditErr)}\n`);
+      writeHostStderr(`[verification] background failed audit error: ${formatErr(auditErr)}\n`);
     }
     // Phase 1934 Step E（F-09）：执行无结论（未取得 verifier verdict）不消耗业务
     // 拒绝预算——execution_unavailable 事实 + unavailable 释放，与 verdict 提交分离。

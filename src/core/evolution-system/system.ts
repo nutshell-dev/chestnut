@@ -22,6 +22,7 @@ import {
   type RetrospectiveWorkItem,
 } from './retrospective-store.js';
 import type { RetrospectiveContractObservation } from './types.js';
+import { writeHostStderr } from '../../foundation/process-exec/index.js';
 
 interface EvolutionSystemDeps {
   fs: FileSystem;
@@ -226,7 +227,7 @@ export class EvolutionSystem {
         );
       } catch (auditErr) {
         // audit 自身故障：保留原错与审计异常，不假称已成功留证。
-        process.stderr.write(
+        writeHostStderr(
           `[evolution] legacy state read failed (path=${LEGACY_STATE_FILE_PATH}, reason=${formatErr(error)}); audit error: ${formatErr(auditErr)}\n`,
         );
       }

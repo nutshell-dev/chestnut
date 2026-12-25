@@ -25,7 +25,14 @@ describe('Phase 2400 Step B: Snapshot VersionEngine boundary', () => {
       const relative = path.relative(ROOT, file).split(path.sep).join('/');
       const source = fs.readFileSync(file, 'utf8');
       for (const specifier of specifiers(file)) {
-        if (specifier.includes('process-exec') || specifier.includes('version-store') || specifier.includes('child_process')) {
+        if (specifier.includes('process-exec')) {
+          const importMatch = source.match(new RegExp(`import\\s*\\{([^}]*)\\}\\s*from\\s*['"]${specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"]`));
+          const imported = (importMatch?.[1] ?? '').split(',').map(s => s.trim()).filter(Boolean);
+          if (imported.length === 0 || imported.some(name => name !== 'writeHostStderr')) {
+            offenders.push(`${relative} -> ${specifier}`);
+          }
+        }
+        if (specifier.includes('version-store') || specifier.includes('child_process')) {
           offenders.push(`${relative} -> ${specifier}`);
         }
       }
