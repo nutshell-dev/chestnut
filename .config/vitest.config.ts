@@ -544,6 +544,16 @@ const PROCESS_OUTPUT_FILES = [
   'tests/foundation/audit/reader.test.ts',
   'tests/foundation/dialog-store/lookup.test.ts',
   'tests/foundation/messaging/notify-claw.test.ts',
+  // phase 2415 Step C: writeHostStderr spies on process.stderr.write (isolated in phase 2418 step B0)
+  'tests/foundation/arch/step-executor-safe-callback-boundary.test.ts',
+  'tests/foundation/audit.test.ts',
+  'tests/foundation/audit/factory-receipt.test.ts',
+  'tests/foundation/audit/writer-daily-rotation-probe.test.ts',
+  'tests/foundation/audit/writer-durability-outcome.test.ts',
+  'tests/foundation/audit/writer-rotate-race-loser.test.ts',
+  'tests/foundation/llm-orchestrator/bound-delivery.test.ts',
+  'tests/foundation/llm-orchestrator/provider-call-audit.test.ts',
+  'tests/foundation/skill-system/duplicate-fail-loud.test.ts',
 ];
 
 const ISOLATED_FILES = [...new Set([
@@ -623,7 +633,12 @@ export default defineConfig({
           globals: true,
           environment: 'node',
           include: ['tests/foundation/arch/**/*.test.ts'],
-          exclude: ['**/.chestnut/**', '**/node_modules/**', '**/dist/**'],
+          exclude: [
+            ...ISOLATED_FILES,
+            '**/.chestnut/**',
+            '**/node_modules/**',
+            '**/dist/**',
+          ],
           pool: 'threads',
           maxWorkers: unitMaxWorkers,
           isolate: false,
