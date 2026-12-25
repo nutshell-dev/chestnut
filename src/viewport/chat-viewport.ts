@@ -26,7 +26,8 @@ import { isFileNotFound } from '../foundation/fs/index.js';
 import { createStreamReader, STREAM_FILE } from '../foundation/stream/index.js';
 import { createViewportObservability } from './chat-viewport-observability.js';
 import { createScrollbackPreservingTerminal } from './chat-viewport-terminal.js';
-import { CLAWS_DIR, getChestnutRoot } from '../foundation/claw-identity/index.js';
+import { CLAWS_DIR } from '../foundation/claw-identity/index.js';
+import { getViewportChestnutRoot } from './chat-viewport-utils.js';
 import type { ClawId } from '../foundation/claw-identity/index.js';
 import {
   createClawTopology,
@@ -140,7 +141,7 @@ export async function runChatViewport(options: ChatViewportOptions): Promise<voi
   const uiSemantics = createLauncherUiSemantics();
   // Phase 1997 Step B: identity/路径由 typed location 推导；label 只作显示名
   const { agentDir, chestnutRoot, isMotion } = resolveViewportRoots(options.location);
-  const baseDir = getChestnutRoot();
+  const baseDir = getViewportChestnutRoot();
   const pm = createProcessManagerForCLI({ fsFactory: options.fsFactory, baseDir });
   // Phase 1936 Step B: daemon 保障不再在 TUI 构造前 await——viewport 先可见，
   // ensureDaemon 后置为受控后台 task（见 tui.start() 之后的 daemonEnsure 装配）。

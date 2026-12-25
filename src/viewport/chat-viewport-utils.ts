@@ -5,8 +5,7 @@
 
 import { newShortUuid } from '../foundation/node-utils/index.js';
 import { VIEWPORT_USER_INPUT_INLINE_MAX_CHARS_DEFAULT } from '../cli-protocol/index.js';
-import { getChestnutRoot } from '../foundation/claw-identity/index.js';
-import { makeChestnutRoot } from '../foundation/claw-identity/index.js';
+import { resolveChestnutRootFromHost, makeChestnutRoot, type ChestnutRoot } from '../foundation/claw-identity/index.js';
 import * as path from 'path';
 import type { FileSystem } from '../foundation/fs/index.js';
 import { makeClawNotifyTargetResolver } from '../core/claw-topology/index.js';
@@ -17,6 +16,10 @@ import { VIEWPORT_AUDIT_EVENTS } from './viewport-audit-events.js';
 import { userAttachmentBody } from '../templates/messages/index.js';
 import type { AuditLog } from '../foundation/audit/index.js';
 import { persistViewportDraft, clearViewportDraft } from './chat-viewport-draft.js';
+
+export function getViewportChestnutRoot(): ChestnutRoot {
+  return resolveChestnutRootFromHost(process.env.CHESTNUT_ROOT, process.cwd());
+}
 
 const ATTACHMENT_SUBDIR = 'inbox/attachments';
 const PREVIEW_HEAD_CHARS = 200;
@@ -34,7 +37,7 @@ export function writeUserChat(
   const { fs, audit } = createDirContext({ fsFactory }, agentDir);
   // phase 1388 Bug A fix: dirname 单层在普通 claw 布局错位 (`.chestnut/claws/<id>` → `.chestnut/claws` 而非 `.chestnut`)
   // 改用 env-based getChestnutRoot() single truth source / Motion + 普通 claw 同表达式
-  const chestnutRoot = makeChestnutRoot(getChestnutRoot());
+  const chestnutRoot = makeChestnutRoot(getViewportChestnutRoot());
   const clawId = path.basename(agentDir);
 
   let body: string;

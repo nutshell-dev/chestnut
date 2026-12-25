@@ -46,7 +46,7 @@ import {
   resolveClawDaemonDir,
   MOTION_CLAW_ID,
 } from '../core/claw-topology/index.js';
-import { makeClawId, makeChestnutRoot, getClawDir } from '../foundation/claw-identity/index.js';
+import { makeClawId, makeChestnutRoot, resolveClawDir } from '../foundation/claw-identity/index.js';
 import type { CoreInfraOutput } from './core-infrastructure.js';
 import type { BusinessSysOutput } from './business-systems.js';
 import { closeBridgeContractSystems, type ContractBridgeDisposeResult } from './contract-bridge-dispose.js';
@@ -466,7 +466,7 @@ export async function createMotionAddons(
                   daemonDir,
                   executorProtocol.createSpawnOptions({
                     clawId: makeClawId(rawId),
-                    agentDir: getClawDir(rawId),
+                    agentDir: resolveClawDir(makeChestnutRoot(core.chestnutRoot), rawId),
                     chestnutRoot: makeChestnutRoot(core.chestnutRoot),
                   }),
                 );
@@ -489,7 +489,7 @@ export async function createMotionAddons(
                 return core.processManager.stop(daemonDir);
               },
               readHeartbeat: (rawId) =>
-                executorProtocol.readHeartbeat(fsFactory(getClawDir(rawId))),
+                executorProtocol.readHeartbeat(fsFactory(resolveClawDir(makeChestnutRoot(core.chestnutRoot), rawId))),
               heartbeatStaleTimeoutMs: globalConfig.cron.jobs.executor_supervisor.heartbeat_stale_timeout_ms,
             }, globalConfig)]
           : []),

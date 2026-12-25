@@ -12,7 +12,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
 
-import { getNamedSubrootDir } from '../../src/foundation/claw-identity/index.js';
+import { getWatchdogNamedSubrootDir } from '../../src/watchdog/instance-root.js';
 import { readWorkspaceWatchdogConfig } from '../../src/watchdog/workspace-config.js';
 import { ensureWatchdog } from '../../src/watchdog/ensure.js';
 import { setAuditWriter, _resetWatchdogContextForTest } from '../../src/watchdog/watchdog-context.js';
@@ -35,11 +35,11 @@ import { spawnWatchdogCandidate } from '../../src/watchdog/spawn.js';
 
 let spawnCount = 0;
 
-vi.mock('../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/foundation/claw-identity/instance-paths.js')>();
+vi.mock('../../src/watchdog/instance-root.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/watchdog/instance-root.js')>();
   return {
     ...actual,
-    getNamedSubrootDir: vi.fn(),
+    getWatchdogNamedSubrootDir: vi.fn(),
   };
 });
 vi.mock('../../src/foundation/config-store/index.js', async (importOriginal) => {
@@ -124,7 +124,7 @@ describe('ensureWatchdog 目录 authority', () => {
     tmpDir = path.join(os.tmpdir(), `wd-ensure-${randomUUID()}`);
     chestnutDir = path.join(tmpDir, '.chestnut');
     fs.mkdirSync(chestnutDir, { recursive: true });
-    vi.mocked(getNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
+    vi.mocked(getWatchdogNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
     vi.mocked(readWorkspaceWatchdogConfig).mockReturnValue({
       interval_ms: 30_000,
     });

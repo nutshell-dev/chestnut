@@ -16,7 +16,7 @@
 import * as path from 'path';
 import type { FileSystem } from '../foundation/fs/index.js';
 import { formatErr, newUuid } from '../foundation/node-utils/index.js';
-import { getChestnutRoot } from '../foundation/claw-identity/index.js';
+import { getWatchdogChestnutRoot } from './instance-root.js';
 import {
   captureOwnedProcessRef,
   _captureProcessRefForTest,
@@ -54,7 +54,7 @@ export const WATCHDOG_TERMINAL_FILE = 'terminal.json';
 
 /** 当前实例的 legacy 父目录身份（写入 / 错误展示用；恒为绝对规范路径）。 */
 export function currentLegacyParentRoot(): string {
-  return path.dirname(getChestnutRoot());
+  return path.dirname(getWatchdogChestnutRoot());
 }
 
 /**
@@ -69,7 +69,7 @@ export function legacyParentMatchesInstance(recordRoot: string): boolean {
       `original cwd evidence is lost — refusing to guess it, resolve the record manually`,
     );
   }
-  return path.resolve(recordRoot, '.chestnut') === getChestnutRoot();
+  return path.resolve(recordRoot, '.chestnut') === getWatchdogChestnutRoot();
 }
 
 // === Records ===

@@ -40,7 +40,7 @@ import { ContractSystem, ContractAuditor, createContractSystem } from '../core/c
 import { createContractNotificationAdapter } from './contract-notification-adapter.js';
 import { createContractCancellationDelivery } from './contract-cancellation-delivery.js';
 import { createInboxWriter } from '../foundation/messaging/index.js';
-import { getClawConfigPath, makeClawId } from '../foundation/claw-identity/index.js';
+import { resolveClawConfigPath, makeClawId } from '../foundation/claw-identity/index.js';
 import type { ClawTopology } from '../core/claw-topology/index.js';
 import { createOutboxWriter, type MessagingWriterLimits, type OutboxWriter } from '../foundation/messaging/index.js';
 import { makeClawNotifyTargetResolver } from '../core/claw-topology/index.js';
@@ -243,12 +243,12 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
       // Durable handles wait for the shared-document L4 owner and claw Assembly owner.
       await configuration.ensureEntryIds();
       if (!isMotion && clawConfig?.llm?.primary !== undefined) {
-        await ensureClawPrimaryEntryId({ fsFactory }, getClawConfigPath(clawId));
+        await ensureClawPrimaryEntryId({ fsFactory }, resolveClawConfigPath(resolveChestnutRoot(clawDir, isMotion), clawId));
       }
       const freshGlobal = configuration.loadSnapshot();
       const freshClaw = isMotion
         ? undefined
-        : loadClawConfig({ fsFactory }, getClawConfigPath(clawId));
+        : loadClawConfig({ fsFactory }, resolveClawConfigPath(resolveChestnutRoot(clawDir, isMotion), clawId));
       const snapshot = snapshotLLMDurableConfig(
         freshGlobal,
         freshClaw,

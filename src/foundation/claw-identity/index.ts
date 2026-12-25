@@ -33,6 +33,10 @@ export {
   getClawConfigPath,
   makeChestnutRoot,
   resolveChestnutRoot,
+  resolveChestnutRootFromHost,
+  resolveNamedSubrootDir,
+  resolveClawDir,
+  resolveClawConfigPath,
   CLAWS_DIR,
   enumerateClaws,
 } from './instance-paths.js';

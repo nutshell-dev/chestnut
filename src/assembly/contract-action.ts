@@ -17,7 +17,8 @@ import type { FileSystem } from '../foundation/fs/index.js';
 import { createSystemAudit, type AuditLog } from '../foundation/audit/index.js';
 import { createToolRegistry } from '../foundation/tools/index.js';
 import { createFileTools } from '../foundation/file-tool/index.js';
-import { getClawDir, getNamedSubrootDir, makeClawId, resolveChestnutRoot } from '../foundation/claw-identity/index.js';
+import { makeClawId, resolveChestnutRoot } from '../foundation/claw-identity/index.js';
+import { getAssemblyClawDir, getAssemblyNamedSubrootDir } from './config/instance-root.js';
 import { createClawNotifier } from '../foundation/messaging/index.js';
 import { makeClawNotifyTargetResolver, MOTION_CLAW_ID } from '../core/claw-topology/index.js';
 import { createContractSystem, type ContractSystem } from '../core/contract/index.js';
@@ -44,7 +45,7 @@ export interface ClawActionAudit {
  * 不构造 ContractSystem/ToolRegistry——按 action 最小依赖面（§7「按 action 拆分」）。
  */
 export function createClawContractAudit(deps: ContractActionFsDeps, clawId: string): ClawActionAudit {
-  const clawDir = getClawDir(clawId);
+  const clawDir = getAssemblyClawDir(clawId);
   const clawFs = deps.fsFactory(clawDir);
   const audit = createSystemAudit(clawFs, clawDir);
   return { audit, dispose: makeDispose(audit) };
@@ -85,7 +86,7 @@ export async function createContractActionContext(
 ): Promise<ContractActionContext> {
   return buildContractActionContext(
     deps,
-    { clawDir: getClawDir(clawId), clawId, isMotion: false },
+    { clawDir: getAssemblyClawDir(clawId), clawId, isMotion: false },
     opts,
   );
 }
@@ -103,7 +104,7 @@ export async function createMotionContractActionContext(
 ): Promise<ContractActionContext> {
   return buildContractActionContext(
     deps,
-    { clawDir: getNamedSubrootDir(MOTION_CLAW_ID), clawId: MOTION_CLAW_ID, isMotion: true },
+    { clawDir: getAssemblyNamedSubrootDir(MOTION_CLAW_ID), clawId: MOTION_CLAW_ID, isMotion: true },
     opts,
   );
 }

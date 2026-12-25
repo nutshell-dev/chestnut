@@ -9,7 +9,8 @@
 
 import * as path from 'path';
 import { resolveWatchdogEntry } from './entry-resolver.js';
-import { getNamedSubrootDir } from '../foundation/claw-identity/index.js';
+import { getWatchdogNamedSubrootDir } from './instance-root.js';
+import { MOTION_CLAW_ID } from '../core/claw-topology/index.js';
 import { readWorkspaceWatchdogConfig } from './workspace-config.js';
 import type { WatchdogConfig } from './config-schema.js';
 import type { FileSystem } from '../foundation/fs/index.js';
@@ -79,7 +80,7 @@ let _auditWriter: AuditLog | null = null;
 
 /** 1:1 保 watchdog.ts:29-31 */
 export function getChestnutDir(): string {
-  return path.dirname(getNamedSubrootDir('motion'));
+  return path.dirname(getWatchdogNamedSubrootDir(MOTION_CLAW_ID));
 }
 
 /**

@@ -26,12 +26,12 @@ const mocks = vi.hoisted(() => ({
   watchdogPid: null as number | null,
 }));
 
-vi.mock('../../src/foundation/claw-identity/index.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/foundation/claw-identity/index.js')>();
+vi.mock('../../src/watchdog/instance-root.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/watchdog/instance-root.js')>();
   return {
     ...actual,
-    getChestnutRoot: () => mocks.chestnutRoot,
-    getNamedSubrootDir: (name: string) => path.join(mocks.chestnutRoot, name),
+    getWatchdogChestnutRoot: () => mocks.chestnutRoot,
+    getWatchdogNamedSubrootDir: (name: string) => path.join(mocks.chestnutRoot, name),
   };
 });
 

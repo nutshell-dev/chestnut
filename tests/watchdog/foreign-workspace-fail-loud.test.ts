@@ -4,7 +4,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
 
-import { getNamedSubrootDir } from '../../src/foundation/claw-identity/index.js';
+import { getWatchdogNamedSubrootDir } from '../../src/watchdog/instance-root.js';
 import { readWorkspaceWatchdogConfig } from '../../src/watchdog/workspace-config.js';
 import {
   inspectWatchdogLivenessForCli,
@@ -21,11 +21,11 @@ import { AuditWriter } from '../../src/foundation/audit/writer.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { DEAD_PID } from '../helpers/dead-pid.js';
 
-vi.mock('../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/foundation/claw-identity/instance-paths.js')>();
+vi.mock('../../src/watchdog/instance-root.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/watchdog/instance-root.js')>();
   return {
     ...actual,
-    getNamedSubrootDir: vi.fn(),
+    getWatchdogNamedSubrootDir: vi.fn(),
   };
 });
 vi.mock('../../src/foundation/config-store/index.js', async (importOriginal) => {
@@ -67,7 +67,7 @@ describe('watchdog-pid foreign workspace fail-loud', () => {
     tmpDir = path.join(os.tmpdir(), `wd-pid-foreign-${randomUUID()}`);
     chestnutDir = path.join(tmpDir, '.chestnut');
     fs.mkdirSync(chestnutDir, { recursive: true });
-    vi.mocked(getNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
+    vi.mocked(getWatchdogNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
     vi.mocked(readWorkspaceWatchdogConfig).mockReturnValue({
       interval_ms: 30_000,
     });
@@ -186,7 +186,7 @@ describe('active owner 与 legacy 输入分型（Phase 1203 Step E）', () => {
     tmpDir = path.join(os.tmpdir(), `wd-active-foreign-${randomUUID()}`);
     chestnutDir = path.join(tmpDir, '.chestnut');
     fs.mkdirSync(chestnutDir, { recursive: true });
-    vi.mocked(getNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
+    vi.mocked(getWatchdogNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
     vi.mocked(readWorkspaceWatchdogConfig).mockReturnValue({
       interval_ms: 30_000,
     });
@@ -293,7 +293,7 @@ describe('实例身份记录：绝对规范化与相对拒绝（Phase 1931 Step 
     tmpDir = path.join(os.tmpdir(), `wd-identity-${randomUUID()}`);
     chestnutDir = path.join(tmpDir, '.chestnut');
     fs.mkdirSync(chestnutDir, { recursive: true });
-    vi.mocked(getNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
+    vi.mocked(getWatchdogNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
     vi.mocked(readWorkspaceWatchdogConfig).mockReturnValue({
       interval_ms: 30_000,
     });

@@ -4,7 +4,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
 
-import { getNamedSubrootDir } from '../../src/foundation/claw-identity/index.js';
+import { getWatchdogNamedSubrootDir } from '../../src/watchdog/instance-root.js';
 import { readWorkspaceWatchdogConfig } from '../../src/watchdog/workspace-config.js';
 import { getWatchdogPid, inspectWatchdogLivenessForCli } from '../../src/watchdog/watchdog-pid.js';
 import { setAuditWriter, _resetWatchdogContextForTest } from '../../src/watchdog/watchdog-context.js';
@@ -14,11 +14,11 @@ import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { FAKE_LIVE_PID, FAKE_LIVE_PID_ALT } from '../helpers/test-pids.js';
 const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
 
-vi.mock('../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/foundation/claw-identity/instance-paths.js')>();
+vi.mock('../../src/watchdog/instance-root.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/watchdog/instance-root.js')>();
   return {
     ...actual,
-    getNamedSubrootDir: vi.fn(),
+    getWatchdogNamedSubrootDir: vi.fn(),
   };
 });
 vi.mock('../../src/foundation/config-store/index.js', async (importOriginal) => {
@@ -59,7 +59,7 @@ describe('watchdog-pid corrupt path', () => {
     tmpDir = path.join(os.tmpdir(), `wd-pid-corrupt-${randomUUID()}`);
     chestnutDir = path.join(tmpDir, '.chestnut');
     fs.mkdirSync(chestnutDir, { recursive: true });
-    vi.mocked(getNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
+    vi.mocked(getWatchdogNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
     vi.mocked(readWorkspaceWatchdogConfig).mockReturnValue({
       interval_ms: 30_000,
     });

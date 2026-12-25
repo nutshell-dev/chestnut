@@ -4,7 +4,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
 
-import { getNamedSubrootDir } from '../../src/foundation/claw-identity/index.js';
+import { getWatchdogNamedSubrootDir } from '../../src/watchdog/instance-root.js';
 import { readWorkspaceWatchdogConfig } from '../../src/watchdog/workspace-config.js';
 import { setAuditWriter, getAuditWriter, _resetWatchdogContextForTest } from '../../src/watchdog/watchdog-context.js';
 import { createWatchdogActionAudit } from '../../src/watchdog/audit-wiring.js';
@@ -22,11 +22,11 @@ const mockFindProcesses = vi.hoisted(() => vi.fn().mockResolvedValue([]));
 const mockKill = vi.hoisted(() => vi.fn());
 const mockIsAlive = vi.hoisted(() => vi.fn().mockReturnValue(false));
 
-vi.mock('../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/foundation/claw-identity/instance-paths.js')>();
+vi.mock('../../src/watchdog/instance-root.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/watchdog/instance-root.js')>();
   return {
     ...actual,
-    getNamedSubrootDir: vi.fn(),
+    getWatchdogNamedSubrootDir: vi.fn(),
   };
 });
 vi.mock('../../src/foundation/config-store/index.js', async (importOriginal) => {
@@ -75,7 +75,7 @@ describe('watchdog action audit in CLI (phase 1878 Step I)', () => {
     chestnutDir = path.join(tmpDir, '.chestnut');
     fs.mkdirSync(chestnutDir, { recursive: true });
     vi.stubEnv('CHESTNUT_ROOT', tmpDir);
-    vi.mocked(getNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
+    vi.mocked(getWatchdogNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
     vi.mocked(readWorkspaceWatchdogConfig).mockReturnValue({
       interval_ms: 30_000,
     });
@@ -183,7 +183,7 @@ describe('watchdog action audit in CLI (phase 1878 Step I)', () => {
   });
 
   it('construction fail-soft when chestnut dir unreachable: audit=null + console.error, dispose safe', () => {
-    vi.mocked(getNamedSubrootDir).mockImplementation(() => {
+    vi.mocked(getWatchdogNamedSubrootDir).mockImplementation(() => {
       throw new Error('fs unreachable');
     });
 

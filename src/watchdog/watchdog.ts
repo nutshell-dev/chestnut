@@ -26,11 +26,8 @@ import {
   MOTION_CLAW_ID,
   createInternalSystemMotionAccess,
 } from '../core/claw-topology/index.js';
-import {
-  getChestnutRoot,
-  getNamedSubrootDir,
-  type ClawId,
-} from '../foundation/claw-identity/index.js';
+import type { ClawId } from '../foundation/claw-identity/index.js';
+import { getWatchdogChestnutRoot, getWatchdogNamedSubrootDir } from './instance-root.js';
 import type { FileSystem } from '../foundation/fs/index.js';
 import type { WatchdogProcessDeps } from './types.js';
 import { subscribeHostExit } from '../foundation/process-exec/index.js';
@@ -487,8 +484,8 @@ async function attemptMotionRestart(
       'start',
     ), createDaemonSpawnOptions({
       clawId: MOTION_CLAW_ID,
-      agentDir: getNamedSubrootDir('motion'),
-      chestnutRoot: getChestnutRoot(),
+      agentDir: getWatchdogNamedSubrootDir(MOTION_CLAW_ID),
+      chestnutRoot: getWatchdogChestnutRoot(),
     }));
     log(fsFactory, `[watchdog] motion restarted (PID=${pid})`);
     // phase 716: raw MOTION_CLAW_ID 加 claw= prefix、与 spawn.ts:351 同 event 形态对齐
@@ -565,7 +562,7 @@ export async function runWatchdogLoop(
   let stopped = false;
 
   // Create Motion ProcessManager (reused across loop iterations)
-  const baseDir = getChestnutRoot();
+  const baseDir = getWatchdogChestnutRoot();
   const pm = createProcessManagerForCLI({ fsFactory, baseDir });
 
   // phase 1034: idempotent install / 防 test re-entry 或 production 异常 re-entry 累 listener (Node maxListeners warning)

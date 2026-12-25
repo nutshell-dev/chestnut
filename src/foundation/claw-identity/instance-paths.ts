@@ -12,30 +12,41 @@
  * 全系统公开的业务工作区 API。
  */
 
-import * as path from 'path';
-import type { FileSystem } from '../fs/index.js';
+import { hostPath, type FileSystem } from '../fs/index.js';
 
 /** Config YAML filename (per-claw + global config 同名). */
 export const CONFIG_YAML_FILE = 'config.yaml' as const;
 
-/**
- * 实例根（`<workspaceRoot>/.chestnut`），返回规范 ChestnutRoot brand。
- *
- * Phase 1930 Step B：统一 `path.resolve` —— 无 env 时用 cwd、相对 env 在调用
- * 位置解析成绝对规范路径，child 进程继承到的父目录恒为绝对值（不由 child
- * cwd 二次解释相对 env）。
- */
-export function getChestnutRoot(): ChestnutRoot {
-  return makeChestnutRoot(path.resolve(process.env.CHESTNUT_ROOT ?? process.cwd(), '.chestnut'));
+export function resolveChestnutRootFromHost(
+  envRoot: string | undefined,
+  cwd: string,
+): ChestnutRoot {
+  return makeChestnutRoot(
+    hostPath.resolveFrom(hostPath.resolveFrom(cwd, envRoot ?? ''), '.chestnut'),
+  );
 }
 
-/**
- * Generic helper to get a named subroot dir under .chestnut/.
- *
- * @param name - subroot name (caller-owned, e.g., motion, claws)
- */
+export function resolveNamedSubrootDir(chestnutRoot: ChestnutRoot, name: string): string {
+  return hostPath.join(chestnutRoot, name);
+}
+
+export function resolveClawDir(chestnutRoot: ChestnutRoot, name: string): string {
+  assertSafeClawId(name);
+  return hostPath.join(chestnutRoot, CLAWS_DIR, name);
+}
+
+export function resolveClawConfigPath(chestnutRoot: ChestnutRoot, name: string): string {
+  return hostPath.join(resolveClawDir(chestnutRoot, name), CONFIG_YAML_FILE);
+}
+
+/** @deprecated Step D 删除 */
+export function getChestnutRoot(): ChestnutRoot {
+  return resolveChestnutRootFromHost(process.env.CHESTNUT_ROOT, process.cwd());
+}
+
+/** @deprecated Step D 删除 */
 export function getNamedSubrootDir(name: string): string {
-  return path.join(getChestnutRoot(), name);
+  return resolveNamedSubrootDir(getChestnutRoot(), name);
 }
 
 function assertSafeClawId(name: string): void {
@@ -53,9 +64,9 @@ function assertSafeClawId(name: string): void {
   }
 }
 
+/** @deprecated Step D 删除 */
 export function getClawDir(name: string): string {
-  assertSafeClawId(name);
-  return path.join(getChestnutRoot(), CLAWS_DIR, name);
+  return resolveClawDir(getChestnutRoot(), name);
 }
 
 /**
@@ -64,11 +75,12 @@ export function getClawDir(name: string): string {
  */
 export function getRelativeClawDir(name: string): string {
   assertSafeClawId(name);
-  return path.join(CLAWS_DIR, name);
+  return hostPath.join(CLAWS_DIR, name);
 }
 
+/** @deprecated Step D 删除 */
 export function getClawConfigPath(name: string): string {
-  return path.join(getClawDir(name), CONFIG_YAML_FILE);
+  return resolveClawConfigPath(getChestnutRoot(), name);
 }
 
 declare const ChestnutRootBrand: unique symbol;
@@ -82,7 +94,7 @@ export type ChestnutRoot = string & { readonly [ChestnutRootBrand]: true };
  * 不留 unchecked cast。
  */
 export function makeChestnutRoot(s: string): ChestnutRoot {
-  if (!path.isAbsolute(s) || path.resolve(s) !== s) {
+  if (!hostPath.isAbsolute(s) || hostPath.resolveFrom(s) !== s) {
     throw new Error(
       `makeChestnutRoot: input must be an absolute canonical path (no '..' / trailing separator), got ${JSON.stringify(s)}`,
     );
@@ -96,7 +108,7 @@ export function makeChestnutRoot(s: string): ChestnutRoot {
  */
 export function resolveChestnutRoot(clawDir: string, isMotion: boolean): ChestnutRoot {
   return makeChestnutRoot(
-    path.resolve(path.join(clawDir, '..', ...(isMotion ? [] : ['..']))),
+    hostPath.resolveFrom(clawDir, '..', ...(isMotion ? [] : ['..'])),
   );
 }
 

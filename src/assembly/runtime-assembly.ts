@@ -31,7 +31,7 @@ import {
   assembleConfigApplication,
   type AssembledConfigApplicationPort,
 } from './llm-orchestrator-config.js';
-import { getClawConfigPath, makeClawId } from '../foundation/claw-identity/index.js';
+import { resolveClawConfigPath, resolveChestnutRoot, makeClawId } from '../foundation/claw-identity/index.js';
 import { TASKS_SYNC_EXEC_DIR } from '../foundation/command-tool/index.js';
 import { TASKS_SYNC_WRITE_DIR } from '../foundation/file-tool/index.js';
 import {
@@ -207,12 +207,13 @@ export async function createRuntimeAssembly(
       // The async owner boundary runs before L2 prepares any replacement handles.
       await llmConfiguration.ensureEntryIds();
       const fresh = llmConfiguration.loadSnapshot();
+      const chestnutRoot = resolveChestnutRoot(clawDir, isMotion);
       let freshClawCfg = isMotion
         ? undefined
-        : loadClawConfig({ fsFactory }, getClawConfigPath(clawId));
+        : loadClawConfig({ fsFactory }, resolveClawConfigPath(chestnutRoot, clawId));
       if (freshClawCfg?.llm?.primary !== undefined) {
-        await ensureClawPrimaryEntryId({ fsFactory }, getClawConfigPath(clawId));
-        freshClawCfg = loadClawConfig({ fsFactory }, getClawConfigPath(clawId));
+        await ensureClawPrimaryEntryId({ fsFactory }, resolveClawConfigPath(chestnutRoot, clawId));
+        freshClawCfg = loadClawConfig({ fsFactory }, resolveClawConfigPath(chestnutRoot, clawId));
       }
       const snapshot = snapshotLLMDurableConfig(fresh, freshClawCfg, {
         clawId,

@@ -2,7 +2,7 @@ import { NodeFileSystem } from '../foundation/fs/index.js';
 import { subscribeHostFatalErrors } from '../foundation/process-exec/index.js';
 import type { FileSystem } from '../foundation/fs/index.js';
 import { createSystemAudit, type AuditLog } from '../foundation/audit/index.js';
-import { getClawDir, getNamedSubrootDir } from '../foundation/claw-identity/index.js';
+import { getDaemonClawDir, getDaemonNamedSubrootDir } from './instance-root.js';
 import { MOTION_CLAW_ID } from '../core/claw-topology/index.js';
 import { DAEMON_AUDIT_EVENTS } from './index.js';
 
@@ -26,7 +26,7 @@ export function constructShimAudit(rawName: unknown): AuditLog | null {
     if (typeof rawName !== 'string' || rawName === '' || rawName === '.' || rawName.startsWith('.') || rawName.includes('/') || rawName.includes('\\') || /[\x00-\x1f]/.test(rawName) || rawName.includes('..')) {
       throw new Error(`Invalid daemon argv[2]: ${JSON.stringify(rawName)}`);
     }
-    const dir = rawName === MOTION_CLAW_ID ? getNamedSubrootDir('motion') : getClawDir(rawName);
+    const dir = rawName === MOTION_CLAW_ID ? getDaemonNamedSubrootDir(MOTION_CLAW_ID) : getDaemonClawDir(rawName);
     const shimFs: FileSystem = fsFactory(dir);
     return createSystemAudit(shimFs, dir);
   } catch {

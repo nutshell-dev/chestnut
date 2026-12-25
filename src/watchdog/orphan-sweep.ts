@@ -6,7 +6,7 @@ import type { FileSystem } from '../foundation/fs/index.js';
 import { formatErr } from '../foundation/node-utils/index.js';
 import type { WatchdogProcessDeps } from './types.js';
 import { createProcessManagerForCLI } from '../foundation/process-manager/index.js';
-import { getChestnutRoot } from '../foundation/claw-identity/index.js';
+import { getWatchdogChestnutRoot } from './instance-root.js';
 import { getWatchdogEntryPath } from './watchdog-context.js';
 import { getWatchdogPid } from './watchdog-pid.js';
 import { getAuditWriter, getChestnutFs } from './watchdog-context.js';
@@ -124,7 +124,7 @@ export async function inspectOrphanWatchdogs(
   fsFactory: (baseDir: string) => FileSystem,
   deps?: WatchdogOrphanInspectionDeps,
 ): Promise<WatchdogOrphanInspectionReport> {
-  const pm = createProcessManagerForCLI({ fsFactory, baseDir: getChestnutRoot() });
+  const pm = createProcessManagerForCLI({ fsFactory, baseDir: getWatchdogChestnutRoot() });
   let pids: number[];
   try {
     pids = await (deps?.findProcessesAsync

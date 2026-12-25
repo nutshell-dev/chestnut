@@ -27,7 +27,7 @@ import {
   type ConfigStoreError,
 } from '../../foundation/config-store/index.js';
 import { getGlobalConfigPath } from './global-config-path.js';
-import { getChestnutRoot } from '../../foundation/claw-identity/index.js';
+import { getAssemblyChestnutRoot } from './instance-root.js';
 import {
   createLLMConfiguration,
   createLLMConfigurationDocumentStore,
@@ -272,7 +272,7 @@ type BootstrapCheck = 'complete' | 'incomplete' | 'broken';
 
 /** 必需布局核验：audit/watchdog config（owner typed load）+ logs 目录。 */
 function checkWorkspaceBootstrap(deps: { fsFactory: (baseDir: string) => FileSystem }): BootstrapCheck {
-  const chestnutRootFs = deps.fsFactory(getChestnutRoot());
+  const chestnutRootFs = deps.fsFactory(getAssemblyChestnutRoot());
   const audit = loadWorkspaceAuditConfig(chestnutRootFs);
   const watchdog = loadWorkspaceWatchdogConfig(chestnutRootFs);
   if (audit.kind === 'invalid' || watchdog.kind === 'invalid') return 'broken';
@@ -317,7 +317,7 @@ export function inspectInitialization(deps: { fsFactory: (baseDir: string) => Fi
     }
   }
 
-  const chestnutRootFs = deps.fsFactory(getChestnutRoot());
+  const chestnutRootFs = deps.fsFactory(getAssemblyChestnutRoot());
   const markerPresent = chestnutRootFs.existsSync(INITIALIZATION_MARKER);
   const audit = loadWorkspaceAuditConfig(chestnutRootFs);
   if (audit.kind === 'invalid') {
@@ -362,7 +362,7 @@ export function completeInitialization(deps: { fsFactory: (baseDir: string) => F
     migrateRootLLM(deps, legacy);
     createLLMConfigurationDocumentStore({ ...deps, env: process.env }).read();
   }
-  const chestnutRootFs = deps.fsFactory(getChestnutRoot());
+  const chestnutRootFs = deps.fsFactory(getAssemblyChestnutRoot());
   initWorkspaceAuditConfig(chestnutRootFs);
   publishAuditLayout(chestnutRootFs);
   initWorkspaceWatchdogConfig(chestnutRootFs);

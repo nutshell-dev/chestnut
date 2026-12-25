@@ -16,7 +16,7 @@ import {
   LLMConfigIdentityMismatchError,
 } from '../core/llm-configuration/index.js';
 import type { ClawGlobalConfig } from '../assembly/index.js';
-import { getClawDir, getNamedSubrootDir, getClawConfigPath } from '../foundation/claw-identity/index.js';
+import { getDaemonClawDir, getDaemonNamedSubrootDir, getDaemonClawConfigPath } from './instance-root.js';
 import {
   createInternalSystemMotionAccess,
   resolveClawDaemonDir,
@@ -124,7 +124,7 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
     const isMotion = name === MOTION_CLAW_ID;
 
     // 配置
-    const dir = isMotion ? getNamedSubrootDir('motion') : getClawDir(name);
+    const dir = isMotion ? getDaemonNamedSubrootDir(MOTION_CLAW_ID) : getDaemonClawDir(name);
     const daemonDir = resolveClawDaemonDir(
       makeClawId(clawId),
       createInternalSystemMotionAccess('start'),
@@ -195,8 +195,8 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
     let clawConfig: ReturnType<DaemonCommandDeps['rootConfig']['loadClaw']> | null = null;
     if (!isMotion) {
       try {
-        await deps.rootConfig.migrateClawLegacyApiKeys?.(getClawConfigPath(name));
-        clawConfig = deps.rootConfig.loadClaw(getClawConfigPath(name));
+        await deps.rootConfig.migrateClawLegacyApiKeys?.(getDaemonClawConfigPath(name));
+        clawConfig = deps.rootConfig.loadClaw(getDaemonClawConfigPath(name));
       } catch (e) {
         const reason = formatErr(e);
         // phase 1873 Step J: 进程生命周期失败（Daemon owner），与装配内部失败可区分。
