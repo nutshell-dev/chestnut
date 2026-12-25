@@ -8,7 +8,7 @@
  */
 
 import { z } from 'zod';
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
@@ -85,11 +85,11 @@ interface ReadLifecycleIntentsResult {
 }
 
 function lifecycleIntentDir(baseDir: string, contractId: ContractId): string {
-  return path.join(baseDir, CONTRACT_LIFECYCLE_INTENTS_DIR, contractId);
+  return hostPath.join(baseDir, CONTRACT_LIFECYCLE_INTENTS_DIR, contractId);
 }
 
 export function lifecycleIntentPath(baseDir: string, contractId: ContractId, requestId: string): string {
-  return path.join(lifecycleIntentDir(baseDir, contractId), `${requestId}.json`);
+  return hostPath.join(lifecycleIntentDir(baseDir, contractId), `${requestId}.json`);
 }
 
 function isAlreadyExists(err: unknown): boolean {
@@ -116,7 +116,7 @@ function emitIntentPersisted(audit: AuditLog, intent: LifecycleIntent): void {
 function emitIntentReadIssue(audit: AuditLog, issue: LifecycleIntentIssue): void {
   audit.write(
     CONTRACT_AUDIT_EVENTS.LIFECYCLE_INTENT_READ_ISSUE,
-    `contractId=${path.basename(path.dirname(issue.path))}`,
+    `contractId=${hostPath.basename(hostPath.dirname(issue.path))}`,
     `requestId=${issue.requestId}`,
     `reason=${issue.reason}`,
     issue.detail ? `detail=${issue.detail}` : '',

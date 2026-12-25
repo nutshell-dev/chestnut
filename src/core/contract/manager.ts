@@ -20,7 +20,7 @@
  * - onNotify（构造注入）+ onContractCompleted + _emitContractCompleted（事件）
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import { formatErr } from "../../foundation/node-utils/index.js";
 import { newShortUuid } from '../../foundation/node-utils/index.js';
 
@@ -1746,7 +1746,7 @@ export class ContractSystem implements ContractRuntimeLifecycle {
     for (const dir of [this.activeDir, ...archiveStateDirs, this.archiveDir]) {
       if (await this.fs.exists(`${dir}/${contractId}`)) {
         throw new ContractValidationError('id', 'already_exists',
-          `contract id "${contractId}" already exists in ${path.basename(dir)}`,
+          `contract id "${contractId}" already exists in ${hostPath.basename(dir)}`,
           { contractId });
       }
     }
@@ -1764,7 +1764,7 @@ export class ContractSystem implements ContractRuntimeLifecycle {
       const aRaw = a as unknown as Record<string, unknown>;
       if (a.type === 'script' && typeof aRaw.script_file !== 'string') {
         throw new ContractValidationError('verification', 'config_missing_field',
-          `verification config for subtask "${a.subtask_id}" has type='script' but missing 'script_file' (POSIX: ./path.sh; Windows: ./path.cmd or ./path.bat; yaml: verification: [- subtask_id: "${a.subtask_id}", type: script, script_file: ./path.sh])`,
+          `verification config for subtask "${a.subtask_id}" has type='script' but missing 'script_file' (POSIX: ./hostPath.sh; Windows: ./hostPath.cmd or ./hostPath.bat; yaml: verification: [- subtask_id: "${a.subtask_id}", type: script, script_file: ./hostPath.sh])`,
           { subtaskId: a.subtask_id, configType: 'script', missingField: 'script_file' });
       }
       if (a.type === 'llm' && typeof aRaw.prompt_file !== 'string') {
@@ -1817,7 +1817,7 @@ export class ContractSystem implements ContractRuntimeLifecycle {
     for (const asset of assets) {
       if (
         !asset.name ||
-        asset.name !== path.basename(asset.name) ||
+        asset.name !== hostPath.basename(asset.name) ||
         asset.name.startsWith('.') ||
         seenAssetNames.has(asset.name)
       ) {
@@ -1857,10 +1857,10 @@ export class ContractSystem implements ContractRuntimeLifecycle {
         contractId,
         startedAt,
         boundary: 'archive_collision_recheck',
-        error: `contract id "${contractId}" already exists in ${path.basename(collisionAfterClaim)}`,
+        error: `contract id "${contractId}" already exists in ${hostPath.basename(collisionAfterClaim)}`,
       });
       throw new ContractValidationError('id', 'already_exists',
-        `contract id "${contractId}" already exists in ${path.basename(collisionAfterClaim)}`,
+        `contract id "${contractId}" already exists in ${hostPath.basename(collisionAfterClaim)}`,
         { contractId });
     }
 
@@ -2069,7 +2069,7 @@ export class ContractSystem implements ContractRuntimeLifecycle {
         await this.markCorrupted(contractId, {
           reason: classification.reason as ContractCorruptionEvidence['reason'],
           relativePath: isolated.relativePath,
-        }, path.dirname(contractRoot));
+        }, hostPath.dirname(contractRoot));
         return null;
       }
       throw parseErr;
@@ -2144,7 +2144,7 @@ export class ContractSystem implements ContractRuntimeLifecycle {
       await this.markCorrupted(contractId, {
         reason: classification.reason as ContractCorruptionEvidence['reason'],
         relativePath: isolated.relativePath,
-      }, path.dirname(contractRoot));
+      }, hostPath.dirname(contractRoot));
       return null;
     }
 

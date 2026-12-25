@@ -5,7 +5,7 @@
  * long-running commands to background async execution after a soft timeout.
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import type { ExecContext, Tool } from '../../foundation/tools/index.js';
 import type { ToolResult } from '../../foundation/tool-protocol/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
@@ -329,8 +329,8 @@ export function createAsyncExecWrapper(
       } while (shortIdIndex.has(shortId));
 
       const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${fullId}`;
-      const resultPath = path.join(resultDir, 'result.txt');
-      const exitPath = path.join(resultDir, 'exit.json');
+      const resultPath = hostPath.join(resultDir, 'result.txt');
+      const exitPath = hostPath.join(resultDir, 'exit.json');
       let task: ToolTask | undefined;
       let executionTarget: ExecutionGroupTarget | undefined;
       let checkpointError: unknown;
@@ -964,7 +964,7 @@ export function createAsyncExecWrapper(
       }
       auditWriter.write(TASK_AUDIT_EVENTS.TASK_MIGRATED_REGISTERED, ...registeredCols);
 
-      const resultRelPath = path.join('..', resultDir, 'result.txt');
+      const resultRelPath = hostPath.join('..', resultDir, 'result.txt');
 
       return {
         success: true,

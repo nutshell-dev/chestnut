@@ -1,4 +1,4 @@
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
 import type { Tool, ExecContext } from '../../foundation/tools/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
@@ -61,7 +61,7 @@ function buildTargetCtx(
     ...baseCtx,
     // Caller actor/access/sync output stay inherited; only the target resource face changes below.
     clawDir: targetClawDir,
-    workspaceDir: path.join(targetClawDir, CLAWSPACE_DIR),
+    workspaceDir: hostPath.join(targetClawDir, CLAWSPACE_DIR),
     fs: targetFs,
     toolOutput: callerToolOutput,
     // phase 1864 Step G（CT-D10）：permission 面显式替换为 target 面 capability——
@@ -161,7 +161,7 @@ function selectTarget(
     };
   }
 
-  if (path.resolve(location.clawDir) === path.resolve(ctx.clawDir)) {
+  if (hostPath.resolveFrom(location.clawDir) === hostPath.resolveFrom(ctx.clawDir)) {
     return {
       kind: 'rejected',
       result: {

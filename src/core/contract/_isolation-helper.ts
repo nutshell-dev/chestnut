@@ -14,7 +14,7 @@
  * 失败时返 null（move 失败 = 文件可能已被消费者删 / perm denied、不阻塞主流程）。
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import type { ContractId } from './types.js';
@@ -24,7 +24,7 @@ import { CONTRACT_AUDIT_EVENTS } from './audit-events.js';
 const CORRUPTED_SUBDIR = 'corrupted';
 /** Sub-directory name for isolated corrupt artifacts */
 
-/** Maximum UUID collision retries before giving up on a unique backup path. */
+/** Maximum UUID collision retries before giving up on a unique backup hostPath. */
 const MAX_BACKUP_RETRIES = 3;
 
 interface IsolationArgs {
@@ -51,19 +51,19 @@ export async function isolateCorruptedFile(
   audit: AuditLog,
   args: IsolationArgs,
 ): Promise<IsolationResult | null> {
-  const corruptedDir = path.join(args.contractDir, CORRUPTED_SUBDIR);
+  const corruptedDir = hostPath.join(args.contractDir, CORRUPTED_SUBDIR);
   try {
     await fs.ensureDir(corruptedDir);
     const ts = (args.now ?? Date.now)();
     const nextUuid = args.generateUuid ?? newShortUuid;
-    const srcPath = path.join(args.contractDir, args.filename);
+    const srcPath = hostPath.join(args.contractDir, args.filename);
 
     // phase 959: never overwrite an existing backup; retry with fresh UUIDs.
     for (let attempt = 0; attempt < MAX_BACKUP_RETRIES; attempt++) {
       const uuid = nextUuid();
       const backupBasename = `${ts}_${uuid}_${args.filename}`;
-      const backupPath = path.join(corruptedDir, backupBasename);
-      const relativePath = path.join(CORRUPTED_SUBDIR, backupBasename);
+      const backupPath = hostPath.join(corruptedDir, backupBasename);
+      const relativePath = hostPath.join(CORRUPTED_SUBDIR, backupBasename);
       if (fs.existsSync(backupPath)) continue;
       try {
         await fs.move(srcPath, backupPath);

@@ -7,7 +7,7 @@
  * @phase 744
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
@@ -40,13 +40,13 @@ interface ContractSummary {
  * Lightweight: only lists contract/active/ directory, no file reads.
  */
 export function hasActiveContract(fs: FileSystem, clawDir: string): boolean {
-  const activeDir = path.join(clawDir, CONTRACT_ACTIVE_DIR);
+  const activeDir = hostPath.join(clawDir, CONTRACT_ACTIVE_DIR);
   if (!fs.existsSync(activeDir)) return false;
   try {
     const entries = fs.listSync(activeDir, { includeDirs: true });
     return entries.some(e => {
       if (!e.isDirectory) return false;
-      const publication = classifyActivePublicationSync({ fs, contractRoot: path.join(activeDir, e.name) });
+      const publication = classifyActivePublicationSync({ fs, contractRoot: hostPath.join(activeDir, e.name) });
       return isActivePublished(publication);
     });
   } catch {
@@ -63,7 +63,7 @@ export function getContractVerificationDir(
   clawDir: string,
   contractId: string,
 ): string {
-  return path.join(clawDir, CONTRACT_ACTIVE_DIR, contractId, 'verification');
+  return hostPath.join(clawDir, CONTRACT_ACTIVE_DIR, contractId, 'verification');
 }
 
 /**
@@ -83,14 +83,14 @@ export function getActiveContractTimestamp(
   clawDir: string,
   audit?: AuditLog,
 ): number | null {
-  const activeDir = path.join(clawDir, CONTRACT_ACTIVE_DIR);
+  const activeDir = hostPath.join(clawDir, CONTRACT_ACTIVE_DIR);
   if (!fs.existsSync(activeDir)) return null;
   try {
     const entries = fs.listSync(activeDir, { includeDirs: true });
     const contractDirs = entries
       .filter(e => e.isDirectory)
       .filter(e => {
-        const publication = classifyActivePublicationSync({ fs, contractRoot: path.join(activeDir, e.name) });
+        const publication = classifyActivePublicationSync({ fs, contractRoot: hostPath.join(activeDir, e.name) });
         return isActivePublished(publication);
       })
       .sort();
@@ -124,7 +124,7 @@ export function listActiveContracts(
   fs: FileSystem,
   clawDir: string,
 ): ContractSummary[] {
-  const activeDir = path.join(clawDir, CONTRACT_ACTIVE_DIR);
+  const activeDir = hostPath.join(clawDir, CONTRACT_ACTIVE_DIR);
   if (!fs.existsSync(activeDir)) return [];
   let entries: { name: string; isDirectory: boolean }[];
   try {
@@ -137,10 +137,10 @@ export function listActiveContracts(
   for (const e of entries) {
     if (!e.isDirectory) continue;
     const contractId = e.name;
-    const contractRoot = path.join(activeDir, contractId);
+    const contractRoot = hostPath.join(activeDir, contractId);
     const publication = classifyActivePublicationSync({ fs, contractRoot });
     if (!isActivePublished(publication)) continue;
-    const yamlPath = path.join(contractRoot, CONTRACT_YAML_FILE);
+    const yamlPath = hostPath.join(contractRoot, CONTRACT_YAML_FILE);
     let title = '';
     try {
       const raw = fs.readSync(yamlPath);
@@ -181,7 +181,7 @@ export function getContractMetadata(
     contractId: makeContractId(contractId),
   });
   if (!loc) return null;
-  const progressPath = path.join(loc.contractRoot, PROGRESS_FILE);
+  const progressPath = hostPath.join(loc.contractRoot, PROGRESS_FILE);
   try {
     const raw: unknown = JSON.parse(fs.readSync(progressPath));
     if (typeof raw !== 'object' || raw === null) return null;
@@ -213,7 +213,7 @@ export function readContractYamlLightweight(
     contractId: makeContractId(contractId),
   });
   if (!loc) return null;
-  const yamlPath = path.join(loc.contractRoot, CONTRACT_YAML_FILE);
+  const yamlPath = hostPath.join(loc.contractRoot, CONTRACT_YAML_FILE);
   try {
     return fs.readSync(yamlPath);
   } catch { /* silent: unreadable path */ }
@@ -231,7 +231,7 @@ export function readArchiveProgress(
   fs: FileSystem,
   ref: { contractDir: string },
 ): Record<string, unknown> | null {
-  const progressPath = path.join(ref.contractDir, PROGRESS_FILE);
+  const progressPath = hostPath.join(ref.contractDir, PROGRESS_FILE);
   try {
     const raw: unknown = JSON.parse(fs.readSync(progressPath));
     if (typeof raw !== 'object' || raw === null) return null;
@@ -282,7 +282,7 @@ export function getLatestContractStats(
     let latestMtime = 0;
 
     for (const entry of entries) {
-      const yamlPath = path.join(entry.contractRoot, CONTRACT_YAML_FILE);
+      const yamlPath = hostPath.join(entry.contractRoot, CONTRACT_YAML_FILE);
       if (!fs.existsSync(yamlPath)) continue;
       const stat = fs.statSync(yamlPath);
       if (stat.mtime.getTime() <= latestMtime) continue;

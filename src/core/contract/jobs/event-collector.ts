@@ -1,4 +1,4 @@
-import * as path from 'path';
+import { hostPath } from '../../../foundation/fs/index.js';
 import { formatErr } from "../../../foundation/node-utils/index.js";
 import * as yaml from 'js-yaml';
 import { isFileNotFound, type FileSystem } from '../../../foundation/fs/index.js';
@@ -46,7 +46,7 @@ function readContractMeta(
   contractDir: string,
 ): { title?: string; goal?: string } {
   try {
-    const raw = fs.readSync(path.join(contractDir, CONTRACT_YAML_FILE));
+    const raw = fs.readSync(hostPath.join(contractDir, CONTRACT_YAML_FILE));
     const parsed = yaml.load(raw) as { title?: unknown; goal?: unknown } | undefined;
     return {
       title: typeof parsed?.title === 'string' ? parsed.title : undefined,
@@ -436,7 +436,7 @@ export async function scanArchivedContracts(
 ): Promise<ArchivedContractScanResult> {
   const entries: ArchivedContractEntry[] = [];
   let incomplete = false;
-  const archiveDir = path.join(clawDir, archiveContainerDir());
+  const archiveDir = hostPath.join(clawDir, archiveContainerDir());
 
   // phase 1127 Step C: fail-open on archive container list errors, but audit non-ENOENT failures.
   try {
@@ -458,7 +458,7 @@ export async function scanArchivedContracts(
   const locations: ArchiveListEntry[] = listArchiveContractLocations({ fs, archiveDir });
 
   for (const loc of locations) {
-    const progressPath = path.join(loc.contractRoot, PROGRESS_FILE);
+    const progressPath = hostPath.join(loc.contractRoot, PROGRESS_FILE);
     try {
       const raw = fs.readSync(progressPath);
       const rawParsed: unknown = JSON.parse(raw);

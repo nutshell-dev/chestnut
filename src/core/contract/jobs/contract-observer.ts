@@ -1,4 +1,4 @@
-import * as path from 'path';
+import { hostPath } from '../../../foundation/fs/index.js';
 import { formatErr } from "../../../foundation/node-utils/index.js";
 import { isFileNotFound, type FileSystem } from '../../../foundation/fs/index.js';
 import type { AuditLog } from '../../../foundation/audit/index.js';
@@ -444,7 +444,7 @@ export async function runContractObserver(options: ContractObserverOptions): Pro
   // phase 37: tickStart 在 scan 开始捕获、写为 lastCheckTs（不再 end-of-scan now、关 race window）
   const tickStart = Date.now();
 
-  const stateFile = path.join(motionDir, STATE_FILE);
+  const stateFile = hostPath.join(motionDir, STATE_FILE);
   const loaded = loadObserverState(fs, stateFile, motionAudit);
   if (loaded.status === 'corrupt') {
     motionAudit.write(
@@ -526,7 +526,7 @@ export async function runContractObserver(options: ContractObserverOptions): Pro
       if (location.kind !== 'local') continue;
       // phase 1127 Step C: 显式预检所有 archive 容器可读性；scanArchivedContracts 内部吞掉非 ENOENT 错误，
       // 这里重新探测，使扫描失败能被 catch、该 claw 水位不推进。
-      const archiveDir = path.join(location.clawDir, CONTRACT_ARCHIVE_DIR);
+      const archiveDir = hostPath.join(location.clawDir, CONTRACT_ARCHIVE_DIR);
       const stateDirs = [...ARCHIVE_STATES].map(state => `${archiveDir}/${state}`);
       const readableContainers = [archiveDir, ...stateDirs].filter(d => fs.existsSync(d));
       try {
@@ -659,7 +659,7 @@ export async function runContractObserver(options: ContractObserverOptions): Pro
                 emitContractLegacyCrashedObserved(motionAudit, {
                   clawId: makeClawId(clawId),
                   contractId: entry.contractId,
-                  sourcePath: path.join(location.clawDir, CONTRACT_ARCHIVE_DIR, entry.contractId),
+                  sourcePath: hostPath.join(location.clawDir, CONTRACT_ARCHIVE_DIR, entry.contractId),
                 });
                 break;
               }
@@ -840,7 +840,7 @@ export async function runContractObserver(options: ContractObserverOptions): Pro
       reportedActiveState: state.reportedActiveState,
       retrospectiveWatermarks: nextRetrospectiveWatermarks,
     };
-    fs.ensureDirSync(path.dirname(stateFile));
+    fs.ensureDirSync(hostPath.dirname(stateFile));
     fs.writeAtomicSync(stateFile, JSON.stringify(newState));
   }
 

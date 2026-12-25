@@ -9,7 +9,7 @@
  * for the owner terminal transition.
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
@@ -164,7 +164,7 @@ export function parseCancellationDeliveryRecord(raw: unknown): CancellationDeliv
 
 function recordPath(contractId: ContractId): string {
   assertRecordId(contractId, 'contractId');
-  return path.join(CONTRACT_CANCELLATION_DELIVERY_DIR, `${contractId}.json`);
+  return hostPath.join(CONTRACT_CANCELLATION_DELIVERY_DIR, `${contractId}.json`);
 }
 
 export function createCancellationDeliveryStore(deps: {
@@ -211,7 +211,7 @@ export function createCancellationDeliveryStore(deps: {
       for (const entry of entries) {
         if (entry.isDirectory || !entry.name.endsWith('.json')) continue;
         const contractId = makeRecordContractId(entry.name);
-        const raw = await fs.read(path.join(CONTRACT_CANCELLATION_DELIVERY_DIR, entry.name));
+        const raw = await fs.read(hostPath.join(CONTRACT_CANCELLATION_DELIVERY_DIR, entry.name));
         records.push(parse(raw, contractId));
       }
       records.sort((a, b) => a.contractId.localeCompare(b.contractId));

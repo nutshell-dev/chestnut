@@ -14,10 +14,10 @@ describe('Contract lifecycleIntentDir deep surface', () => {
   it('keeps the intent dir helper owner-local behind the intent path entry', () => {
     expect(intentSource).not.toMatch(/export\s+function\s+lifecycleIntentDir\b/);
     expect(intentSource).toMatch(
-      /(?:^|\n)function\s+lifecycleIntentDir\(baseDir:\s*string,\s*contractId:\s*ContractId\):\s*string\s*\{\s*\n\s*return\s*path\.join\(baseDir,\s*CONTRACT_LIFECYCLE_INTENTS_DIR,\s*contractId\);\s*\n\}/,
+      /(?:^|\n)function\s+lifecycleIntentDir\(baseDir:\s*string,\s*contractId:\s*ContractId\):\s*string\s*\{\s*\n\s*return\s*hostPath\.join\(baseDir,\s*CONTRACT_LIFECYCLE_INTENTS_DIR,\s*contractId\);\s*\n\}/,
     );
     expect(intentSource).toMatch(
-      /path\.join\(lifecycleIntentDir\(baseDir,\s*contractId\),\s*`\$\{requestId\}\.json`\)/,
+      /hostPath\.join\(lifecycleIntentDir\(baseDir,\s*contractId\),\s*`\$\{requestId\}\.json`\)/,
     );
     expect(intentSource).toMatch(/export\s+function\s+lifecycleIntentPath\b/);
     expect(barrelSource).not.toMatch(/\blifecycleIntentDir\b/);

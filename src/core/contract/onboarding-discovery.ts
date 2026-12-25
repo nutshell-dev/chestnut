@@ -3,7 +3,7 @@
  * 0-dep pure helper for CLI static phase (pre-init / no ContractSystem instance).
  * Sibling of discovery.ts ctx-injected loadActiveContract.
  */
-import * as path from 'node:path';
+import { hostPath } from '../../foundation/fs/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
@@ -55,8 +55,8 @@ export function readOnboardingStatus(
     let entries: string[] = [];
     try { entries = fs.listSync(CONTRACT_ACTIVE_DIR, { includeDirs: true }).map(e => e.name); } catch { /* silent: TOCTOU race or ENOENT during dir scan */ }
     for (const contractId of entries) {
-      const contractYaml = path.join(CONTRACT_ACTIVE_DIR, contractId, CONTRACT_YAML_FILE);
-      const progressJson = path.join(CONTRACT_ACTIVE_DIR, contractId, PROGRESS_FILE);
+      const contractYaml = hostPath.join(CONTRACT_ACTIVE_DIR, contractId, CONTRACT_YAML_FILE);
+      const progressJson = hostPath.join(CONTRACT_ACTIVE_DIR, contractId, PROGRESS_FILE);
       if (!fs.existsSync(contractYaml) || !fs.existsSync(progressJson)) continue;
       let title = '';
       try {
@@ -85,8 +85,8 @@ export function readOnboardingStatus(
   }
 
   for (const entry of archiveEntries) {
-    const contractYaml = path.join(entry.contractRoot, CONTRACT_YAML_FILE);
-    const progressJson = path.join(entry.contractRoot, PROGRESS_FILE);
+    const contractYaml = hostPath.join(entry.contractRoot, CONTRACT_YAML_FILE);
+    const progressJson = hostPath.join(entry.contractRoot, PROGRESS_FILE);
     if (!fs.existsSync(contractYaml) || !fs.existsSync(progressJson)) continue;
     let title = '';
     try {
@@ -226,16 +226,16 @@ export function resolveOnboardingIdentity(
       entries = fs.listSync(CONTRACT_ACTIVE_DIR, { includeDirs: true }).map(e => e.name);
     } catch { /* silent: TOCTOU race or ENOENT during dir scan */ }
     for (const contractId of entries) {
-      const contractRoot = path.join(CONTRACT_ACTIVE_DIR, contractId);
-      const contractYaml = path.join(contractRoot, CONTRACT_YAML_FILE);
-      const progressJson = path.join(contractRoot, PROGRESS_FILE);
+      const contractRoot = hostPath.join(CONTRACT_ACTIVE_DIR, contractId);
+      const contractYaml = hostPath.join(contractRoot, CONTRACT_YAML_FILE);
+      const progressJson = hostPath.join(contractRoot, PROGRESS_FILE);
       const published = fs.existsSync(contractYaml) && fs.existsSync(progressJson);
       if (!published) {
         // 未发布 `.creating` claim：stable id 归创建 authority 裁决（不计候选）；
         // 异 id 且 intent title=Onboarding → 歧义迁移候选（fail-closed）；
         // intent 不可读 → 无法判定归属，不识别也不阻塞（不覆盖证据）。
         if (contractId === ONBOARDING_CONTRACT_ID) continue;
-        const claimPath = path.join(contractRoot, CREATION_CLAIM_FILE);
+        const claimPath = hostPath.join(contractRoot, CREATION_CLAIM_FILE);
         if (!fs.existsSync(claimPath)) continue;
         try {
           const intent = JSON.parse(fs.readSync(claimPath)) as { contract?: { title?: string } };
@@ -261,8 +261,8 @@ export function resolveOnboardingIdentity(
 
   // ---- archive（current state dirs + legacy flat）----
   for (const entry of listArchiveContractLocations({ fs, archiveDir: archiveContainerDir() })) {
-    const contractYaml = path.join(entry.contractRoot, CONTRACT_YAML_FILE);
-    const progressJson = path.join(entry.contractRoot, PROGRESS_FILE);
+    const contractYaml = hostPath.join(entry.contractRoot, CONTRACT_YAML_FILE);
+    const progressJson = hostPath.join(entry.contractRoot, PROGRESS_FILE);
     if (!fs.existsSync(contractYaml) || !fs.existsSync(progressJson)) continue;
     const title = readContractTitle(fs, contractYaml);
     const identity = classifyOnboardingCandidate(entry.contractId, title);

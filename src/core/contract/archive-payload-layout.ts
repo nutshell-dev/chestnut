@@ -7,13 +7,13 @@
  * archive-reader 分流探测仍需定位 subtasks/ 目录（探测存在 ≠ 支持解析）。
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import { CONTRACT_SUBTASKS_DIR, CONTRACT_YAML_FILE } from './dirs.js';
 
 export function getContractSubtasksDir(root: string): string {
-  return path.join(root, CONTRACT_SUBTASKS_DIR);
+  return hostPath.join(root, CONTRACT_SUBTASKS_DIR);
 }
 
 export function getContractYamlPath(root: string): string {
-  return path.join(root, CONTRACT_YAML_FILE);
+  return hostPath.join(root, CONTRACT_YAML_FILE);
 }

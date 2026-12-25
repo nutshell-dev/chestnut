@@ -8,7 +8,7 @@
  * revision history needed by later events.
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
@@ -47,8 +47,8 @@ export interface ContractNotificationDelivery {
   recover(): void;
 }
 
-const PENDING_DIR = path.join(CONTRACT_NOTIFICATION_OUTBOX_DIR, 'pending');
-const DONE_DIR = path.join(CONTRACT_NOTIFICATION_OUTBOX_DIR, 'done');
+const PENDING_DIR = hostPath.join(CONTRACT_NOTIFICATION_OUTBOX_DIR, 'pending');
+const DONE_DIR = hostPath.join(CONTRACT_NOTIFICATION_OUTBOX_DIR, 'done');
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -112,7 +112,7 @@ function parseRecord(raw: string): NotificationOutboxRecord {
 }
 
 function recordPath(state: 'pending' | 'done', messageId: string): string {
-  return path.join(state === 'pending' ? PENDING_DIR : DONE_DIR, `${encodeURIComponent(messageId)}.json`);
+  return hostPath.join(state === 'pending' ? PENDING_DIR : DONE_DIR, `${encodeURIComponent(messageId)}.json`);
 }
 
 function eventIdentity(event: ContractNotification): { messageId: string; idempotencyKey: string } {
@@ -169,7 +169,7 @@ export function createContractNotificationDelivery(deps: {
       }
       for (const entry of entries) {
         if (entry.isDirectory || !entry.name.endsWith('.json')) continue;
-        const filePath = path.join(dir, entry.name);
+        const filePath = hostPath.join(dir, entry.name);
         try {
           const record = readRecord(filePath);
           if (record) records.push({ state, path: filePath, record });

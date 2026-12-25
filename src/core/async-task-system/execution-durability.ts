@@ -8,7 +8,7 @@
  * unconfirmed rename or a merely readable record as durable.
  */
 
-import * as path from 'node:path';
+import { posixPath } from '../../foundation/fs/index.js';
 import type { AtomicWriteResult, FileSystem } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
 
@@ -121,7 +121,7 @@ export function confirmExistingRecordDurability(
     throw new ExecutionRecordDurabilityError(location, 'sync_file', undefined, cause);
   }
   try {
-    fs.syncSync(path.posix.dirname(location.path));
+    fs.syncSync(posixPath.dirname(location.path));
   } catch (cause) {
     throw new ExecutionRecordDurabilityError(location, 'sync_parent', undefined, cause);
   }

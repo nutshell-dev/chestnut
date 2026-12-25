@@ -3,7 +3,7 @@
  * Verifies an agent subject against its canonical on-disk owner location.
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import { sha256Hex } from '../../foundation/node-utils/index.js';
 import { makeClawId } from '../../foundation/claw-identity/index.js';
 import { PathGuardError, type FileSystem } from '../../foundation/fs/index.js';
@@ -81,11 +81,11 @@ function canonicalHostPath(
   rootRelativePath: string,
 ): string {
   try {
-    return path.resolve(fs.realpathSync(absolutePath));
+    return hostPath.resolveFrom(fs.realpathSync(absolutePath));
   } catch (error) {
-    if (!(error instanceof PathGuardError) || !path.isAbsolute(absolutePath)) throw error;
+    if (!(error instanceof PathGuardError) || !hostPath.isAbsolute(absolutePath)) throw error;
     // NodeFileSystem accepts root-relative paths; retry only its absolute-path guard.
-    return path.resolve(fs.realpathSync(rootRelativePath));
+    return hostPath.resolveFrom(fs.realpathSync(rootRelativePath));
   }
 }
 
@@ -97,10 +97,10 @@ export function describeAgentAccessOwner(
   const canonicalOwner = canonicalHostPath(
     input.fs,
     input.clawDir,
-    path.relative(input.chestnutRoot, input.clawDir) || '.',
+    hostPath.relative(input.chestnutRoot, input.clawDir) || '.',
   );
   const ownerRelative = describeRelativeClawOwnerLocation(clawId).clawDir;
-  const expectedOwner = path.resolve(canonicalRoot, ownerRelative);
+  const expectedOwner = hostPath.resolveFrom(canonicalRoot, ownerRelative);
 
   if (canonicalOwner !== expectedOwner) {
     throw new Error(

@@ -3,7 +3,7 @@
  * Lifecycle ops — archive + emit + subtask complete
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import type { VerificationContext } from './verification-types.js';
 import type { VerificationResult, SubtaskId, ProgressData } from './types.js';
 import { makeSubtaskId } from './types.js';
@@ -214,7 +214,7 @@ function verificationToLifecycleContext(ctx: VerificationContext): {
 async function isContractActive(ctx: VerificationContext, contractId: ContractId): Promise<boolean> {
   try {
     const container = await ctx.contractDir(contractId);
-    return path.normalize(container) === path.normalize(activeContainerDir());
+    return hostPath.normalize(container) === hostPath.normalize(activeContainerDir());
   } catch {
     return false;
   }
@@ -239,7 +239,7 @@ export async function completeSubtaskSync(
   const result = await ctx.submitSyncCompletion(contractId, subtaskId, { evidence, artifacts, at });
 
   if (result.kind === 'not_active') {
-    // Phase 1132 Step D: lifecycle guard based on physical active path.
+    // Phase 1132 Step D: lifecycle guard based on physical active hostPath.
     emitContractVerificationResetFailed(
       ctx.audit,
       {

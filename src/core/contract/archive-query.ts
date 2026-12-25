@@ -7,7 +7,7 @@
  * locations become structured issues instead of discarding other entries.
  */
 
-import * as path from 'node:path';
+import { hostPath } from '../../foundation/fs/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { AUDIT_FILE } from '../../foundation/audit/index.js';
 import type { ClawId } from '../../foundation/claw-identity/index.js';
@@ -84,8 +84,8 @@ export async function queryArchiveContracts(opts: {
       continue;
     }
 
-    const archiveDir = path.join(location.clawDir, CONTRACT_ARCHIVE_DIR);
-    const auditPath = path.join(location.clawDir, AUDIT_FILE);
+    const archiveDir = hostPath.join(location.clawDir, CONTRACT_ARCHIVE_DIR);
+    const auditPath = hostPath.join(location.clawDir, AUDIT_FILE);
 
     let locations: ArchiveListEntry[];
     try {

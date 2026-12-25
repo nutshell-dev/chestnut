@@ -1,4 +1,4 @@
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import { TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_RESULTS_DIR } from './dirs.js';
 import { ToolTaskSchema } from './task-schemas.js';
 import { TASK_AUDIT_EVENTS } from './audit-events.js';
@@ -46,7 +46,7 @@ export function listMigratedExecTasks(
   },
   clawDir: string,
 ): MigratedExecListResult {
-  const runningDir = path.join(clawDir, TASKS_QUEUES_RUNNING_DIR);
+  const runningDir = hostPath.join(clawDir, TASKS_QUEUES_RUNNING_DIR);
   const runningFs = deps.fsFactory(runningDir);
 
   const tasks: MigratedExecTaskInfo[] = [];
@@ -135,10 +135,10 @@ export function listMigratedExecTasks(
       let lastOutputMs: number | null = null;
       // Phase 849: result dirs are keyed by fullTaskId; fall back to shortTaskId for legacy
       const resultDirName = fullTaskId || shortTaskId;
-      const resultPath = path.join(clawDir, TASKS_QUEUES_RESULTS_DIR, resultDirName, 'result.txt');
+      const resultPath = hostPath.join(clawDir, TASKS_QUEUES_RESULTS_DIR, resultDirName, 'result.txt');
       try {
-        const resultFs = deps.fsFactory(path.dirname(resultPath));
-        const stat = resultFs.statSync(path.basename(resultPath));
+        const resultFs = deps.fsFactory(hostPath.dirname(resultPath));
+        const stat = resultFs.statSync(hostPath.basename(resultPath));
         lastOutputMs = Date.now() - stat.mtime.getTime();
       } catch (e: unknown) {
         const errno = (e as { code?: string }).code;

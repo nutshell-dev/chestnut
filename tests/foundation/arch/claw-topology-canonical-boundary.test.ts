@@ -2,7 +2,7 @@
  * Phase 1813 Step B (CT-D6): ClawTopology canonical containment 架构 ratchet。
  *
  * 锁定 topology owner 边界：
- * - read() 必须在词法 startsWith 之外持有 realpath canonical containment
+ * - read() 必须在词法 containment 之外持有 realpath canonical containment
  *   （禁止词法 guard 单独裁决的回退——symlink 外逃词法拦不住）；
  * - canonical 检查必须在实际读取之前（顺序锚定）；
  * - 外逃拒绝语义 'symlink escape' 经 CrossClawReadError 交付；
@@ -22,11 +22,11 @@ describe('phase 1813 (CT-D6): claw-topology canonical boundary', () => {
   const topology = stripComments(fs.readFileSync(topologyPath, 'utf8'));
 
   it('read() 持有 realpath canonical containment（词法 guard 不得单独裁决）', () => {
-    // 词法第一门（'..' 穿越）保留
-    expect(topology).toMatch(/startsWith\(clawspaceRoot\)/);
-    // canonical 第二门：双端 realpath + 前缀比对
+    // 词法第一门（'..' 穿越，严格位于 clawspace 内）保留
+    expect(topology).toMatch(/absPath\s*===\s*clawspaceRoot\s*\|\|\s*!hostPath\.isWithin\(clawspaceRoot,\s*absPath\)/);
+    // canonical 第二门：双端 realpath + containment 比对
     expect(topology).toMatch(/fs\.realpath\(/);
-    expect(topology).toMatch(/targetReal\s*!==\s*clawspaceReal\s*&&\s*!targetReal\.startsWith\(clawspaceReal\s*\+\s*path\.sep\)/);
+    expect(topology).toMatch(/!hostPath\.isWithin\(clawspaceReal,\s*targetReal\)/);
   });
 
   it('canonical 检查在 fs.read 之前、外逃经 CrossClawReadError 拒绝', () => {

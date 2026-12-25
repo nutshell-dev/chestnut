@@ -19,7 +19,7 @@
  * the recovery authority, not this in-memory handle.
  */
 
-import * as path from 'node:path';
+import { posixPath } from '../../foundation/fs/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
@@ -259,8 +259,8 @@ interface SyncMoveFailure {
 function syncMove(fs: FileSystem, targetPath: string, sourcePath: string): SyncMoveFailure | undefined {
   const stages: Array<{ stage: CompletionCommitStage; path: string }> = [
     { stage: 'sync_target_file', path: targetPath },
-    { stage: 'sync_source_dir', path: path.posix.dirname(sourcePath) },
-    { stage: 'sync_target_dir', path: path.posix.dirname(targetPath) },
+    { stage: 'sync_source_dir', path: posixPath.dirname(sourcePath) },
+    { stage: 'sync_target_dir', path: posixPath.dirname(targetPath) },
   ];
   for (const step of stages) {
     try {
@@ -600,7 +600,7 @@ export function createTaskCompletionCommitter(deps: TaskCompletionCommitterDeps)
         record,
         stage: syncFailure.stage,
         error: new ExecutionRecordDurabilityError(
-          { kind: syncFailure.stage === 'sync_target_file' ? 'task_file' : 'task_dir', path: syncFailure.stage === 'sync_target_file' ? targetPath : path.posix.dirname(targetPath) },
+          { kind: syncFailure.stage === 'sync_target_file' ? 'task_file' : 'task_dir', path: syncFailure.stage === 'sync_target_file' ? targetPath : posixPath.dirname(targetPath) },
           syncFailure.stage === 'sync_target_file' ? 'sync_file' : 'sync_parent',
           undefined,
           syncFailure.error,

@@ -10,7 +10,7 @@
  * phase 944 的 id 前置校验随解析保留（非法 id 在推导任何路径之前抛错）。
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import type { ClawNotifyTarget, ClawNotifyTargetResolver } from '../../foundation/messaging/index.js';
 import { CLAWS_DIR, makeClawId } from '../../foundation/claw-identity/index.js';
 import { MOTION_CLAW_ID } from './motion-claw-id.js';
@@ -28,11 +28,11 @@ export function makeClawNotifyTargetResolver(chestnutRoot: string): ClawNotifyTa
     const clawId = makeClawId(targetClawId);
     const isMotion = clawId === MOTION_CLAW_ID;
     const clawRoot = isMotion
-      ? path.join(chestnutRoot, MOTION_CLAW_ID)
-      : path.join(chestnutRoot, CLAWS_DIR, clawId);
+      ? hostPath.join(chestnutRoot, MOTION_CLAW_ID)
+      : hostPath.join(chestnutRoot, CLAWS_DIR, clawId);
     return {
       clawRoot,
-      dlqClawRoot: isMotion ? undefined : path.join(chestnutRoot, MOTION_CLAW_ID),
+      dlqClawRoot: isMotion ? undefined : hostPath.join(chestnutRoot, MOTION_CLAW_ID),
     };
   };
 }

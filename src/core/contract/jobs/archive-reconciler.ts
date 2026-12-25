@@ -3,7 +3,7 @@
  * Phase 188 Step C: boot reconcile sweep for stale active-status entries in archive
  */
 
-import * as path from 'path';
+import { hostPath } from '../../../foundation/fs/index.js';
 import { isFileNotFound, type FileSystem } from '../../../foundation/fs/index.js';
 import type { AuditLog } from '../../../foundation/audit/index.js';
 import { ACTIVE_STATUSES } from '../types.js';
@@ -29,7 +29,7 @@ export async function reconcileArchiveStaleEntries(
   clawId: ClawId,
   clawDir: string,
 ): Promise<{ swept: number; failed: number; scanned: number }> {
-  const archiveDir = path.join(clawDir, archiveContainerDir());
+  const archiveDir = hostPath.join(clawDir, archiveContainerDir());
   let swept = 0;
   let failed = 0;
   let scanned = 0;
@@ -51,7 +51,7 @@ export async function reconcileArchiveStaleEntries(
 
   for (const d of entries) {
     scanned++;
-    const progressPath = path.join(d.contractRoot, PROGRESS_FILE);
+    const progressPath = hostPath.join(d.contractRoot, PROGRESS_FILE);
     try {
       const raw = await ctx.fs.read(progressPath);
       // phase 341 Zod SoT broaden (ML#9 优先编译器检查、复用 phase 332 loose schema、cluster N=10)

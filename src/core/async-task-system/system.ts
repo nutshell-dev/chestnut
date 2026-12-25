@@ -8,7 +8,7 @@
 import { formatErr, newUuid, sha256Hex } from '../../foundation/node-utils/index.js';
 import { systemClock, type TimerHandle } from '../../foundation/clock/index.js';
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
@@ -1625,7 +1625,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       this.auditWriter.write(
         TASK_AUDIT_EVENTS.PREPARED_CLAIM_STAGING_CLEANUP_FAILED,
         'stage=post_publish',
-        `file=${path.basename(stagingPath)}`,
+        `file=${hostPath.basename(stagingPath)}`,
         `reason=${formatErr(err)}`,
       );
     }
@@ -3074,8 +3074,8 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       clawId: task.parentClawId,
       clawDir: task.parentClawDir,
       access: this.options.access,
-      workspaceDir: path.join(task.parentClawDir, CLAWSPACE_DIR),
-      syncDir: path.join(task.parentClawDir, TASKS_SYNC_DIR),
+      workspaceDir: hostPath.join(task.parentClawDir, CLAWSPACE_DIR),
+      syncDir: hostPath.join(task.parentClawDir, TASKS_SYNC_DIR),
       fs: this.fs,
       fsFactory: this.fsFactory,
       profile: 'full',

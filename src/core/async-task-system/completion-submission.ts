@@ -8,7 +8,7 @@
  * never treated as absence.
  */
 
-import * as path from 'node:path';
+import { hostPath, posixPath } from '../../foundation/fs/index.js';
 import { z } from 'zod';
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
@@ -179,9 +179,9 @@ export async function publishCompletionSubmission(
   }
 
   const location = { kind: 'result_envelope' as const, path: recordPath };
-  const directory = path.posix.dirname(recordPath);
+  const directory = posixPath.dirname(recordPath);
   await fs.ensureDir(directory);
-  const stagingPath = path.join(directory, `.${COMPLETION_SUBMISSION_FILE}.staging-${newUuid()}`);
+  const stagingPath = hostPath.join(directory, `.${COMPLETION_SUBMISSION_FILE}.staging-${newUuid()}`);
   try {
     const staged = await fs.writeAtomic(stagingPath, JSON.stringify(candidate, null, 2));
     requireDurableRecordWrite(location, staged);

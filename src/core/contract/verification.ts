@@ -4,7 +4,7 @@
  * (phase 1237: functional module sub-file split / DAG / 0 public API change)
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import type { ContractYaml, VerificationResult, SubtaskId } from './types.js';
 import type { ContractNotification } from './notification.js';
 import { ToolError } from '../../foundation/tools/index.js';
@@ -155,7 +155,7 @@ async function applyVerificationOutcome(
   attemptId: string,
   at: string,
 ): Promise<ApplyOutcome> {
-  // Phase 1136 Step C: lifecycle guard based on physical active path.
+  // Phase 1136 Step C: lifecycle guard based on physical active hostPath.
   if (!(await isContractActive(ctx, contractId))) {
     emitContractVerificationResetFailed(
       ctx.audit,
@@ -571,7 +571,7 @@ export async function runVerificationInBackground(
     }
     const subtaskDef = contractYaml.subtasks.find(st => st.id === subtaskId);
     const subtaskDesc = subtaskDef?.description || subtaskId;
-    const contractAbsDir = path.join(ctx.clawDir, await ctx.getContractRoot(contractId));
+    const contractAbsDir = hostPath.join(ctx.clawDir, await ctx.getContractRoot(contractId));
 
     // ── 执行阶段（phase 1829: 阶段隔离，捕获异常不等于 verifier 本身失败） ──
     let result: VerificationResult;

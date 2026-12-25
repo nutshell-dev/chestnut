@@ -1,4 +1,4 @@
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import { CLAWS_DIR, enumerateClaws } from '../../foundation/claw-identity/index.js';
 import type { ClawId } from '../../foundation/claw-identity/index.js';
 import { makeClawId, CLAWSPACE_DIR } from '../../foundation/claw-identity/index.js';
@@ -29,7 +29,7 @@ export function enumerateOrdinaryClaws(fs: FileSystem, clawsDir: string) {
 
 export function createClawTopology(deps: ClawTopologyDeps): ClawTopology {
   const { fs, chestnutRoot, sink, motionDir } = deps;
-  const clawsDir = path.join(chestnutRoot, CLAWS_DIR);
+  const clawsDir = hostPath.join(chestnutRoot, CLAWS_DIR);
 
   const enumerateSnapshot = (): ClawEnumerationSnapshot => {
     const { valid, invalid } = enumerateOrdinaryClaws(fs, clawsDir);
@@ -51,9 +51,9 @@ export function createClawTopology(deps: ClawTopologyDeps): ClawTopology {
     enumerateSnapshot,
     resolve(clawId) {
       if (clawId === MOTION_CLAW_ID) {
-        return { kind: 'local', clawDir: path.join(chestnutRoot, motionDir) };
+        return { kind: 'local', clawDir: hostPath.join(chestnutRoot, motionDir) };
       }
-      const clawDir = path.join(clawsDir, clawId);
+      const clawDir = hostPath.join(clawsDir, clawId);
       if (!fs.existsSync(clawDir)) {
         sink?.write(CLAW_TOPOLOGY_AUDIT_EVENTS.CROSS_CLAW_RESOLVE_FAILED, `clawId=${clawId}`, 'reason=not_found');
         throw new ClawIdResolveError(clawId, 'not_found');
@@ -72,9 +72,9 @@ export function createClawTopology(deps: ClawTopologyDeps): ClawTopology {
     async read(clawId, relPath) {
       const location = this.resolve(clawId);
       // Resolve the full path within clawspace, then check it's contained within clawDir.
-      const absPath = path.resolve(path.join(location.clawDir, CLAWSPACE_DIR, relPath));
-      const clawspaceRoot = path.resolve(path.join(location.clawDir, CLAWSPACE_DIR)) + path.sep;
-      if (!absPath.startsWith(clawspaceRoot)) {
+      const absPath = hostPath.resolveFrom(location.clawDir, hostPath.join(CLAWSPACE_DIR, relPath));
+      const clawspaceRoot = hostPath.resolveFrom(location.clawDir, CLAWSPACE_DIR);
+      if (absPath === clawspaceRoot || !hostPath.isWithin(clawspaceRoot, absPath)) {
         throw new CrossClawReadError(clawId, relPath, 'path outside clawspace');
       }
       // phase 1813 Step B (CT-D6): canonical containment——词法 startsWith 只拦 '..'
@@ -82,9 +82,9 @@ export function createClawTopology(deps: ClawTopologyDeps): ClawTopology {
       // chestnutRoot 粒度、不管 clawspace）。读取前双端 realpath 比对，外逃必拒绝；
       // ENOENT（目标或 ancestor 不存在）落既有 reader 错误路径透传，不误报 escape。
       try {
-        const clawspaceReal = await fs.realpath(path.join(location.clawDir, CLAWSPACE_DIR));
+        const clawspaceReal = await fs.realpath(hostPath.join(location.clawDir, CLAWSPACE_DIR));
         const targetReal = await fs.realpath(absPath);
-        if (targetReal !== clawspaceReal && !targetReal.startsWith(clawspaceReal + path.sep)) {
+        if (!hostPath.isWithin(clawspaceReal, targetReal)) {
           throw new CrossClawReadError(clawId, relPath, 'symlink escape');
         }
       } catch (err) {

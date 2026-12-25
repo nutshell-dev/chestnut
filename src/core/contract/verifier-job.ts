@@ -20,7 +20,7 @@ import {
 } from './audit-emit.js';
 import { CONTRACT_ACTIVE_DIR, PROGRESS_FILE } from './dirs.js';
 import { ContractProgressPersistedSchema } from './schemas.js';
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import { createDoneTool, DONE_TOOL_NAME } from '../subagent/index.js';
 import { createToolRegistry } from '../../foundation/tools/index.js';
 import { ToolTimeoutError } from '../../foundation/tools/index.js';
@@ -49,7 +49,7 @@ export async function runContractVerifier(
   if (!config.fsFactory) {
     throw new Error(
       'runContractVerifier: config.fsFactory is required but not injected. ' +
-      'This is a programming error in the ContractSystem assembly path. ' +
+      'This is a programming error in the ContractSystem assembly hostPath. ' +
       `contractId=${config.contractId}, agentId=${config.agentId}`,
     );
   }
@@ -60,7 +60,7 @@ export async function runContractVerifier(
   // Schema invalid => don't burn LLM tokens on corrupt state.
   // No lifecycle status literals are consulted; they are no longer persisted.
   if (config.contractId) {
-    const progressPath = path.join(CONTRACT_ACTIVE_DIR, config.contractId, PROGRESS_FILE);
+    const progressPath = hostPath.join(CONTRACT_ACTIVE_DIR, config.contractId, PROGRESS_FILE);
     try {
       const raw = await config.fs.read(progressPath);
       const rawParsed: unknown = JSON.parse(raw);
@@ -361,7 +361,7 @@ async function defaultRunVerifier(req: VerifierRunRequest): Promise<VerifierExec
       systemPrompt: CONTRACT_VERIFIER_SYSTEM_PROMPT,
     }),
     resultDir: `${TASKS_SYNC_SUBAGENT_DIR}/${req.agentId}`,
-    syncDir: path.join(req.clawDir, TASKS_SYNC_DIR),
+    syncDir: hostPath.join(req.clawDir, TASKS_SYNC_DIR),
     maxSteps: req.maxSteps,
     idleTimeoutMs: req.idleTimeoutMs,
     onIdleTimeout: req.onIdleTimeout,

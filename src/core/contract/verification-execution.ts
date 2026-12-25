@@ -3,7 +3,7 @@
  * Execution engine — script backend + LLM backend
  */
 
-import * as path from 'path';
+import { hostPath } from '../../foundation/fs/index.js';
 import type { VerificationContext } from './verification-types.js';
 import type { VerificationResult, SubtaskId } from './types.js';
 import {
@@ -34,7 +34,7 @@ import {
 } from '../../templates/messages/index.js';
 
 export function checkPathContainment(fs: FileSystem, container: string, relativePath: string): string | null {
-  const resolved = path.resolve(container, relativePath);
+  const resolved = hostPath.resolveFrom(container, relativePath);
   let realPath: string;
   try {
     realPath = fs.realpathSync(resolved);
@@ -49,7 +49,7 @@ export function checkPathContainment(fs: FileSystem, container: string, relative
     throw err; // EACCES, EIO — propagate
   }
   const realContainer = fs.realpathSync(container);
-  if (!realPath.startsWith(realContainer + path.sep)) {
+  if (realPath === realContainer || !hostPath.isWithin(realContainer, realPath)) {
     return null; // outside container
   }
   return realPath;
@@ -128,7 +128,7 @@ export async function runLLMVerification(
   // 不转换为 passed:false（不消耗业务拒绝预算）；真实否决只能来自 verifier 结论。
   // Phase 965: resolved is realPath; compare against realpath'd clawDir to avoid symlink mismatch on macOS (/var vs /private).
   const realClawDir = ctx.fs.realpathSync(ctx.clawDir);
-  const relativePath = path.relative(realClawDir, resolved);
+  const relativePath = hostPath.relative(realClawDir, resolved);
   if (relativePath.startsWith('..')) {
     return { passed: false, feedback: promptFileEscapedClawFeedback() };
   }
