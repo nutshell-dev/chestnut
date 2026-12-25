@@ -1,5 +1,4 @@
 /** @module L1.LLMProvider.DeepseekV41Meter */
-import type { Tokenizer } from '@huggingface/tokenizers';
 import provenance from './tokenizers/provenance.json' with { type: 'json' };
 import { loadDeepseekSpec, loadHuggingfaceTokenizer } from './tokenizer-resource.js';
 import type {
@@ -11,6 +10,13 @@ import type {
 import { COMMON_INPUT_PROJECTION_REVISION, commonInputTextSources, CommonInputProjectionUnsupported } from './common-input-projection.js';
 import { countTextSource, TEXT_COUNTER_REVISION, TextSourceCounterUnsupported } from './text-source-counter.js';
 import { acquireInputMeterAsset, type InputTextCacheOptions } from './input-meter-asset.js';
+
+export interface DeepseekTextTokenizer {
+  encode(
+    text: string,
+    options?: { readonly add_special_tokens?: boolean },
+  ): { readonly ids: readonly unknown[] };
+}
 
 export const DEEPSEEK_V41_TEXT_METHOD = 'deepseek-v41-text' as const;
 export const DEEPSEEK_V41_ASSET_REVISION = [
@@ -27,7 +33,7 @@ class DeepseekV41EstimateUnsupported extends Error {
   }
 }
 
-function makePlainTokenizer(): InstanceType<typeof Tokenizer> {
+function makePlainTokenizer(): DeepseekTextTokenizer {
   const TokenizerConstructor = loadHuggingfaceTokenizer();
   const plain = { ...loadDeepseekSpec(), added_tokens: [] };
   return new TokenizerConstructor(plain, {});
@@ -44,7 +50,7 @@ function stableReason(error: unknown): string {
 
 export function createDeepseekV41Meter(
   descriptor: Readonly<InputMeterDescriptor>,
-  tokenizerFactory: () => InstanceType<typeof Tokenizer> = makePlainTokenizer,
+  tokenizerFactory: () => DeepseekTextTokenizer = makePlainTokenizer,
   options?: { readonly cache?: InputTextCacheOptions },
 ): ModelInputMeter {
   const asset = acquireInputMeterAsset(
@@ -56,7 +62,7 @@ export function createDeepseekV41Meter(
   );
   let assetError: unknown;
   let plainTextConflicts: readonly string[] | undefined;
-  const getTokenizer = (): InstanceType<typeof Tokenizer> => {
+  const getTokenizer = (): DeepseekTextTokenizer => {
     if (assetError !== undefined) throw new DeepseekV41EstimateUnsupported('asset_initialization_failed');
     try {
       plainTextConflicts ??= Object.freeze(loadDeepseekSpec().added_tokens.map(token => token.content));

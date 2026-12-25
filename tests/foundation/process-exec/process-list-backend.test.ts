@@ -1,11 +1,13 @@
 import { EventEmitter } from 'events';
-import { spawnSync, type spawn } from 'child_process';
+import { spawnSync } from 'child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   createProcessListBackends,
   findByPatternAsync,
   findByPatternSyncForCli,
+  type ListingChildProcessLike,
+  type ListingSpawnProcess,
 } from '../../../src/foundation/process-exec/find-by-pattern.js';
 import {
   ProcessListUnavailable,
@@ -38,8 +40,8 @@ function makeChild(): ChildDouble {
   return child;
 }
 
-function asSpawn(child: ChildDouble): ReturnType<typeof spawn> {
-  return child as unknown as ReturnType<typeof spawn>;
+function asSpawn(child: ChildDouble): ListingChildProcessLike {
+  return child as unknown as ListingChildProcessLike;
 }
 
 function syncUnavailable(run: () => unknown): ProcessListUnavailable {
@@ -100,7 +102,7 @@ describe('process-list backend selection and evidence', () => {
     const child = makeChild();
     const spawnProcess = vi.fn().mockReturnValue(asSpawn(child));
     const pending = asyncUnavailable(findByPatternAsync('daemon', {
-      spawnProcess: spawnProcess as unknown as typeof spawn,
+      spawnProcess: spawnProcess as unknown as ListingSpawnProcess,
     }));
     child.stderr.emit('data', Buffer.from('permission denied\n'));
     child.emit('close', 3, null);
@@ -139,7 +141,7 @@ describe('process-list backend selection and evidence', () => {
 
     const syncError = syncUnavailable(() => findByPatternSyncForCli('daemon'));
     const asyncError = await asyncUnavailable(findByPatternAsync('daemon', {
-      spawnProcess: spawnProcess as unknown as typeof spawn,
+      spawnProcess: spawnProcess as unknown as ListingSpawnProcess,
     }));
 
     for (const error of [syncError, asyncError]) {
@@ -370,7 +372,7 @@ describe('POSIX production probe boundaries', () => {
     const error = await asyncUnavailable(selectProcessListBackend(
       createProcessListBackends(),
       'daemon',
-      { spawnProcess: spawnProcess as unknown as typeof spawn },
+      { spawnProcess: spawnProcess as unknown as ListingSpawnProcess },
     ));
     expect(error.pattern).toBe('daemon');
     expect(error).toMatchObject({ operation: 'ps', classification: 'nonzero_exit', status: 2 });
@@ -391,7 +393,7 @@ describe('POSIX production probe boundaries', () => {
       'daemon',
       {
         signal: controller.signal,
-        spawnProcess: spawnProcess as unknown as typeof spawn,
+        spawnProcess: spawnProcess as unknown as ListingSpawnProcess,
       },
     ));
     expect(spawnProcess).not.toHaveBeenCalled();

@@ -47,7 +47,7 @@ import {
 } from './abort-helper.js';
 import { createPiAiEndpoint, loadPiAiRuntime, type PiAiEndpoint } from './pi-ai-support.js';
 import { resolvePiAiModel } from './pi-ai-model.js';
-import { createInputMeter, type ModelInputMeter } from './input-meter.js';
+import { createInputMeter } from './input-meter.js';
 import { buildEffectiveCallOptions } from './pi-ai-call-options.js';
 import type { PiAiCredentialStore } from './pi-ai-credentials.js';
 import { buildPiAiContext } from './pi-ai-wire.js';
@@ -81,7 +81,7 @@ import {
   unavailableInputArtifact,
   type InputArtifactOwner,
 } from './input-artifact.js';
-import type { InputMeasurement } from './input-meter-types.js';
+import type { InputMeasurement, ModelInputMeter } from './input-meter-types.js';
 import type { ProviderAuthentication } from './provider-connection.js';
 
 /** Phase 1927 Step E：adapter 实例级注入面（装配根传入固定 CredentialStore）。 */

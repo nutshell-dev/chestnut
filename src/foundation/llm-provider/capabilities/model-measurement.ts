@@ -1,5 +1,5 @@
 /** Resolved model facts, input measurement and token estimation. */
-import type { ModelInputMeter } from '../input-meter.js';
+import type { ModelInputMeter } from '../input-meter-types.js';
 import type { ProviderWireMessage, ToolDefinition } from '../types.js';
 
 export interface LLMModelMeasurementCapability {
@@ -20,7 +20,7 @@ export type {
   InputMeasurementCapability,
   MeterQualification,
   ModelInputMeter,
-} from '../input-meter.js';
+} from '../input-meter-types.js';
 export {
   emitInputMeasurement,
   inputProjectionHash,

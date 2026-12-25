@@ -10,7 +10,7 @@
  */
 
 import { formatErr } from '../node-utils/index.js';
-import type { InputMeterDescriptor } from './input-meter.js';
+import type { InputMeterDescriptor } from './input-meter-types.js';
 
 /** Non-secret evidence identifying the model budget used for one request. */
 export interface InputBudgetEvidence {

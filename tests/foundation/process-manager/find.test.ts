@@ -1,5 +1,8 @@
 import { EventEmitter } from 'events';
-import type { spawn } from 'child_process';
+import type {
+  ListingChildProcessLike,
+  ListingSpawnProcess,
+} from '../../../src/foundation/process-exec/find-by-pattern.js';
 import { describe, expect, it, vi } from 'vitest';
 
 import { ProcessListUnavailable } from '../../../src/foundation/process-exec/index.js';
@@ -30,8 +33,8 @@ function makeChild(): ChildDouble {
   return child;
 }
 
-function asSpawn(child: ChildDouble): ReturnType<typeof spawn> {
-  return child as unknown as ReturnType<typeof spawn>;
+function asSpawn(child: ChildDouble): ListingChildProcessLike {
+  return child as unknown as ListingChildProcessLike;
 }
 
 describe('process-manager bounded async find query', () => {
@@ -54,7 +57,7 @@ describe('process-manager bounded async find query', () => {
       timeoutMs: FIND_QUERY_TIMEOUT_MS,
       maxBuffer: 4096,
       signal: controller.signal,
-      spawnProcess: spawnProcess as unknown as typeof spawn,
+      spawnProcess: spawnProcess as unknown as ListingSpawnProcess,
     })).resolves.toEqual([{ pid: 123, command: 'node orphan.js' }]);
     expect(spawnProcess).toHaveBeenCalledTimes(2);
   });
@@ -71,7 +74,7 @@ describe('process-manager bounded async find query', () => {
     });
 
     await expect(findProcessesAsync(makeContext(), 'orphan', {
-      spawnProcess: spawnProcess as unknown as typeof spawn,
+      spawnProcess: spawnProcess as unknown as ListingSpawnProcess,
     })).resolves.toEqual([123]);
     expect(spawnProcess).toHaveBeenCalledTimes(2);
   });
@@ -82,7 +85,7 @@ describe('process-manager bounded async find query', () => {
     const spawnProcess = vi.fn().mockReturnValue(asSpawn(pgrep));
     const ctx = makeContext();
     const pending = findProcessesDetailedAsync(ctx, 'orphan', {
-      spawnProcess: spawnProcess as unknown as typeof spawn,
+      spawnProcess: spawnProcess as unknown as ListingSpawnProcess,
     });
     pgrep.stderr.emit('data', Buffer.from('lookup failed\n'));
     pgrep.emit('error', cause);

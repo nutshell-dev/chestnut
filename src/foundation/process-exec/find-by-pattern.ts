@@ -24,9 +24,30 @@ import {
 } from './process-list-backend.js';
 import type { ProcessInfo } from './types.js';
 
+export interface ListingOutputStreamLike {
+  on(event: 'data', listener: (chunk: Uint8Array | string) => void): unknown;
+  off(event: 'data', listener: (chunk: Uint8Array | string) => void): unknown;
+}
+
+export interface ListingChildProcessLike {
+  readonly stdout: ListingOutputStreamLike | null;
+  readonly stderr: ListingOutputStreamLike | null;
+  on(event: 'error', listener: (err: Error) => void): unknown;
+  on(event: 'close', listener: (code: number | null, signal: string | null) => void): unknown;
+  off(event: 'error', listener: (err: Error) => void): unknown;
+  off(event: 'close', listener: (code: number | null, signal: string | null) => void): unknown;
+  kill(signal: 'SIGKILL'): boolean;
+}
+
+export type ListingSpawnProcess = (
+  command: string,
+  args: readonly string[],
+  options: { readonly stdio: readonly ['ignore', 'pipe', 'pipe'] },
+) => ListingChildProcessLike;
+
 export interface FindByPatternOptions extends ProcessListOptions {
-  /** Deterministic test seam; production callers use the L1 child_process owner. */
-  spawnProcess?: typeof spawn;
+  /** Deterministic test seam; production callers use the L1 host process owner. */
+  spawnProcess?: ListingSpawnProcess;
 }
 
 interface FailureDetails {
@@ -207,11 +228,14 @@ async function runListingProcess(
   const signal = options.signal;
   if (signal?.aborted) throw abortFailure(pattern, command, signal);
 
-  let proc: ReturnType<typeof spawn>;
+  let proc: ListingChildProcessLike;
   try {
     // L1 owns abort/timeout cleanup rather than delegating it to spawn's
     // premature AbortError path.
-    proc = (options.spawnProcess ?? spawn)(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const spawnListing: ListingSpawnProcess = options.spawnProcess ?? (
+      (cmd, a, opts) => spawn(cmd, a, { stdio: [...opts.stdio] }) as unknown as ListingChildProcessLike
+    );
+    proc = spawnListing(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (err) {
     throw unavailable(pattern, command, spawnFailureClassification(err), err, { code: errnoCode(err) });
   }
@@ -263,7 +287,7 @@ async function runListingProcess(
       }
       reject(error);
     };
-    const push = (target: Buffer[], chunk: Buffer | string): boolean => {
+    const push = (target: Buffer[], chunk: Uint8Array | string): boolean => {
       if (settled) return false;
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       const remaining = Math.max(0, maxBuffer - buffered);
@@ -282,10 +306,10 @@ async function runListingProcess(
       }
       return true;
     };
-    function onStdout(chunk: Buffer | string): void {
+    function onStdout(chunk: Uint8Array | string): void {
       push(stdout, chunk);
     }
-    function onStderr(chunk: Buffer | string): void {
+    function onStderr(chunk: Uint8Array | string): void {
       push(stderr, chunk);
     }
     function onAbort(): void {
@@ -301,7 +325,7 @@ async function runListingProcess(
         code: errnoCode(err),
       }));
     }
-    function onClose(status: number | null, processSignal: NodeJS.Signals | null): void {
+    function onClose(status: number | null, processSignal: string | null): void {
       cleanupLifecycle();
       if (settled) return;
       if (processSignal !== null) {
@@ -310,7 +334,7 @@ async function runListingProcess(
           command,
           'signal',
           new Error(`${command} killed by signal ${processSignal}`),
-          { status, signal: processSignal, stderr: stderrString() },
+          { status, signal: processSignal as NodeJS.Signals, stderr: stderrString() },
         ));
         return;
       }

@@ -1,11 +1,12 @@
 import { EventEmitter } from 'events';
-import type { spawn } from 'child_process';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
   findByLiteralPatternAsync,
   findByPatternAsync,
   type FindByPatternOptions,
+  type ListingChildProcessLike,
+  type ListingSpawnProcess,
 } from '../../../src/foundation/process-exec/find-by-pattern.js';
 import { ProcessListUnavailable } from '../../../src/foundation/process-exec/errors.js';
 import { PROCESS_EXEC_GROUP_CONFIRM_POLL_MS } from '../../../src/foundation/process-exec/constants.js';
@@ -25,8 +26,8 @@ function makeChild(): ChildDouble {
   return child;
 }
 
-function asSpawn(child: ChildDouble): ReturnType<typeof spawn> {
-  return child as unknown as ReturnType<typeof spawn>;
+function asSpawn(child: ChildDouble): ListingChildProcessLike {
+  return child as unknown as ListingChildProcessLike;
 }
 
 function findAsync(
@@ -36,7 +37,7 @@ function findAsync(
 ): ReturnType<typeof findByPatternAsync> {
   return findByPatternAsync(pattern, {
     ...options,
-    spawnProcess: spawnMock as unknown as typeof spawn,
+    spawnProcess: spawnMock as unknown as ListingSpawnProcess,
   });
 }
 
@@ -44,7 +45,7 @@ function findLiteralAsync(
   pattern: string,
   spawnMock: SpawnMock,
 ): ReturnType<typeof findByLiteralPatternAsync> {
-  return findByLiteralPatternAsync(pattern, { spawnProcess: spawnMock as unknown as typeof spawn });
+  return findByLiteralPatternAsync(pattern, { spawnProcess: spawnMock as unknown as ListingSpawnProcess });
 }
 
 function finish(

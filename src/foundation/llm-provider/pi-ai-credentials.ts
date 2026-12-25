@@ -37,8 +37,51 @@ export interface PiAiCredentialBackend {
   ): Promise<string | undefined>;
 }
 
-/** pi-ai CredentialStore 的本地别名（orchestrator/装配注入面引用，不直触 pi-ai 类型）。 */
-export type PiAiCredentialStore = PiAi.CredentialStore;
+/** Host-neutral stored credential shapes, structurally compatible with pi-ai. */
+export interface PiAiApiKeyCredential {
+  type: 'api_key';
+  key?: string;
+  env?: Record<string, string>;
+}
+
+export interface PiAiOAuthCredential {
+  type: 'oauth';
+  refresh: string;
+  access: string;
+  expires: number;
+  [key: string]: unknown;
+}
+
+export type PiAiStoredCredential = PiAiApiKeyCredential | PiAiOAuthCredential;
+
+export interface PiAiStoredCredentialInfo {
+  providerId: string;
+  type: PiAiStoredCredential['type'];
+}
+
+export interface PiAiCredentialOperationOptions {
+  signal?: AbortSignal;
+}
+
+/** Credential store contract exposed by L1 without leaking pi-ai declarations. */
+export interface PiAiCredentialStore {
+  read(
+    providerId: string,
+    options?: PiAiCredentialOperationOptions,
+  ): Promise<PiAiStoredCredential | undefined>;
+  list(
+    options?: PiAiCredentialOperationOptions,
+  ): Promise<readonly PiAiStoredCredentialInfo[]>;
+  modify(
+    providerId: string,
+    fn: (current: PiAiStoredCredential | undefined) => Promise<PiAiStoredCredential | undefined>,
+    options?: PiAiCredentialOperationOptions,
+  ): Promise<PiAiStoredCredential | undefined>;
+  delete(
+    providerId: string,
+    options?: PiAiCredentialOperationOptions,
+  ): Promise<void>;
+}
 
 /**
  * provider id → Credentials owner ref 名（环境变量命名约定，isCredentialRefName
@@ -52,7 +95,7 @@ export function piAiCredentialRef(providerId: string): string {
 /** catalog 内全部 provider id（list() 探测集；源自生成快照，不触 pi-ai 运行时）。 */
 const CATALOG_PROVIDER_IDS: readonly string[] = Object.freeze(Object.keys(PROVIDER_INVENTORY));
 
-function parseCredential(providerId: string, raw: string): PiAi.Credential {
+function parseCredential(providerId: string, raw: string): PiAiStoredCredential {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -71,7 +114,7 @@ function parseCredential(providerId: string, raw: string): PiAi.Credential {
       { provider: providerId },
     );
   }
-  return parsed as PiAi.Credential;
+  return parsed as PiAiStoredCredential;
 }
 
 /**
@@ -81,8 +124,8 @@ function parseCredential(providerId: string, raw: string): PiAi.Credential {
  * 跨进程锁内 RMW 事务，read→fn→write/delete 整体串行（同进程与跨进程同一把
  * 文件锁；pi-ai 的 OAuth refresh 闭包在锁内执行）。
  */
-export function createPiAiCredentialStore(backend: PiAiCredentialBackend): PiAi.CredentialStore {
-  return {
+export function createPiAiCredentialStore(backend: PiAiCredentialBackend): PiAiCredentialStore {
+  const store: PiAiCredentialStore = {
     async read(providerId) {
       const raw = await backend.read(piAiCredentialRef(providerId));
       return raw === undefined ? undefined : parseCredential(providerId, raw);
@@ -90,7 +133,7 @@ export function createPiAiCredentialStore(backend: PiAiCredentialBackend): PiAi.
     async list() {
       // owner 无枚举接口：以 catalog provider id 集为探测域逐个 read（list 仅用于
       // 状态枚举，非常态路径）；不执行任何 api-key command（本 store 无 command 语义）。
-      const infos: PiAi.CredentialInfo[] = [];
+      const infos: PiAiStoredCredentialInfo[] = [];
       for (const providerId of CATALOG_PROVIDER_IDS) {
         const raw = await backend.read(piAiCredentialRef(providerId));
         if (raw === undefined) continue;
@@ -100,7 +143,7 @@ export function createPiAiCredentialStore(backend: PiAiCredentialBackend): PiAi.
       return infos;
     },
     async modify(providerId, fn) {
-      let captured: PiAi.Credential | undefined;
+      let captured: PiAiStoredCredential | undefined;
       await backend.modify(piAiCredentialRef(providerId), async (raw) => {
         const current = raw === undefined ? undefined : parseCredential(providerId, raw);
         const next = await fn(current);
@@ -115,4 +158,6 @@ export function createPiAiCredentialStore(backend: PiAiCredentialBackend): PiAi.
       await backend.modify(piAiCredentialRef(providerId), async () => undefined);
     },
   };
+  const compatibleStore: PiAi.CredentialStore = store;
+  return compatibleStore;
 }
