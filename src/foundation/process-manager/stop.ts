@@ -5,6 +5,7 @@
  * freeze a target, then disposes it inside one owner session. There is no
  * whole-terminate fallback and no re-selection of a replacement generation.
  */
+import { getCurrentProcessId } from '../process-exec/index.js';
 import { newUuid } from '../node-utils/index.js';
 import {
   hasStopIntentForGeneration,
@@ -97,7 +98,7 @@ export async function stopProcess(
       : undefined;
   if (target === undefined) return { kind: 'not_running' };
 
-  const actor = captureProcessFactRef(ctx, process.pid);
+  const actor = captureProcessFactRef(ctx, getCurrentProcessId());
   if (actor.kind !== 'captured') {
     return failed('cannot capture an opaque process identity for the stop request', actor);
   }

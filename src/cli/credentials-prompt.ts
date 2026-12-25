@@ -39,7 +39,7 @@ export async function storeKeyAsCredential(
 ): Promise<string> {
   const trimmed = input.trim();
   const ref = ctx.envVar ?? deriveCredentialRef(ctx.seed ?? 'primary');
-  const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory });
+  const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory, env: process.env });
   try {
     const result = await storeCredentialInput(
       authentication,

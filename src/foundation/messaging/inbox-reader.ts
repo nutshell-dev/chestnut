@@ -58,7 +58,7 @@ import {
   loadClaimDescriptor,
   type ClaimRecordEvidence,
 } from './claim-record.js';
-import { prepareClaimRecord, runWithBatchClaimCapture } from './claim-record-store.js';
+import { createBatchClaimCaptureScope, prepareClaimRecord } from './claim-record-store.js';
 import { recordRecoveryIo } from './recovery-io-evidence.js';
 
 // Phase 992: inbox-reader owns its transient-read error to avoid reaching into dialog-store internals.
@@ -1194,71 +1194,71 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
     const handles: InboxHandle[] = [];
     const deliveredEntries: InboxEntry[] = [];
 
-    return runWithBatchClaimCapture(async () => {
-      for (const entry of entries) {
-        const fileName = path.basename(entry.filePath);
-        let prepared: Awaited<ReturnType<typeof prepareClaimRecord>>;
-        try {
-          prepared = await prepareClaimRecord(this.fs, this.inflightDir, 'inbox', fileName);
-        } catch (error) {
-          // silent: the original preparation error is returned as typed partial_failure evidence.
-          return {
-            kind: 'partial_failure',
-            entries: deliveredEntries,
-            handles,
-            transientErrors,
-            permanentErrors,
-            stage: 'claim',
-            entry: fileName,
-            error,
-          };
-        }
-        const inflightPath = path.join(this.inflightDir, prepared.claimName);
-        try {
-          await this.fs.move(entry.filePath, inflightPath);
-        } catch (err) {
-          const reason = formatErr(err);
-          emitInboxMoveFailed(this.audit, {
-            file: fileName,
-            op: 'deliver_inflight',
-            errorCode: classifyErrno(err),
-            reason,
-          });
-          // Phase 1782: 首个 move 失败即停止并返回 typed partial_failure ——
-          // 已 claim entries/handles 保留 evidence，失败及后续 entries 留在
-          // pending/（不丢、不重复 claim），不再压平为完整成功。
-          return {
-            kind: 'partial_failure',
-            entries: deliveredEntries,
-            handles,
-            transientErrors,
-            permanentErrors,
-            stage: 'move',
-            entry: fileName,
-            error: err,
-          };
-        }
-
-        // mtime update is best-effort; failure does not invalidate the delivery
-        try {
-          const now = new Date();
-          await this.fs.utimes(inflightPath, now, now);
-        } catch (err) {
-          emitInboxMoveFailed(this.audit, {
-            file: fileName,
-            op: 'deliver_utimes',
-            errorCode: classifyErrno(err),
-            reason: formatErr(err),
-          });
-          // Continue — delivery is still valid
-        }
-
-        handles.push(this._makeHandle(inflightPath, fileName));
-        deliveredEntries.push({ message: entry.message, filePath: inflightPath });
+    const batchScope = createBatchClaimCaptureScope();
+    for (const entry of entries) {
+      const fileName = path.basename(entry.filePath);
+      let prepared: Awaited<ReturnType<typeof prepareClaimRecord>>;
+      try {
+        prepared = await prepareClaimRecord(this.fs, this.inflightDir, 'inbox', fileName, batchScope);
+      } catch (error) {
+        // silent: the original preparation error is returned as typed partial_failure evidence.
+        return {
+          kind: 'partial_failure',
+          entries: deliveredEntries,
+          handles,
+          transientErrors,
+          permanentErrors,
+          stage: 'claim',
+          entry: fileName,
+          error,
+        };
+      }
+      const inflightPath = path.join(this.inflightDir, prepared.claimName);
+      try {
+        await this.fs.move(entry.filePath, inflightPath);
+      } catch (err) {
+        const reason = formatErr(err);
+        emitInboxMoveFailed(this.audit, {
+          file: fileName,
+          op: 'deliver_inflight',
+          errorCode: classifyErrno(err),
+          reason,
+        });
+        // Phase 1782: 首个 move 失败即停止并返回 typed partial_failure ——
+        // 已 claim entries/handles 保留 evidence，失败及后续 entries 留在
+        // pending/（不丢、不重复 claim），不再压平为完整成功。
+        return {
+          kind: 'partial_failure',
+          entries: deliveredEntries,
+          handles,
+          transientErrors,
+          permanentErrors,
+          stage: 'move',
+          entry: fileName,
+          error: err,
+        };
       }
 
-      return { kind: 'complete', entries: deliveredEntries, handles, transientErrors, permanentErrors };
-    });
+      // mtime update is best-effort; failure does not invalidate the delivery
+      try {
+        const now = new Date();
+        await this.fs.utimes(inflightPath, now, now);
+      } catch (err) {
+        emitInboxMoveFailed(this.audit, {
+          file: fileName,
+          op: 'deliver_utimes',
+          errorCode: classifyErrno(err),
+          reason: formatErr(err),
+        });
+        // Continue — delivery is still valid
+      }
+
+      handles.push(this._makeHandle(inflightPath, fileName));
+      deliveredEntries.push({ message: entry.message, filePath: inflightPath });
+    }
+
+    return { kind: 'complete', entries: deliveredEntries, handles, transientErrors, permanentErrors };
+
   }
 
   /** Acknowledge handle: move from inflight/ to done/ */

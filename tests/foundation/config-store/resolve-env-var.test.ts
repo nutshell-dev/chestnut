@@ -1,8 +1,8 @@
 /**
  * Phase 1925 Step B: ConfigStore `${VAR}` 解析注入 seam 测试。
  *
- * LoaderDeps.resolveEnvVar 注入分层解析（如 Credentials owner）；缺省保持
- * process.env 查找；缺席错误文案与 missing_env taxonomy 逐字不变；resolver
+ * LoaderDeps.resolveEnvVar 注入分层解析（如 Credentials owner）；缺省不隐式回退
+ * process.env；缺席错误文案与 missing_env taxonomy 逐字不变；resolver
  * 自身抛出的业务错误原样传播（不进 missing_env）。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -51,15 +51,16 @@ describe('LoaderDeps.resolveEnvVar 注入', () => {
     expect(loaded).toEqual({ key: 'injected' });
   });
 
-  it('缺省回退 process.env；缺席错误文案与 missing_env 不变', () => {
-    writeYamlConfig({ fsFactory }, configPath, { key: '${DEFINITELY_MISSING_VAR_1925}' });
+  it('未注入 resolver 时不隐式回退 process.env，仍抛同文案 missing_env', () => {
+    vi.stubEnv('DEFINITELY_SET_BUT_UNINJECTED_2407', 'secret');
+    writeYamlConfig({ fsFactory }, configPath, { key: '${DEFINITELY_SET_BUT_UNINJECTED_2407}' });
     try {
       loadYamlConfig({ fsFactory }, configPath, schema);
       expect.unreachable();
     } catch (err) {
       expect(err).toBeInstanceOf(ConfigStoreError);
       expect((err as ConfigStoreError).code).toBe('missing_env');
-      expect((err as Error).message).toContain('Environment variable "DEFINITELY_MISSING_VAR_1925" is not set');
+      expect((err as Error).message).toContain('Environment variable "DEFINITELY_SET_BUT_UNINJECTED_2407" is not set');
     }
   });
 

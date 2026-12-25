@@ -1,4 +1,5 @@
 import {
+  getCurrentProcessId,
   findByLiteralPatternSyncForCli,
   findByLiteralPatternAsync,
   ProcessListUnavailable,
@@ -46,7 +47,7 @@ function listProcessesSyncForCli(ctx: ProcessManagerContext, pattern: string): P
 export function findProcessesSyncForCli(ctx: ProcessManagerContext, pattern: string): number[] {
   return listProcessesSyncForCli(ctx, pattern)
     .map(item => item.pid)
-    .filter(pid => pid !== process.pid);
+    .filter(pid => pid !== getCurrentProcessId());
 }
 
 async function listProcessesAsync(
@@ -56,7 +57,7 @@ async function listProcessesAsync(
 ): Promise<ProcessInfo[]> {
   try {
     const processes = await findByLiteralPatternAsync(pattern, options);
-    return processes.filter(item => item.pid !== process.pid);
+    return processes.filter(item => item.pid !== getCurrentProcessId());
   } catch (err) {
     if (err instanceof ProcessListUnavailable) auditListFailure(ctx, pattern, err);
     throw err;

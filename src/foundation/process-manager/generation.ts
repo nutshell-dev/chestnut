@@ -32,6 +32,7 @@ import * as path from 'path';
 import { formatErr, newUuid } from '../node-utils/index.js';
 import { isFileNotFound } from '../fs/index.js';
 import {
+  getCurrentProcessId,
   captureOwnedProcessRef,
   type ProcessEvidence,
   type ProcessRef,
@@ -232,12 +233,12 @@ export function newProcessGeneration(
   ctx: ProcessManagerContext,
   daemonDir: DaemonDir,
 ): ProcessGenerationRecord {
-  const parent = (ctx.captureProcessRef ?? captureOwnedProcessRef)(process.pid);
+  const parent = (ctx.captureProcessRef ?? captureOwnedProcessRef)(getCurrentProcessId());
   return {
     schema_version: PROCESS_GENERATION_SCHEMA_VERSION,
     generation_id: newUuid(),
     daemon_dir: daemonDir,
-    parent_pid: process.pid,
+    parent_pid: getCurrentProcessId(),
     ...(parent.kind === 'captured' && parent.target.startTime !== undefined
       ? { parent_start_time: parent.target.startTime }
       : {}),

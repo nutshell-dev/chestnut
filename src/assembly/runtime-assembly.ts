@@ -200,7 +200,7 @@ export async function createRuntimeAssembly(
 
   // Initial and every reload use complete durable snapshots and the same private-brand mapper.
   // This loader deliberately captures no startup global/claw document.
-  const llmConfiguration = createLLMConfiguration({ fsFactory });
+  const llmConfiguration = createLLMConfiguration({ fsFactory, env: process.env });
   const configApplication: AssembledConfigApplicationPort = {
     initial: initialLLMApplication,
     load: async () => {
@@ -216,7 +216,7 @@ export async function createRuntimeAssembly(
       }
       const snapshot = snapshotLLMDurableConfig(fresh, freshClawCfg, {
         clawId,
-        credentials: createAuthenticationCapability({ fsFactory }),
+        credentials: createAuthenticationCapability({ fsFactory, env: process.env }),
       });
       return assembleConfigApplication(snapshot, {
         providerFactory: initialLLMApplication.config.providerFactory,

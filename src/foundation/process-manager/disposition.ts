@@ -21,6 +21,7 @@ import { readResourceState, verifyResourceBinding } from './resource-state.js';
 import { captureProcessFactRef } from './process-facts.js';
 import type { ProcessEvidence, ProcessRef } from '../process-exec/index.js';
 import {
+  getCurrentProcessId,
   advanceTermination,
   beginTermination,
   encodeProcessEvidence,
@@ -544,7 +545,7 @@ export async function reconcileOwnedProcesses(
     daemonDir,
     incarnationId: resourceState.record.incarnationId,
   };
-  const actor = captureProcessFactRef(ctx, process.pid);
+  const actor = captureProcessFactRef(ctx, getCurrentProcessId());
   if (actor.kind !== 'captured') {
     return blockedReceipt('owner actor identity unavailable', [
       readProblem('actor', 'actor_unavailable', actor),

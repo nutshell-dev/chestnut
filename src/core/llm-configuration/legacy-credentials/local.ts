@@ -34,8 +34,8 @@ import { parseDotEnv } from './dotenv.js';
 
 export interface LocalCredentialsDeps {
   fsFactory: (baseDir: string) => FileSystem;
-  /** 进程环境层（缺省 process.env；测试可注入隔离环境）。 */
-  env?: NodeJS.ProcessEnv;
+  /** 进程环境层（缺省为空环境 {}，不隐式读取宿主环境；由上层显式注入）。 */
+  readonly env?: Readonly<Record<string, string | undefined>>;
   /** 显式 `.chestnut` 根目录（缺省按调时 `getChestnutRoot()` 动态解析）。 */
   readonly chestnutRoot?: string;
 }
@@ -70,7 +70,7 @@ function present(value: string | undefined): value is string {
 }
 
 export function createLocalCredentials(deps: LocalCredentialsDeps): CredentialsOwner {
-  const env = deps.env ?? process.env;
+  const env = deps.env ?? {};
   const credentialsFilePath = (): string => (
     deps.chestnutRoot !== undefined
       ? workspaceCredentialsPaths(path.dirname(path.resolve(deps.chestnutRoot))).credentialsFile

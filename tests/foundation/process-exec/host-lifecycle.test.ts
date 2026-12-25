@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  getCurrentProcessId,
   subscribeHostSignals,
   subscribeHostFatalErrors,
   subscribeHostProcessExit,
@@ -114,5 +115,14 @@ describe('subscribeHostProcessExit', () => {
     } finally {
       process.removeListener('exit', other);
     }
+  });
+});
+
+describe('getCurrentProcessId', () => {
+  it('returns the current host process pid as a positive integer', () => {
+    const pid = getCurrentProcessId();
+    expect(pid).toBe(process.pid);
+    expect(Number.isInteger(pid)).toBe(true);
+    expect(pid).toBeGreaterThan(0);
   });
 });

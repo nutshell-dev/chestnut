@@ -5,7 +5,7 @@
  * Generic YAML config persistence：schema 参数化的 load/write/patch/exists。
  * 零业务字段含义 — owner schema、文件路径与业务错误措辞全部由 caller 决定。
  *
- * 保留：env var expansion（`${ENV_VAR}` → 默认 process.env.X；Phase 1925 Step B
+ * 保留：env var expansion（`${ENV_VAR}` → 经注入 resolveEnvVar 解析；Phase 1925 Step B
  * 起可经 LoaderDeps.resolveEnvVar 注入分层解析）、atomic+fsync 写
  * （写委托 L1 FileSystem.writeAtomicSync）。
  * 预期失败经 typed failure protocol（./errors.ts）抛出，见 ConfigStoreError。
@@ -79,7 +79,7 @@ interface LoaderDeps {
   fsFactory: (baseDir: string) => FileSystem;
   /**
    * Phase 2206 Step C：`${VAR}` 解析注入点（如 workspace Credentials owner）。
-   * 缺省 = 现状 process.env 查找；返回 undefined → 'missing_env' typed failure。
+   * 缺省不读取宿主环境变量（返回 undefined）；返回 undefined → 'missing_env' typed failure。
    * resolver 自身抛出的错误原样传播，不包装为 missing_env。
    */
   resolveEnvVar?: (name: string) => string | undefined;
@@ -141,7 +141,7 @@ export function loadYamlConfig<T>(
 
   let expanded: unknown;
   try {
-    expanded = expandEnvVars(parsed, deps.resolveEnvVar ?? ((name) => process.env[name]));
+    expanded = expandEnvVars(parsed, deps.resolveEnvVar ?? (() => undefined));
   } catch (err) {
     // Phase 1925 Step B：只有「变量缺席」进入 missing_env taxonomy（文案不变）；
     // resolver 抛出的其他错误（permissions/io_error 等 loud failure）原样上抛。

@@ -19,7 +19,7 @@ vi.mock('../../../src/foundation/process-exec/index.js', async importOriginal =>
   captureCurrentProcessRef: captureMock,
 }));
 
-import { ClaimPreparationError, prepareClaimRecord } from '../../../src/foundation/messaging/claim-record-store.js';
+import { ClaimPreparationError, createBatchClaimCaptureScope, prepareClaimRecord } from '../../../src/foundation/messaging/claim-record-store.js';
 import type { ClaimChannel } from '../../../src/foundation/messaging/claim-record.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import type {
@@ -431,3 +431,21 @@ describe('prepareClaimRecord', () => {
     },
   );
 });
+
+describe('createBatchClaimCaptureScope', () => {
+  it('reuses one capture within a scope and isolates independent scopes', async () => {
+    useClaimIds(UUID, UUID_2, UUID_3);
+    const scopeA = createBatchClaimCaptureScope();
+    const first = await prepareClaimRecord(fs, sourceDir, 'inbox', ORIGINAL_NAME, scopeA);
+    const second = await prepareClaimRecord(fs, sourceDir, 'inbox', ORIGINAL_NAME, scopeA);
+    expect(first.descriptor.capture).toBe(CAPTURED);
+    expect(second.descriptor.capture).toBe(first.descriptor.capture);
+    expect(captureMock).toHaveBeenCalledTimes(1);
+
+    const scopeB = createBatchClaimCaptureScope();
+    const other = await prepareClaimRecord(fs, sourceDir, 'inbox', ORIGINAL_NAME, scopeB);
+    expect(other.descriptor.capture).toBe(CAPTURED);
+    expect(captureMock).toHaveBeenCalledTimes(2);
+  });
+});
+

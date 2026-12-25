@@ -16,7 +16,7 @@ import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../../utils/temp.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
-const deps = { fsFactory };
+const deps = { fsFactory, env: process.env };
 let projectDir: string;
 
 function provider(label: string, key = '${PHASE2221_TARGET_KEY}'): SharedLLMInput['primary'] {

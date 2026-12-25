@@ -490,7 +490,7 @@ function formatApiKeyStatus(
   if (classified.kind === 'missing') return requiresApiKey ? 'Missing' : 'Not required';
   if (classified.kind === 'legacy-plaintext') return 'Needs migration';
   if (classified.kind === 'invalid-reference') return 'Invalid configuration';
-  const authentication = createAuthenticationCapability({ fsFactory: deps.fsFactory });
+  const authentication = createAuthenticationCapability({ fsFactory: deps.fsFactory, env: process.env });
   return authentication.describe(classified.ref).configured ? 'Available' : 'Missing';
 }
 
@@ -755,7 +755,7 @@ async function providerLogin(deps: ConfigCommandDeps, label: string, opts: { typ
   await runProviderLogin({
     piAiProvider,
     type,
-    authentication: createAuthenticationSetup({ fsFactory: deps.fsFactory }),
+    authentication: createAuthenticationSetup({ fsFactory: deps.fsFactory, env: process.env }),
   });
   console.log(`✓ Provider (${formatProviderTarget(hit)}) logged in`);
   configAudit(deps).write(
@@ -785,7 +785,7 @@ async function providerLogout(deps: ConfigCommandDeps, label: string): Promise<v
   const piAiProvider = login.providerId;
   await runProviderLogout({
     piAiProvider,
-    authentication: createAuthenticationSetup({ fsFactory: deps.fsFactory }),
+    authentication: createAuthenticationSetup({ fsFactory: deps.fsFactory, env: process.env }),
   });
   console.log(`✓ Provider (${formatProviderTarget(hit)}) logged out`);
   configAudit(deps).write(

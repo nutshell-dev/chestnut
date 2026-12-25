@@ -3,7 +3,7 @@
  * Owner: messaging（writer wire-size 上限字段业主）
  * Composed by: src/assembly/config/compose-config.ts (yaml `messaging.*` field)
  *
- * 此前 inbox/outbox writer 各自直接读 process.env.CHESTNUT_*_BODY_MAX_BYTES 并
+ * 此前 inbox/outbox writer 各自直接读宿主环境变量 CHESTNUT_*_BODY_MAX_BYTES 并
  * 持有重复默认值——绕过 ConfigStore 与装配注入。现配置 owner（本 schema）持有默认值，
  * assembly 装配期注入 writer；writer 只消费数值。env 覆盖整体废止（config 层无读
  * env 先例；两 env 变量零测试零文档锁定）。

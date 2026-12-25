@@ -456,6 +456,7 @@ function parseRawDocument(value: unknown, configPath: string): LLMConfigDocument
 type LLMConfigurationStoreDeps = {
   fsFactory(baseDir: string): FileSystem;
   readonly chestnutRoot?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
 };
 
 export function getLLMConfigurationPath(chestnutRoot?: string): string {
@@ -507,6 +508,7 @@ export function createLLMConfigurationDocumentStore(deps: LLMConfigurationStoreD
     const credentials = createLocalCredentials({
       fsFactory: deps.fsFactory,
       ...(deps.chestnutRoot !== undefined ? { chestnutRoot: deps.chestnutRoot } : {}),
+      ...(deps.env !== undefined ? { env: deps.env } : {}),
     });
     try {
       const resolved = loadYamlConfig<ResolvedLLMConfigDocument>(

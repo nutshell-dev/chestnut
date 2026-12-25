@@ -224,7 +224,7 @@ async function acquireOrOpen(options: ResolvedVersionStoreOptions): Promise<Vers
   const deadline = Date.now() + VERSION_OPEN_WAIT_MS;
   for (;;) {
     try {
-      await options.fs.writeExclusive(VERSION_INIT_LOCK, String(process.pid));
+      await options.fs.writeExclusive(VERSION_INIT_LOCK, newUuid());
       return null;
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') {

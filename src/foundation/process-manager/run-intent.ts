@@ -8,6 +8,7 @@
  * re-read inside the held claim and the write happens before the claim is
  * completed. A stopped intent is never overwritten by background ensure.
  */
+import { getCurrentProcessId } from '../process-exec/index.js';
 import { isFileNotFound } from '../fs/index.js';
 import { newUuid } from '../node-utils/index.js';
 import { captureProcessFactRef } from './process-facts.js';
@@ -122,7 +123,7 @@ const RUN_INTENT_SOURCE = 'pm-run-intent';
 function captureActorRef(
   ctx: ProcessManagerContext,
 ): { readonly kind: 'ok'; readonly value: string } | { readonly kind: 'blocked' } {
-  const captured = captureProcessFactRef(ctx, process.pid);
+  const captured = captureProcessFactRef(ctx, getCurrentProcessId());
   return captured.kind === 'captured'
     ? { kind: 'ok', value: captured.value }
     : { kind: 'blocked' };

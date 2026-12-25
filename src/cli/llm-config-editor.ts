@@ -58,7 +58,7 @@ export async function discardCreatedCredentials(
   emit = true,
 ): Promise<void> {
   if (created.length === 0) return;
-  const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory });
+  const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory, env: process.env });
   for (const { ref, value } of created) {
     let removed = false;
     try {

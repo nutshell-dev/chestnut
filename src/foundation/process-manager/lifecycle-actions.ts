@@ -14,6 +14,7 @@ import * as path from 'node:path';
 import { isFileNotFound } from '../fs/index.js';
 import { formatErr } from '../node-utils/index.js';
 import {
+  getCurrentProcessId,
   advanceTermination,
   beginTermination,
   decodeProcessRef,
@@ -1045,7 +1046,7 @@ async function driveExactStop(
   }
   const decoded = decodeProcessFact(pidFact.record);
   const targetRef = decoded.kind === 'decoded' ? decoded.value : null;
-  if (pidFact.record.pid === process.pid
+  if (pidFact.record.pid === getCurrentProcessId()
     && adapters.begin === undefined && adapters.advance === undefined
     && ctx.beginTermination === undefined && ctx.advanceTermination === undefined) {
     // Never signal the owner process itself through the real L1 path.

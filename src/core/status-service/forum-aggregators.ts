@@ -18,6 +18,7 @@ import type { FileSystem } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
 import { ProcessManager, describeLiveness } from '../../foundation/process-manager/index.js';
 import {
+  getCurrentProcessId,
   ProcessListUnavailable,
   type ProcessEvidence,
   type ProcessStartTimeFact,
@@ -396,7 +397,7 @@ function findOrphansInternal(
   excludePids: (number | undefined)[],
 ): number[] {
   const validExcludes = excludePids.filter((p): p is number => typeof p === 'number');
-  return pm.findProcessesSyncForCli(entryPath).filter(p => !validExcludes.includes(p) && p !== process.pid);
+  return pm.findProcessesSyncForCli(entryPath).filter(p => !validExcludes.includes(p) && p !== getCurrentProcessId());
 }
 
 /**

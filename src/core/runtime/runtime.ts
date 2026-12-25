@@ -5,6 +5,7 @@
  * 详 design/architecture.md + design/modules/l4_runtime.md。
  */
 
+import { getCurrentProcessId } from '../../foundation/process-exec/index.js';
 import * as path from 'path';
 import { randomHex, sha256Hex } from '../../foundation/node-utils/index.js';
 
@@ -1675,7 +1676,7 @@ export class Runtime implements RuntimeStopPort {
     try {
       await store.record({
         clawId: this.options.clawId,
-        processId: process.pid,
+        processId: getCurrentProcessId(),
         ...input,
       });
     } catch (error) {

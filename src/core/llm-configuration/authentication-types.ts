@@ -13,7 +13,7 @@ export interface ProviderAuthenticationDescription {
 
 export interface AuthenticationCapabilityDeps {
   fsFactory(baseDir: string): FileSystem;
-  env?: NodeJS.ProcessEnv;
+  readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
 /** 将 legacy owner 的非 secret 元数据收窄为普通认证投影。 */

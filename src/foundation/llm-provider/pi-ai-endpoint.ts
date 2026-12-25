@@ -27,7 +27,7 @@ export interface PiAiEndpoint {
 }
 
 export interface PiAiEndpointOptions {
-  /** 测试注入：pi-ai auth 环境解析上下文（缺省 = process.env + node fs）。 */
+  /** 测试注入：pi-ai auth 环境解析上下文（缺省 = 宿主环境 + node fs）。 */
   authContext?: PiAi.AuthContext;
   /**
    * Phase 1927 Step E：CredentialStore 实例依赖（装配根固定创建注入；

@@ -144,7 +144,7 @@ function setupDraftSnapshot(
   draft: LLMSetupDraft,
   probeCandidate: boolean,
 ) {
-  return snapshotLLMProviderDraft(deps, draft.provider, {
+  return snapshotLLMProviderDraft({ ...deps, env: process.env }, draft.provider, {
     ...(probeCandidate ? {
       timeoutMs: Math.min(
         draft.provider.timeout_ms ?? DEFAULT_LLM_TIMEOUT_MS,
@@ -178,7 +178,7 @@ export function makeLLMSetupWorkflowProbe(
       return failure;
     }
     const result = await probeLLMConnection(snapshot, {
-      authentication: createAuthenticationSetup({ fsFactory: deps.fsFactory }),
+      authentication: createAuthenticationSetup({ fsFactory: deps.fsFactory, env: process.env }),
     });
     if (result.ok) return { ok: true, model: result.model, snapshot };
     const failure = {

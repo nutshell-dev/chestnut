@@ -12,6 +12,7 @@
  *   4. readiness is observed outside the session; a failed boot disposes the
  *      exact frozen generation through the same stepwise stop/retire actions.
  */
+import { getCurrentProcessId } from '../process-exec/index.js';
 import { formatErr, newUuid } from '../node-utils/index.js';
 import { BOOT_DEADLINE_MS } from './constants.js';
 import { awaitReadyConvergence } from './ready-convergence.js';
@@ -52,7 +53,7 @@ function spawnOptionsPayload(
 }
 
 function captureActorRef(ctx: ProcessManagerContext): string {
-  const captured = captureProcessFactRef(ctx, process.pid);
+  const captured = captureProcessFactRef(ctx, getCurrentProcessId());
   if (captured.kind !== 'captured') {
     throw new ProcessOwnedActionError('spawn', 'actor_ref_unavailable', captured);
   }

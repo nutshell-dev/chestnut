@@ -123,6 +123,7 @@ export {
 export { subscribeHostExit, HostExitSubscriptionError } from './host-exit.js';
 export type { HostExitEvent } from './host-exit.js';
 export {
+  getCurrentProcessId,
   subscribeHostSignals,
   subscribeHostFatalErrors,
   subscribeHostProcessExit,

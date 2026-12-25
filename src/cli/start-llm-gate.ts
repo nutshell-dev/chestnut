@@ -224,7 +224,7 @@ export async function applyStartLLMOptions(
 /** 读取当前有效配置为不可变快照（resolve 与 identity 同源派生）。 */
 function readLLMSnapshot(deps: Pick<GateDeps, 'llmConfiguration' | 'fsFactory'>): LLMConfigSnapshot {
   return snapshotLLMConfig(deps.llmConfiguration.loadGlobal(), undefined, {
-    credentials: createAuthenticationCapability({ fsFactory: deps.fsFactory }),
+    credentials: createAuthenticationCapability({ fsFactory: deps.fsFactory, env: process.env }),
   });
 }
 
@@ -247,7 +247,7 @@ async function probeUntilStable(
   let current = snapshot;
   // 整轮重验共用同一 setup 与固定 provider/store 组合，不引入全局 singleton。
   const providerFactory = createProbeProviderFactory(
-    createAuthenticationSetup({ fsFactory: deps.fsFactory }),
+    createAuthenticationSetup({ fsFactory: deps.fsFactory, env: process.env }),
   );
   for (let attempt = 0; attempt < MAX_SNAPSHOT_DRIFT_ATTEMPTS; attempt++) {
     audit?.write(CLI_AUDIT_EVENTS.START_PROBE_ATTEMPTED);

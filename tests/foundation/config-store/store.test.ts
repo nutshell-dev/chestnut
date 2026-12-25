@@ -99,9 +99,11 @@ describe('config-store: loadYamlConfig', () => {
   });
 
   it('env expansion: object/array/string 递归展开', () => {
-    vi.stubEnv('CS_STRING', 'str-value');
-    vi.stubEnv('CS_NESTED', 'nested-value');
-    vi.stubEnv('CS_ITEM', 'item-value');
+    const envMap: Record<string, string> = {
+      CS_STRING: 'str-value',
+      CS_NESTED: 'nested-value',
+      CS_ITEM: 'item-value',
+    };
     fs.writeFileSync(configPath, [
       'name: ${CS_STRING}',
       'nested:',
@@ -115,7 +117,7 @@ describe('config-store: loadYamlConfig', () => {
     const schema: ConfigSchema<Record<string, unknown>> = {
       parse: (data) => data as Record<string, unknown>,
     };
-    expect(loadYamlConfig({ fsFactory }, configPath, schema)).toEqual({
+    expect(loadYamlConfig({ fsFactory, resolveEnvVar: (name) => envMap[name] }, configPath, schema)).toEqual({
       name: 'str-value',
       nested: { key: 'nested-value' },
       list: ['item-value', 'plain'],

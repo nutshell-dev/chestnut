@@ -42,7 +42,10 @@ export function providerAtLLMSlot(
 
 /** Resolve all reference-bearing fields in one provider, including extra headers. */
 export function snapshotLLMProviderDraft(
-  deps: { fsFactory(baseDir: string): FileSystem },
+  deps: {
+    fsFactory(baseDir: string): FileSystem;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+  },
   provider: SharedLLMInput['primary'],
   options: {
     timeoutMs?: number;
@@ -52,7 +55,7 @@ export function snapshotLLMProviderDraft(
 ): LLMProviderSnapshot {
   // Validate the raw target without using its defaulted output as the persisted raw value.
   llmProviderConfigSchema.parse(provider);
-  const credentials = createLocalCredentials({ fsFactory: deps.fsFactory });
+  const credentials = createLocalCredentials({ fsFactory: deps.fsFactory, ...(deps.env !== undefined ? { env: deps.env } : {}) });
   const hits = new Map<string, ReturnType<typeof credentials.resolve>>();
   const credentialSources: Record<string, CredentialSource> = {};
   const credentialFacts: Record<string, CredentialFact> = {};
@@ -100,7 +103,10 @@ export function snapshotLLMProviderDraft(
 }
 
 export function snapshotLLMProviderTarget(
-  deps: { fsFactory(baseDir: string): FileSystem },
+  deps: {
+    fsFactory(baseDir: string): FileSystem;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+  },
   document: LLMRepairDocument,
   slot: LLMProviderSlot,
 ): LLMProviderSnapshot {

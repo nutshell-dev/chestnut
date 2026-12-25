@@ -78,3 +78,8 @@ export function subscribeHostProcessExit(listener: (code: number) => void): () =
     process.removeListener('exit', listener);
   };
 }
+
+/** Return the OS process identifier of the current host process. */
+export function getCurrentProcessId(): number {
+  return process.pid;
+}

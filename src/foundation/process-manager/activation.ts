@@ -12,6 +12,7 @@
  * （有则 retire spawning + 失败）→ 写 ready 事实 → activate（activated/already_active
  * 均视为成功）。
  */
+import { getCurrentProcessId } from '../process-exec/index.js';
 import {
   hasStopIntentForGeneration,
   inspectSpawning,
@@ -147,7 +148,7 @@ export async function activateChildGeneration(
         : 'run intent is not running',
     };
   }
-  const actor = captureProcessFactRef(ctx, process.pid);
+  const actor = captureProcessFactRef(ctx, getCurrentProcessId());
   if (actor.kind !== 'captured') {
     return { kind: 'failed', stage: 'activate_failed', reason: 'process identity unavailable' };
   }

@@ -6,7 +6,8 @@
  * Manages daemon process startup, shutdown, and status checks.
  * Class facade preserved over sub-modules via ProcessManagerContext.
  *
- * phase 694 L2a 真治：撤 ClawId / CLAWS_DIR import + ctor baseDir / dirResolver fallback。
+ * phase 694 L2a 真治：撤 ClawId / CLAWS_DIR
+import + ctor baseDir / dirResolver fallback。
  * API take daemonDir: DaemonDir per call、caller 必经 L4 ClawTopology
  * resolveClawDaemonDir(clawId) 算 daemonDir 再传入。PM 内部仅持 status/ 子目录
  * 命名 + file 名约定 schema、0 chestnut 拓扑知识。
@@ -15,6 +16,7 @@
  * 唯一权威。
  */
 
+import { getCurrentProcessId } from '../process-exec/index.js';
 import type { FileSystem } from '../fs/index.js';
 import type { DaemonDir } from './types.js';
 import type { ProcessManagerAuditSink } from './audit-sink.js';
@@ -255,7 +257,7 @@ export class ProcessManager {
     };
   }
   private captureSessionActor(): string | undefined {
-    const captured = captureProcessFactRef(this._ctx, process.pid);
+    const captured = captureProcessFactRef(this._ctx, getCurrentProcessId());
     return captured.kind === 'captured' ? captured.value : undefined;
   }
   private mapFactFailure(receipt: LifecycleReceipt): UpdateActiveBusinessFact {

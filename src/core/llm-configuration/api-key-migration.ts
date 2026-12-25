@@ -67,7 +67,10 @@ function migrationError(
  * canonical workspace credential file. It never probes or cleans a user-level file.
  */
 export async function migrateLegacyApiKeysAtPath(
-  deps: { fsFactory(baseDir: string): FileSystem },
+  deps: {
+    fsFactory(baseDir: string): FileSystem;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+  },
   configPath: string,
   audit?: ApiKeyMigrationAudit,
 ): Promise<readonly ApiKeyMigrationOutcome[]> {

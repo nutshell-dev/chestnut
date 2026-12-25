@@ -409,3 +409,15 @@ describe('modify（Phase 1927 Step E：跨进程 RMW 事务）', () => {
     expect(makeOwner({}).resolve('PI_AI_CREDENTIAL_XAI')).toBeUndefined();
   });
 });
+
+describe('process.env isolation (phase 2407)', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('does not read process.env when env is not injected', () => {
+    vi.stubEnv('UNINJECTED_ENV_2407', 'secret');
+    const owner = createLocalCredentials({ fsFactory });
+    expect(owner.resolve('UNINJECTED_ENV_2407')).toBeUndefined();
+  });
+});

@@ -69,7 +69,7 @@ import { newUuid, sha256Hex } from '../../foundation/node-utils/index.js';
  * env 缺席为 missing_env，其余错误不吞）。非法 ref 不降级到另一套读取。
  */
 function makeEnvVarResolver(deps: { fsFactory: (baseDir: string) => FileSystem }): (name: string) => string | undefined {
-  const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory });
+  const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory, env: process.env });
   return (name) => authentication.resolveSync(name)?.accessToken;
 }
 
@@ -159,7 +159,7 @@ function migrateRootLLM(
   deps: { fsFactory: (baseDir: string) => FileSystem },
   source: SharedLLMInput,
 ): void {
-  const store = createLLMConfigurationDocumentStore(deps);
+  const store = createLLMConfigurationDocumentStore({ ...deps, env: process.env });
   const migrationId = rootMigrationId(source);
   const result = store.createFromSource(source, migrationId);
   if (result.kind !== 'durable') {
@@ -198,7 +198,7 @@ export async function migrateRootLLMConfigLocked(deps: {
   // Root relocation and in-place shared-document migration are separate locks.
   // Shared must become explicit first: createFromSource validates the existing
   // target with the strict schema and cannot consume a legacy shared document.
-  await createLLMConfigurationDocumentStore(deps).migrateLegacyDocument();
+  await createLLMConfigurationDocumentStore({ ...deps, env: process.env }).migrateLegacyDocument();
   await withYamlConfigLock(deps, getGlobalConfigPath(), () => {
     const legacy = readRawRootLLM(deps);
     if (legacy !== undefined) migrateRootLLM(deps, legacy);
@@ -216,18 +216,18 @@ export function loadGlobalConfig(deps: { fsFactory: (baseDir: string) => FileSys
     if (configExists(deps, getLLMConfigurationPath())) {
       const legacy = readRawRootLLM(deps);
       if (legacy !== undefined) migrateRootLLM(deps, legacy);
-      return withLLMView(stored, createLLMConfiguration(deps).loadGlobal());
+      return withLLMView(stored, createLLMConfiguration({ ...deps, env: process.env }).loadGlobal());
     }
     const legacy = readRawRootLLM(deps);
     if (legacy === undefined) {
       // 另一并发读取可能已在两次磁盘观察之间完成迁移并清源。
       if (configExists(deps, getLLMConfigurationPath())) {
-        return withLLMView(stored, createLLMConfiguration(deps).loadGlobal());
+        return withLLMView(stored, createLLMConfiguration({ ...deps, env: process.env }).loadGlobal());
       }
       throw new Error('Invalid global config: missing llm section');
     }
     migrateRootLLM(deps, legacy);
-    return withLLMView(stored, createLLMConfiguration(deps).loadGlobal());
+    return withLLMView(stored, createLLMConfiguration({ ...deps, env: process.env }).loadGlobal());
   } catch (err) {
     if (isConfigStoreError(err)) {
       throw mapConfigStoreError(err, 'global');
@@ -310,7 +310,7 @@ export function inspectInitialization(deps: { fsFactory: (baseDir: string) => Fi
   }
   if (configExists(deps, getLLMConfigurationPath())) {
     try {
-      createLLMConfigurationDocumentStore(deps).read();
+      createLLMConfigurationDocumentStore({ ...deps, env: process.env }).read();
     } catch (error) {
       if (isConfigStoreError(error) && !['invalid_yaml', 'invalid_schema'].includes(error.code)) throw error;
       return { state: 'invalid', reason: 'llm_document', cause: error };
@@ -355,12 +355,12 @@ export function completeInitialization(deps: { fsFactory: (baseDir: string) => F
   }
   if (inspection.state === 'absent') throw new Error('Workspace initialization is absent');
   if (configExists(deps, getLLMConfigurationPath())) {
-    createLLMConfigurationDocumentStore(deps).read();
+    createLLMConfigurationDocumentStore({ ...deps, env: process.env }).read();
   } else {
     const legacy = readRawRootLLM(deps);
     if (legacy === undefined) throw new Error('Workspace LLM configuration is not initialized');
     migrateRootLLM(deps, legacy);
-    createLLMConfigurationDocumentStore(deps).read();
+    createLLMConfigurationDocumentStore({ ...deps, env: process.env }).read();
   }
   const chestnutRootFs = deps.fsFactory(getChestnutRoot());
   initWorkspaceAuditConfig(chestnutRootFs);
@@ -424,7 +424,7 @@ export async function mutateGlobalConfigLocked(
 ): Promise<AtomicWriteResult> {
   // 兼容旧 Assembly 调用方面；实际 LLM RMW 已归 L4，root 不再承载业务写。
   loadGlobalConfig(deps);
-  return createLLMConfiguration(deps).mutateGlobalLocked((fresh) => {
+  return createLLMConfiguration({ ...deps, env: process.env }).mutateGlobalLocked((fresh) => {
     mutator({ llm: fresh.llm } as ClawGlobalConfig);
   });
 }
@@ -438,7 +438,7 @@ export function loadClawConfig(deps: { fsFactory: (baseDir: string) => FileSyste
     const credentialSources: Record<string, CredentialSource> = {};
     const credentialFacts: Record<string, CredentialFact> = {};
     const credentialHits = new Map<string, ResolvedAuthenticationSetupCredential | undefined>();
-    const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory });
+    const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory, env: process.env });
     const resolved = loadYamlConfig<ClawConfig>(
       {
         fsFactory: deps.fsFactory,
@@ -481,7 +481,7 @@ export async function migrateClawLegacyApiKeys(
   configPath: string,
 ): Promise<void> {
   if (!configExists(deps, configPath)) return;
-  await migrateLegacyApiKeysAtPath(deps, configPath);
+  await migrateLegacyApiKeysAtPath({ ...deps, env: process.env }, configPath);
 }
 
 export async function patchGlobalConfigPrimary(deps: { fsFactory: (baseDir: string) => FileSystem }, patch: Record<string, unknown>): Promise<AtomicWriteResult> {
@@ -490,7 +490,7 @@ export async function patchGlobalConfigPrimary(deps: { fsFactory: (baseDir: stri
     throw new Error(`config parse failed: expected object, got ${Array.isArray(raw) ? 'array' : typeof raw}`);
   }
   loadGlobalConfig(deps);
-  return createLLMConfiguration(deps).patchPrimary(patch);
+  return createLLMConfiguration({ ...deps, env: process.env }).patchPrimary(patch);
 }
 
 function withClawPrimaryEntryId(config: ClawConfig): ClawConfig {

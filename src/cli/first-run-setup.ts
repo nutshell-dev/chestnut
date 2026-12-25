@@ -394,7 +394,7 @@ export async function discardLauncherCreatedCredentials(
   deps: FirstRunDeps,
   refs: readonly string[],
 ): Promise<void> {
-  const authentication = createAuthenticationSetup(deps);
+  const authentication = createAuthenticationSetup({ ...deps, env: process.env });
   const created = refs.flatMap((ref) => {
     const value = authentication.resolveSync(ref)?.accessToken;
     return value === undefined ? [] : [{ ref, value }];

@@ -47,9 +47,9 @@ export async function checkLLMConnection(deps: LLMConfigDeps): Promise<
   { ok: true; model: string; identity: string } |
   { ok: false; errorType: LLMErrorType; message: string; provider: string; identity: string }
 > {
-  const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory });
+  const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory, env: process.env });
   const snapshot = snapshotLLMConfig(deps.llmConfiguration.loadGlobal(), undefined, {
-    credentials: createAuthenticationCapability({ fsFactory: deps.fsFactory }),
+    credentials: createAuthenticationCapability({ fsFactory: deps.fsFactory, env: process.env }),
   });
   return probeLLMConnection(snapshot, { authentication });
 }

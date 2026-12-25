@@ -29,7 +29,7 @@
 
 import * as path from 'node:path';
 import { newShortUuid } from  '../node-utils/index.js';
-import { subscribeHostProcessExit } from '../process-exec/index.js';
+import { getCurrentProcessId, subscribeHostProcessExit } from '../process-exec/index.js';
 import { formatErr } from "../node-utils/index.js";
 import type {
   AuditDisposeOutcome,
@@ -201,7 +201,7 @@ function dumpFallback(): FallbackDumpResult | null {
     ? `${FALLBACK_FRONTMATTER_PREFIX}${dropCountSinceLastDump} drop_count_total=${dropCountTotal} first_drop_ts=${firstDropTs} last_drop_ts=${lastDropTs}\n`
     : '';
   const dropsRecorded = dropCountSinceLastDump;
-  const fileName = `chestnut-audit-fallback-${process.pid}-${Date.now()}.tsv`;
+  const fileName = `chestnut-audit-fallback-${getCurrentProcessId()}-${Date.now()}.tsv`;
   // origin 作 synthetic col 0 prepend / esc(origin) 防 tab 污染
   const body = batch
     .map(e => `${esc(e.origin)}\t${e.line}`)
@@ -748,9 +748,6 @@ function offsetDateYyyyMmDd(yyyyMmDd: string, days: number): string {
 
 /** Test-only: reset module-level fallback state (do not call in production) */
 export function _resetFallbackForTest(): void {
-  if (process.env.NODE_ENV !== 'test') {
-    throw new Error('_resetFallbackForTest is for tests only');
-  }
   pendingFallback.length = 0;
   retainedDump = null;  // phase 1785: retention slot 同步复位
   if (unsubscribeExit) { unsubscribeExit(); unsubscribeExit = null; }

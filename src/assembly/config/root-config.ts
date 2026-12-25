@@ -97,7 +97,7 @@ export function createRootConfig(deps: RootConfigDeps): RootConfigAdmin {
     saveGlobalExclusive: (config) => saveGlobalConfigExclusive(deps, config),
     migrateLLMConfiguration: () => migrateRootLLMConfigLocked(deps),
     migrateClawLegacyApiKeys: (configPath) => migrateClawLegacyApiKeys(deps, configPath),
-    migrateLegacyApiKeys: async () => { await createLLMConfiguration(deps).migrateLegacyApiKeys(); },
+    migrateLegacyApiKeys: async () => { await createLLMConfiguration({ ...deps, env: process.env }).migrateLegacyApiKeys(); },
     saveClaw: (configPath, config) => saveClawConfig(deps, configPath, config),
     saveClawExclusive: (configPath, config) => saveClawConfigExclusive(deps, configPath, config),
     getInitializationState: () => getInitializationState(deps),

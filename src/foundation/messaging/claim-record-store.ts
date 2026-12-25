@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import type { FileSystem } from '../fs/index.js';
 import { newUuid } from '../node-utils/index.js';
 import { captureCurrentProcessRef } from '../process-exec/index.js';
@@ -12,18 +11,16 @@ import { DirectoryDurabilityError, syncCreatedDirectoryChain } from './directory
 
 type AtomicWriteResult = Awaited<ReturnType<FileSystem['writeAtomic']>>;
 
-interface BatchClaimCaptureScope {
+export interface BatchClaimCaptureScope {
   capture?: ClaimRecordCapture;
 }
 
-const batchClaimCapture = new AsyncLocalStorage<BatchClaimCaptureScope>();
-
 /**
- * Reuse one live-process capture across sequential claim records within a single
- * batch call while preserving per-record directory creation order and concurrency isolation.
+ * Explicit per-batch scope for reusing one live-process capture across sequential
+ * claim records within a single drain batch without ambient async context state.
  */
-export function runWithBatchClaimCapture<T>(fn: () => Promise<T>): Promise<T> {
-  return batchClaimCapture.run({}, fn);
+export function createBatchClaimCaptureScope(): BatchClaimCaptureScope {
+  return {};
 }
 
 export type ClaimPreparationStage =
@@ -92,6 +89,7 @@ export async function prepareClaimRecord(
   sourceDir: string,
   channel: ClaimChannel,
   originalName: string,
+  batchScope?: BatchClaimCaptureScope,
 ): Promise<{ claimName: string; recordPath: string; descriptor: ClaimDescriptor }> {
   if (!isValidClaimOriginalName(originalName, channel)) {
     throw new TypeError(`Invalid claim originalName for ${channel}: ${JSON.stringify(originalName)}`);
@@ -135,12 +133,11 @@ export async function prepareClaimRecord(
 
   let capture: ClaimRecordCapture;
   try {
-    const scope = batchClaimCapture.getStore();
-    if (scope?.capture !== undefined) {
-      capture = scope.capture;
+    if (batchScope?.capture !== undefined) {
+      capture = batchScope.capture;
     } else {
       capture = captureCurrentProcessRef();
-      if (scope !== undefined) scope.capture = capture;
+      if (batchScope !== undefined) batchScope.capture = capture;
     }
   } catch (cause) {
     throw new ClaimPreparationError(originalName, 'capture', {

@@ -240,7 +240,9 @@ describe('InboxReader claim references', () => {
     expect(result.entries.map(entry => entry.message.id)).toEqual(['first']);
     expect(result.handles).toHaveLength(1);
     expect(prepare).toHaveBeenCalledTimes(2);
-    expect(prepare).toHaveBeenNthCalledWith(2, fs, inflightDir, 'inbox', '02-second.md');
+    const batchScope = prepare.mock.calls[0][4];
+    expect(batchScope).toBeDefined();
+    expect(prepare).toHaveBeenNthCalledWith(2, fs, inflightDir, 'inbox', '02-second.md', batchScope);
 
     const firstHandle = result.handles[0];
     expect(firstHandle.originalFileName).toBe('01-first.md');
