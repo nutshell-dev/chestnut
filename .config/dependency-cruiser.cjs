@@ -311,11 +311,11 @@ module.exports = {
         'stream (chestnut composes higher-level abstractions、避免直 stream)',
         'worker_threads/cluster (单 process daemon 模式、no clustering)',
         'process (process.env etc. 不该走 import、用 global)',
-        'phase 511 立、phase 2404 扩 http2/dgram/vm/v8/inspector/perf_hooks/zlib、防 future drift introducing these unintended deps.',
+        'phase 511 立、phase 2404 扩 http2/dgram/vm/v8/inspector/perf_hooks/zlib、phase 2407 扩 async_hooks、防 future drift introducing these unintended deps.',
       ].join(' '),
       severity: 'error',
       from: { path: '^src' },
-      to: { path: '^(node:)?(http|https|http2|tls|dns|dgram|stream|worker_threads|cluster|vm|v8|inspector|perf_hooks|zlib|process)(/|$)' },
+      to: { path: '^(node:)?(http|https|http2|tls|dns|dgram|stream|worker_threads|cluster|vm|v8|inspector|perf_hooks|zlib|process|async_hooks)(/|$)' },
     },
     {
       name: 'no-root-constants-readd',

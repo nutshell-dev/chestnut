@@ -61,7 +61,7 @@ export const EXTERNAL_MODULE_OWNER_RULES = [
     packages: [],
     builtins: [
       'http', 'https', 'http2', 'tls', 'dns', 'dgram', 'stream', 'worker_threads',
-      'cluster', 'vm', 'v8', 'inspector', 'perf_hooks', 'zlib', 'process',
+      'cluster', 'vm', 'v8', 'inspector', 'perf_hooks', 'zlib', 'process', 'async_hooks',
     ],
     allowed: [],
   },
@@ -88,8 +88,38 @@ const OS_PROCESS_MEMBERS = [
   'setUncaughtExceptionCaptureCallback', 'hasUncaughtExceptionCaptureCallback',
 ];
 
+export const L6_ENTRY_PREFIXES = [
+  'src/cli/',
+  'src/daemon/',
+  'src/watchdog/',
+  'src/assembly/',
+  'src/bootstrap/',
+  'src/viewport/',
+];
+
 export const PROCESS_MEMBER_OWNER_RULES = [
   { member: 'platform', allowed: ['src/foundation/fs/', 'src/foundation/process-exec/'] },
+  {
+    member: 'pid',
+    allowed: ['src/foundation/process-exec/', ...L6_ENTRY_PREFIXES],
+  },
+  {
+    // Phase 2408 将 getChestnutRoot() 迁回 L6 后移除 instance-paths.ts 单文件豁免
+    member: 'env',
+    allowed: [
+      'src/foundation/process-exec/',
+      ...L6_ENTRY_PREFIXES,
+      'src/foundation/claw-identity/instance-paths.ts',
+    ],
+  },
+  {
+    // Phase 2408 将 getChestnutRoot() 迁回 L6 后移除 instance-paths.ts 单文件豁免
+    member: 'cwd',
+    allowed: [
+      ...L6_ENTRY_PREFIXES,
+      'src/foundation/claw-identity/instance-paths.ts',
+    ],
+  },
   ...[...EVENT_PROCESS_MEMBERS, ...OS_PROCESS_MEMBERS].map(member => ({
     member,
     allowed: ['src/foundation/process-exec/'],

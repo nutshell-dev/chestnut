@@ -13,7 +13,7 @@ describe('L2+ TypeScript compiler-level external boundary gate (phase 2402 step 
         "import chokidar from 'chokidar'; import * as pi from '@earendil-works/pi-ai'; import crypto from 'node:crypto'; import util from 'node:util';",
         "import type * as PiSub from '@earendil-works/pi-ai/providers/all'; import * as hf from '@huggingface/tokenizers'; import Tiktoken from 'js-tiktoken/lite';",
         "import ch from 'chokidar/esm'; import m from 'node:module'; import { StringDecoder } from 'node:string_decoder';",
-        "import dgram from 'node:dgram'; import http2 from 'node:http2';", 'export const _keep = [fs, os, cp, net, chokidar, pi, crypto, util, PiSub, hf, Tiktoken, ch, m, dgram, http2, StringDecoder];',
+        "import dgram from 'node:dgram'; import http2 from 'node:http2'; import { AsyncLocalStorage } from 'node:async_hooks';", 'export const _keep = [fs, os, cp, net, chokidar, pi, crypto, util, PiSub, hf, Tiktoken, ch, m, dgram, http2, StringDecoder, AsyncLocalStorage];',
       ].join('\n'),
       'src/foundation/file-watcher/__x__.ts': "import net from 'node:net';\nexport const v = net;\n",
       'src/foundation/fs/__x__.ts': "import type * as P from '@earendil-works/pi-ai/providers/all';\nexport type T = typeof P;\n",
@@ -29,9 +29,9 @@ describe('L2+ TypeScript compiler-level external boundary gate (phase 2402 step 
     for (const target of [
       'node:fs', 'os', 'child_process', 'node:net', 'chokidar', '@earendil-works/pi-ai', 'node:crypto', 'node:util',
       '@earendil-works/pi-ai/providers/all', '@huggingface/tokenizers', 'js-tiktoken/lite', 'chokidar/esm', 'node:module', 'node:dgram', 'node:http2',
-      'node:string_decoder',
+      'node:string_decoder', 'node:async_hooks',
     ]) expect(l2Targets).toContain(target);
-    expect(result.violations.filter(v => v.file === l2Path)).toHaveLength(16);
+    expect(result.violations.filter(v => v.file === l2Path)).toHaveLength(17);
     expect(result.violations.some(v => v.file === 'src/foundation/file-watcher/__x__.ts')).toBe(true);
     expect(result.violations.some(v => v.file === 'src/foundation/fs/__x__.ts')).toBe(true);
     for (const allowedFile of [
@@ -49,25 +49,27 @@ describe('L2+ TypeScript compiler-level external boundary gate (phase 2402 step 
       [l2Path]: [
         'const p = process;', 'export const x = p.platform;', 'const { platform, removeListener, kill } = process;',
         'export const y = [platform, removeListener, kill];', 'export const fn = () => {', "  process.on('SIGINT', () => {});",
-        "  process['once']('SIGTERM', () => {});", '  process.kill(1);', '  return [process.arch, process.execPath, process.chdir(\'/\')];', '};',
+        "  process['once']('SIGTERM', () => {});", '  process.kill(1);', '  return [process.arch, process.execPath, process.chdir(\'/\'), process.pid, process.env.X, process.cwd()];', '};',
         "const cfg = { platform: 'custom', kill: (_p: number) => {} };", 'export const z = cfg.platform;', 'cfg.kill(1);',
         'export const offStdout = (h: () => void) => process.stdout.off(\'resize\', h);',
         'export const byParam = (proc: NodeJS.Process) => proc.kill(1);',
       ].join('\n'),
       [fsPath]: ["process.on('SIGINT', () => {});", 'export const okPlatform = process.platform;', 'process.kill(1);'].join('\n'),
       [providerPath]: 'export const p = process.platform;',
-      [procExecPath]: "export const allOk = [process.platform, process.arch, process.kill(1)]; process.on('SIGINT', () => {});",
+      [procExecPath]: "export const allOk = [process.platform, process.arch, process.kill(1), process.pid, process.env.X]; process.on('SIGINT', () => {});",
+      'src/cli/__ok__.ts': "export const ok = [process.pid, process.env.X, process.cwd()];",
+      'src/foundation/claw-identity/instance-paths.ts': 'export const ok = [process.env.X, process.cwd()];',
     }, { forbiddenProcessMembers: undefined });
     const hits = result.violations.filter(v => v.file === l2Path);
     expect(hits.map(v => [v.line, v.target])).toEqual([
       [2, 'process.platform'], [3, 'process.platform'], [3, 'process.removeListener'], [3, 'process.kill'],
-      [6, 'process.on'], [7, 'process.once'], [8, 'process.kill'], [9, 'process.arch'], [9, 'process.execPath'], [9, 'process.chdir'],
+      [6, 'process.on'], [7, 'process.once'], [8, 'process.kill'], [9, 'process.arch'], [9, 'process.execPath'], [9, 'process.chdir'], [9, 'process.pid'], [9, 'process.env'], [9, 'process.cwd'],
       [15, 'process.kill'],
     ]);
     expect(hits.every(v => v.kind === 'process-member')).toBe(true);
     expect(result.violations.filter(v => v.file === fsPath).map(v => v.target)).toEqual(['process.on', 'process.kill']);
     expect(result.violations.filter(v => v.file === providerPath).map(v => v.target)).toEqual(['process.platform']);
-    expect(result.violations.some(v => v.file === procExecPath)).toBe(false);
+    expect(result.violations.some(v => v.file === procExecPath || v.file === 'src/cli/__ok__.ts' || v.file === 'src/foundation/claw-identity/instance-paths.ts')).toBe(false);
   });
 
   it('enforces global crypto/fetch/WebSocket ownership per L1 including globalThis forms and local shadowing safety', () => {
