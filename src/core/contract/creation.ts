@@ -11,7 +11,7 @@ import { z } from 'zod';
 import * as yaml from 'js-yaml';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
-import { sha256Hex, formatErr, utf8ByteLength } from '../../foundation/node-utils/index.js';
+import { sha256Hex, formatErr, utf8ByteLength, getErrorCode } from '../../foundation/node-utils/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { ContractYamlSchema } from './schemas.js';
 import { type ContractId, type ArchiveDir, ARCHIVE_STATES } from './types.js';
@@ -285,7 +285,7 @@ export function isAlreadyExists(error: unknown): boolean {
   return (
     typeof error === 'object' &&
     error !== null &&
-    (error as NodeJS.ErrnoException).code === 'EEXIST'
+    getErrorCode(error) === 'EEXIST'
   );
 }
 

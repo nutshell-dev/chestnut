@@ -11,7 +11,7 @@ import { z } from 'zod';
 import { hostPath } from '../../foundation/fs/index.js';
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
-import { formatErr } from '../../foundation/node-utils/index.js';
+import { formatErr, getErrorCode } from '../../foundation/node-utils/index.js';
 import { ToolError } from '../../foundation/tools/index.js';
 import { CONTRACT_LIFECYCLE_INTENTS_DIR } from './dirs.js';
 import {
@@ -93,7 +93,7 @@ export function lifecycleIntentPath(baseDir: string, contractId: ContractId, req
 }
 
 function isAlreadyExists(err: unknown): boolean {
-  return isFileNotFound(err) === false && err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'EEXIST';
+  return isFileNotFound(err) === false && err instanceof Error && 'code' in err && getErrorCode(err) === 'EEXIST';
 }
 
 /**

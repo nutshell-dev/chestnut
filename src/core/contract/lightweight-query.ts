@@ -8,7 +8,7 @@
  */
 
 import { hostPath } from '../../foundation/fs/index.js';
-import { formatErr } from '../../foundation/node-utils/index.js';
+import { formatErr, getErrorCode } from '../../foundation/node-utils/index.js';
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { CONTRACT_AUDIT_EVENTS } from './audit-events.js';
@@ -102,7 +102,7 @@ export function getActiveContractTimestamp(
     return ts;
   } catch (err) {
     if (!isFileNotFound(err) && audit) {
-      const code = (err as NodeJS.ErrnoException)?.code;
+      const code = getErrorCode(err);
       audit.write(
         CONTRACT_AUDIT_EVENTS.CONTRACT_DIR_SCAN_FAILED,
         `dir=${activeDir}`,

@@ -14,7 +14,7 @@ import { hostPath } from '../../foundation/fs/index.js';
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import type { Watcher, WatcherFactory } from '../../foundation/file-watcher/index.js';
 import { createWatcher } from '../../foundation/file-watcher/index.js';
-import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
+import { formatErr, newUuid, getErrorCode } from '../../foundation/node-utils/index.js';
 import { systemClock, type TimerHandle } from '../../foundation/clock/index.js';
 import type { AgentAccessBinding } from '../../foundation/tools/index.js';
 import { inspectSubagentInputAccess } from './access-binding.js';
@@ -68,7 +68,7 @@ export interface SubagentStopRequestDriver {
 
 function isEexist(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error
-    && (error as NodeJS.ErrnoException).code === 'EEXIST';
+    && getErrorCode(error) === 'EEXIST';
 }
 
 export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver {

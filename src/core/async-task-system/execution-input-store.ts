@@ -6,7 +6,7 @@
  */
 
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
-import { sha256Hex } from '../../foundation/node-utils/index.js';
+import { sha256Hex, getErrorCode } from '../../foundation/node-utils/index.js';
 import {
   TASKS_QUEUES_PENDING_DIR,
   TASKS_QUEUES_RUNNING_DIR,
@@ -70,7 +70,7 @@ const lifecycleDirs = [
 
 function isAlreadyExists(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error
-    && (error as NodeJS.ErrnoException).code === 'EEXIST';
+    && getErrorCode(error) === 'EEXIST';
 }
 
 function sidecarPath(taskId: FullTaskId): string {

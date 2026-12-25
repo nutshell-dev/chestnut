@@ -31,6 +31,7 @@ import { isCredentialRefName } from './types.js';
 import { CredentialsError } from './errors.js';
 import { getCredentialsFilePath, getProjectDotEnvPath, workspaceCredentialsPaths } from './paths.js';
 import { parseDotEnv } from './dotenv.js';
+import { getErrorCode } from '../../../foundation/node-utils/index.js';
 
 export interface LocalCredentialsDeps {
   fsFactory: (baseDir: string) => FileSystem;
@@ -47,7 +48,7 @@ const CREDENTIALS_FILE_ALLOWED_KEYS = new Set(['version', 'refs']);
 /** 模块私有 unknown error 单行格式化（同 ConfigStore 先例）。 */
 function formatUnknownError(error: unknown): string {
   if (error instanceof Error) {
-    const code = (error as NodeJS.ErrnoException).code;
+    const code = getErrorCode(error);
     const head = error.message || error.name || 'Error';
     return code ? `[${code}] ${head}` : head;
   }

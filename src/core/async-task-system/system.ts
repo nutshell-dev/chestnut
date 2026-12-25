@@ -5,7 +5,7 @@
  * Uses a pending queue + dispatcher pattern for concurrency control.
  */
 
-import { formatErr, newUuid, sha256Hex } from '../../foundation/node-utils/index.js';
+import { formatErr, newUuid, sha256Hex, getErrorCode } from '../../foundation/node-utils/index.js';
 import { systemClock, type TimerHandle } from '../../foundation/clock/index.js';
 
 import { hostPath } from '../../foundation/fs/index.js';
@@ -3360,7 +3360,7 @@ function hashTaskPayload(payload: Omit<SubAgentTask, 'id' | 'shortId' | 'created
 
 /** Phase 1902 Step D: writeExclusive (O_EXCL) 冲突检测 —— 对称 contract/creation.ts 的本地 helper。 */
 function isAlreadyExists(err: unknown): boolean {
-  return err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'EEXIST';
+  return err instanceof Error && 'code' in err && getErrorCode(err) === 'EEXIST';
 }
 
 /**

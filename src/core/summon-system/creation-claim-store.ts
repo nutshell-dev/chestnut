@@ -31,7 +31,7 @@
 import { z } from 'zod';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
-import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
+import { formatErr, newUuid, getErrorCode } from '../../foundation/node-utils/index.js';
 import { sleep, systemClock } from '../../foundation/clock/index.js';
 
 /** claim 根目录（相对 chestnutRoot）。 */
@@ -129,7 +129,7 @@ function isAlreadyExists(err: unknown): boolean {
   return (
     typeof err === 'object' &&
     err !== null &&
-    (err as NodeJS.ErrnoException).code === 'EEXIST'
+    getErrorCode(err) === 'EEXIST'
   );
 }
 

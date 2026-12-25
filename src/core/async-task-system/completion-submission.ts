@@ -11,7 +11,7 @@
 import { hostPath, posixPath } from '../../foundation/fs/index.js';
 import { z } from 'zod';
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
-import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
+import { formatErr, newUuid, getErrorCode } from '../../foundation/node-utils/index.js';
 import { TASKS_QUEUES_RESULTS_DIR } from './dirs.js';
 import { confirmExistingRecordDurability, requireDurableRecordWrite } from './execution-durability.js';
 import {
@@ -76,7 +76,7 @@ export function completionSubmissionPath(taskId: string): string {
 
 function isEexist(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error
-    && (error as NodeJS.ErrnoException).code === 'EEXIST';
+    && getErrorCode(error) === 'EEXIST';
 }
 
 function canonicalJson(value: unknown): string {

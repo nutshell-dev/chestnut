@@ -2,7 +2,7 @@
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
-import { newUuid, formatErr } from '../../foundation/node-utils/index.js';
+import { newUuid, formatErr, getErrorCode } from '../../foundation/node-utils/index.js';
 import { requireConfirmedQueueProtocol } from './queue-protocol.js';
 import { TASK_AUDIT_EVENTS } from './audit-events.js';
 import { TASKS_QUEUES_CANCELLATION_FAILURES_DIR } from './dirs.js';
@@ -92,7 +92,7 @@ export function createCancellationFailureStore(deps: {
         try {
           deps.fs.linkExclusiveSync(staging, path);
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+          if (getErrorCode(error) !== 'EEXIST') throw error;
         }
         deps.fs.syncSync(path); deps.fs.syncSync(directory);
         item.persisted = true;

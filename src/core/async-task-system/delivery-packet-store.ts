@@ -27,7 +27,7 @@ import {
   MESSAGING_WRITER_LIMITS_DEFAULT,
   type MessagingWriterLimits,
 } from '../../foundation/messaging/index.js';
-import { formatErr, newUuid, sha256Hex } from '../../foundation/node-utils/index.js';
+import { formatErr, newUuid, sha256Hex, getErrorCode } from '../../foundation/node-utils/index.js';
 import {
   TASKS_QUEUES_DONE_DIR,
   TASKS_QUEUES_FAILED_DIR,
@@ -172,7 +172,7 @@ export function deliveryPacketPath(packetId: string): string {
 }
 
 function isAlreadyExists(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException | undefined)?.code === 'EEXIST';
+  return getErrorCode(error) === 'EEXIST';
 }
 
 function parsePacket(raw: string, path: string): DeliveryPacketRead {

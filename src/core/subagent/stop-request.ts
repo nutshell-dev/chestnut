@@ -10,7 +10,7 @@
 import { hostPath } from '../../foundation/fs/index.js';
 import { z } from 'zod';
 import { isFileNotFound, type AtomicWriteResult, type FileSystem } from '../../foundation/fs/index.js';
-import { formatErr, newUuid, sha256Hex } from '../../foundation/node-utils/index.js';
+import { formatErr, newUuid, sha256Hex, getErrorCode } from '../../foundation/node-utils/index.js';
 import {
   inspectSubagentInputAccess,
   SubagentAccessBindingError,
@@ -90,7 +90,7 @@ export type StopAcknowledgementDocument = z.infer<typeof stopAcknowledgementSche
 
 function isEexist(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error
-    && (error as NodeJS.ErrnoException).code === 'EEXIST';
+    && getErrorCode(error) === 'EEXIST';
 }
 
 function isJsonValue(value: unknown): value is SubagentJsonValue {

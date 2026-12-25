@@ -19,17 +19,16 @@ export interface PostProcessInputRecord {
 
 function inputDiagnosticFromCause(cause: unknown): Record<string, unknown> {
   if (!(cause instanceof Error)) return { message: formatErr(cause) };
-  const error = cause as NodeJS.ErrnoException;
   const record = cause as unknown as Record<string, unknown>;
   const fields = ['code', 'errno', 'syscall', 'path', 'dest'] as const;
   return {
-    name: error.name,
-    message: error.message,
+    name: cause.name,
+    message: cause.message,
     ...(fields.reduce<Record<string, unknown>>((acc, field) => {
       if (record[field] !== undefined) acc[field] = record[field];
       return acc;
     }, {})),
-    ...(error.stack !== undefined ? { stack: error.stack } : {}),
+    ...(cause.stack !== undefined ? { stack: cause.stack } : {}),
   };
 }
 

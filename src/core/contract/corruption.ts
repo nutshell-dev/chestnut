@@ -14,6 +14,7 @@
  */
 
 import { isFileNotFound } from '../../foundation/fs/index.js';
+import { getErrorCode } from '../../foundation/node-utils/index.js';
 
 /** 处置分界：isolate（schema 类）/ retryable_io（瞬时）/ fatal（不可自愈）。 */
 export type CorruptionDisposition = 'isolate' | 'retryable_io' | 'fatal';
@@ -30,7 +31,7 @@ function isErrno(err: unknown, ...codes: readonly string[]): boolean {
   return (
     err instanceof Error &&
     'code' in err &&
-    codes.includes((err as NodeJS.ErrnoException).code ?? '')
+    codes.includes(getErrorCode(err) ?? '')
   );
 }
 

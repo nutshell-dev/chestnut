@@ -14,7 +14,7 @@
  */
 
 import type { MessageFormatter } from '../../foundation/messaging/index.js';
-import { formatErr } from "../../foundation/node-utils/index.js";
+import { formatErr, getErrorCode } from "../../foundation/node-utils/index.js";
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
@@ -39,7 +39,7 @@ export function createHeartbeatInboxFormatter(deps: HeartbeatInboxFormatterDeps)
     } catch (e) {
       // phase 1154 r+ derive: 双码 narrow via foundation helper（FileSystem 抽象层抛 FS_NOT_FOUND）
       if (!isFileNotFound(e)) {
-        const code = (e as NodeJS.ErrnoException)?.code;
+        const code = getErrorCode(e);
         // phase 711: 加 path col、与 phase 580/586/684-688/709/710 path forensic 形态对齐
         audit.write(
           HEARTBEAT_AUDIT_EVENTS.CHECKLIST_READ_FAILED,

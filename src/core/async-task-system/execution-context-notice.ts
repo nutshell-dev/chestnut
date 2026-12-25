@@ -8,7 +8,7 @@
 
 import { isFileNotFound, type AtomicWriteResult, type FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
-import { formatErr, sha256Hex } from '../../foundation/node-utils/index.js';
+import { formatErr, sha256Hex, getErrorCode } from '../../foundation/node-utils/index.js';
 import { TASK_AUDIT_EVENTS } from './audit-events.js';
 import { TASKS_QUEUES_RESULTS_DIR } from './dirs.js';
 import type {
@@ -171,7 +171,7 @@ async function writeExclusivePreserving(path: string, raw: string, fs: FileSyste
   try {
     await fs.writeExclusive(path, raw);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    if (getErrorCode(error) !== 'EEXIST') throw error;
     if (await fs.read(path) !== raw) {
       throw new ExecutionContextNoticeError('conflict', `notice archive already contains different evidence: ${path}`);
     }

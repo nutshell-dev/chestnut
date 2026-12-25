@@ -7,6 +7,8 @@
  * 在 `cause`；错误消息自带修复建议（如 chmod 600）。永不携带 secret 值。
  */
 
+import { getErrorCode } from '../../../foundation/node-utils/index.js';
+
 export type CredentialsErrorCode =
   | 'invalid_ref'      // ref 名不合法（非环境变量命名约定）
   | 'empty_value'      // set 空值（空值处处视为缺席，写入无意义）
@@ -17,7 +19,7 @@ export type CredentialsErrorCode =
 /** 单行 unknown error 格式化（同 ConfigStore 先例，不展开 cause 链）。 */
 function formatCause(error: unknown): string {
   if (error instanceof Error) {
-    const code = (error as NodeJS.ErrnoException).code;
+    const code = getErrorCode(error);
     const head = error.message || error.name || 'Error';
     return code ? `[${code}] ${head}` : head;
   }

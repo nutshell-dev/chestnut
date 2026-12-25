@@ -1,7 +1,7 @@
 /** ATS owns completion submission, recoverable pending work and packet publication. */
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
-import { formatErr, newUuid, sha256Hex } from '../../foundation/node-utils/index.js';
+import { formatErr, newUuid, sha256Hex, getErrorCode } from '../../foundation/node-utils/index.js';
 import {
   buildRecord,
   createTaskCompletionCommitter,
@@ -820,7 +820,7 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
 
   function isEexist(error: unknown): boolean {
     return typeof error === 'object' && error !== null
-      && (error as NodeJS.ErrnoException).code === 'EEXIST';
+      && getErrorCode(error) === 'EEXIST';
   }
 
   function canonicalRecordJson(value: unknown): string {

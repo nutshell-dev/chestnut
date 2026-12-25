@@ -1,5 +1,5 @@
 import { hostPath } from '../../../foundation/fs/index.js';
-import { formatErr } from "../../../foundation/node-utils/index.js";
+import { formatErr, getErrorCode } from "../../../foundation/node-utils/index.js";
 import { isFileNotFound, type FileSystem } from '../../../foundation/fs/index.js';
 import type { AuditLog } from '../../../foundation/audit/index.js';
 import type { ClawTopology } from '../../../core/claw-topology/index.js';
@@ -347,7 +347,7 @@ function loadObserverState(fs: FileSystem, stateFile: string, _audit: AuditLog):
     if (isFileNotFound(err)) {
       return { status: 'first_run', state: defaultObserverState() };
     }
-    const reason = `read_failed:${(err as NodeJS.ErrnoException)?.code ?? 'unknown'}:${formatErr(err)}`;
+    const reason = `read_failed:${getErrorCode(err) ?? 'unknown'}:${formatErr(err)}`;
     return { status: 'corrupt', reason };
   }
 

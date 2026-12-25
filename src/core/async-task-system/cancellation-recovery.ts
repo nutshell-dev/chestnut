@@ -5,7 +5,7 @@
  */
 
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
-import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
+import { formatErr, newUuid, getErrorCode } from '../../foundation/node-utils/index.js';
 import { TASKS_QUEUES_RESULTS_DIR } from './dirs.js';
 import { readTaskExecutionLinkForQuery } from './execution-consumer.js';
 import type { FullTaskId, TaskExecutionIdentity, TaskExecutionPort } from './types.js';
@@ -201,7 +201,7 @@ function isFiniteTime(value: unknown): value is number {
 
 function isEexist(error: unknown): boolean {
   return typeof error === 'object' && error !== null
-    && (error as NodeJS.ErrnoException).code === 'EEXIST';
+    && getErrorCode(error) === 'EEXIST';
 }
 
 type ParsedObservation =

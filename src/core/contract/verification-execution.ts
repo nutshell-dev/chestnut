@@ -12,7 +12,7 @@ import {
   resolveHostScript,
 } from '../../foundation/process-exec/index.js';
 import { CONTRACT_SCRIPT_TIMEOUT_MS } from './constants.js';
-import { formatErr } from '../../foundation/node-utils/index.js';
+import { formatErr, getErrorCode } from '../../foundation/node-utils/index.js';
 import { DEFAULT_LLM_IDLE_TIMEOUT_MS } from '../../foundation/llm-orchestrator/index.js';
 import type { ContractId } from './types.js';
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
@@ -42,7 +42,7 @@ export function checkPathContainment(fs: FileSystem, container: string, relative
     if (err instanceof PathGuardError) {
       return null; // containment failed — caller decides
     }
-    const code = (err as NodeJS.ErrnoException).code;
+    const code = getErrorCode(err);
     if (code === 'ENOENT') {
       return null; // file doesn't exist yet (path is within container, just not created)
     }

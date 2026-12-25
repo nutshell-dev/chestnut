@@ -13,7 +13,7 @@ import {
   type FileEntry,
   type FileSystem,
 } from '../../foundation/fs/index.js';
-import { formatErr, newUuid, sha256Hex } from '../../foundation/node-utils/index.js';
+import { formatErr, newUuid, sha256Hex, getErrorCode } from '../../foundation/node-utils/index.js';
 import {
   captureCurrentProcessRef,
   decodeProcessRef,
@@ -213,7 +213,7 @@ export function normalizeSubagentLocation(location: SubagentExecutionLocation): 
 
 function isEexist(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error
-    && (error as NodeJS.ErrnoException).code === 'EEXIST';
+    && getErrorCode(error) === 'EEXIST';
 }
 
 function isJsonValue(value: unknown): value is SubagentJsonValue {

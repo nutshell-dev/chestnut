@@ -1,7 +1,7 @@
 import { hostPath } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { copyDirectoryConfirmed, type FileSystem } from '../../foundation/fs/index.js';
-import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
+import { formatErr, newUuid, getErrorCode } from '../../foundation/node-utils/index.js';
 import {
   VersionStoreError,
   type VersionId,
@@ -122,7 +122,7 @@ function notFound(name: string, skillDir: string): SkillVersionError {
 
 function isAlreadyExists(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error
-    && (error as NodeJS.ErrnoException).code === 'EEXIST';
+    && getErrorCode(error) === 'EEXIST';
 }
 
 async function assertPoolRoot(options: SkillPoolOptions): Promise<void> {

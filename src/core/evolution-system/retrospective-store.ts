@@ -16,7 +16,7 @@
  * - malformed/future-version/multi-state rows are preserved, audited, and stop.
  */
 
-import { formatErr, newUuid, sha256Hex } from '../../foundation/node-utils/index.js';
+import { formatErr, newUuid, sha256Hex, getErrorCode } from '../../foundation/node-utils/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
 import { sleep, systemClock } from '../../foundation/clock/index.js';
@@ -148,7 +148,7 @@ const ROW_STABLE_READ_DELAY_MS = 5;
 
 /** writeExclusive (O_EXCL) 冲突检测 —— 对称 contract/creation.ts 的本地 helper。 */
 function isAlreadyExists(err: unknown): boolean {
-  return err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'EEXIST';
+  return err instanceof Error && 'code' in err && getErrorCode(err) === 'EEXIST';
 }
 
 export class RetrospectiveStore {

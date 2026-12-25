@@ -168,6 +168,8 @@ const STD_ERROR_KEYS = new Set([
  * paths; AggregateError members remain in order; own non-standard fields are
  * retained as diagnostics. This function must never throw.
  */
+type DiagnosticErrorLike = Error & { code?: unknown; errno?: unknown; syscall?: unknown; path?: unknown; dest?: unknown; errors?: unknown; cause?: unknown };
+
 export function projectDeliveryError(error: unknown, path = 'error'): DeliveryErrorProjection {
   try {
     const seen = new Map<object, string>();
@@ -180,7 +182,7 @@ export function projectDeliveryError(error: unknown, path = 'error'): DeliveryEr
       }
       seen.set(value, currentPath);
       try {
-        const err = value as NodeJS.ErrnoException & { errors?: unknown; cause?: unknown };
+        const err = value as DiagnosticErrorLike;
         const own: Record<string, DiagnosticValue> = {};
         for (const key of Object.keys(value)) {
           if (STD_ERROR_KEYS.has(key)) continue;

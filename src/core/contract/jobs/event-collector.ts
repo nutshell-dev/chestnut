@@ -1,5 +1,5 @@
 import { hostPath } from '../../../foundation/fs/index.js';
-import { formatErr } from "../../../foundation/node-utils/index.js";
+import { formatErr, getErrorCode } from "../../../foundation/node-utils/index.js";
 import * as yaml from 'js-yaml';
 import { isFileNotFound, type FileSystem } from '../../../foundation/fs/index.js';
 import { noopAuditLog } from '../../../foundation/audit/index.js';
@@ -444,7 +444,7 @@ export async function scanArchivedContracts(
   } catch (err) {
     if (!isFileNotFound(err)) {
       incomplete = true;
-      const code = (err as NodeJS.ErrnoException)?.code;
+      const code = getErrorCode(err);
       audit?.write(
         CONTRACT_AUDIT_EVENTS.EVENT_COLLECTOR_SCAN_FAILED,
         `dir=${archiveDir}`,

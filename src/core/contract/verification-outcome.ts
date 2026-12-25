@@ -21,7 +21,7 @@
 import { z } from 'zod';
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
-import { formatErr } from '../../foundation/node-utils/index.js';
+import { formatErr, getErrorCode } from '../../foundation/node-utils/index.js';
 import { CONTRACT_VERIFICATION_OUTCOMES_DIR } from './dirs.js';
 import type { ContractId, SubtaskId } from './types.js';
 import { CONTRACT_AUDIT_EVENTS } from './audit-events.js';
@@ -114,7 +114,7 @@ export function verificationOutcomePath(baseDir: string, contractId: ContractId,
 
 function isAlreadyExists(err: unknown): boolean {
   return !isFileNotFound(err) && err instanceof Error && 'code' in err
-    && (err as NodeJS.ErrnoException).code === 'EEXIST';
+    && getErrorCode(err) === 'EEXIST';
 }
 
 function sameOutcomePayload(a: VerificationOutcomeIntent, b: VerificationOutcomeIntent): boolean {
