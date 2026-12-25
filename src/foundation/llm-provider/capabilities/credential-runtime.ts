@@ -26,3 +26,4 @@ export { piAiCredentialRef } from '../pi-ai-credentials.js';
 export type { PiAiCredentialBackend, PiAiCredentialStore } from '../pi-ai-credentials.js';
 export { loadPiAiRuntime } from '../pi-ai-support.js';
 export type { PiAiRuntime } from '../pi-ai-support.js';
+export type { AuthInteraction } from '@earendil-works/pi-ai';

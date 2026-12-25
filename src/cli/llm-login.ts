@@ -12,7 +12,6 @@
  */
 
 import * as readline from 'readline';
-import type * as PiAi from '@earendil-works/pi-ai';
 import { llmProviderCredentialRuntime } from '../foundation/llm-provider/index.js';
 const { loadPiAiRuntime } = llmProviderCredentialRuntime;
 import type { AuthenticationSetupCapability } from '../core/llm-configuration/setup.js';
@@ -36,7 +35,7 @@ export async function providerLoginTypes(piAiProvider: string): Promise<Provider
 }
 
 /** readline 上的 AuthInteraction（prompt 四型 + notify 事件呈现；不含 secret 回显）。 */
-function createReadlineInteraction(rl: readline.Interface): PiAi.AuthInteraction {
+function createReadlineInteraction(rl: readline.Interface): llmProviderCredentialRuntime.AuthInteraction {
   const question = (prompt: string): Promise<string> =>
     new Promise((resolve) => rl.question(prompt, (ans) => resolve(ans.trim())));
   return {
