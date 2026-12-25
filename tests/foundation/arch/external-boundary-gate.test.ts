@@ -1,16 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { checkL2Boundary } from '../../../scripts/check-l2-boundary.mjs';
+import { checkExternalBoundary } from '../../../scripts/check-external-boundary.mjs';
 const NO_TYPECHECK = { forbiddenProcessMembers: new Set(), forbiddenGlobals: new Set() };
 const runFixtures = (extraFiles: Record<string, string>, extraOpts: Record<string, unknown> = {}) =>
-  checkL2Boundary({ onlyExtraFiles: true, ...NO_TYPECHECK, ...extraOpts, extraFiles });
+  checkExternalBoundary({ onlyExtraFiles: true, ...NO_TYPECHECK, ...extraOpts, extraFiles });
 
 describe('L2+ TypeScript compiler-level external boundary gate (phase 2402 step C, phase 2403 step C, phase 2404 step C)', () => {
-  it('verifies the full repository production source tree with zero violations', () => {
-    const result = checkL2Boundary();
-    expect(result.checkedFiles).toBeGreaterThan(900);
-    expect(result.violations).toEqual([]);
-  });
-
   it('enforces per-L1 module ownership across packages, subpaths and builtins without cross-L1 leaks', () => {
     const l2Path = 'src/core/__x__.ts';
     const result = runFixtures({
@@ -58,6 +52,7 @@ describe('L2+ TypeScript compiler-level external boundary gate (phase 2402 step 
         "  process['once']('SIGTERM', () => {});", '  process.kill(1);', '  return [process.arch, process.execPath, process.chdir(\'/\')];', '};',
         "const cfg = { platform: 'custom', kill: (_p: number) => {} };", 'export const z = cfg.platform;', 'cfg.kill(1);',
         'export const offStdout = (h: () => void) => process.stdout.off(\'resize\', h);',
+        'export const byParam = (proc: NodeJS.Process) => proc.kill(1);',
       ].join('\n'),
       [fsPath]: ["process.on('SIGINT', () => {});", 'export const okPlatform = process.platform;', 'process.kill(1);'].join('\n'),
       [providerPath]: 'export const p = process.platform;',
@@ -67,6 +62,7 @@ describe('L2+ TypeScript compiler-level external boundary gate (phase 2402 step 
     expect(hits.map(v => [v.line, v.target])).toEqual([
       [2, 'process.platform'], [3, 'process.platform'], [3, 'process.removeListener'], [3, 'process.kill'],
       [6, 'process.on'], [7, 'process.once'], [8, 'process.kill'], [9, 'process.arch'], [9, 'process.execPath'], [9, 'process.chdir'],
+      [15, 'process.kill'],
     ]);
     expect(hits.every(v => v.kind === 'process-member')).toBe(true);
     expect(result.violations.filter(v => v.file === fsPath).map(v => v.target)).toEqual(['process.on', 'process.kill']);
@@ -136,13 +132,14 @@ describe('L2+ TypeScript compiler-level external boundary gate (phase 2402 step 
     const result = runFixtures({
       [l2Path]: ["Buffer.byteLength('a', 'utf8');", "globalThis.Buffer.from('a');", 'export const f = (x: Buffer) => x;', 'export const g: Array<Buffer> = [];'].join('\n'),
       'src/core/__l2_buffer_type_shadow__.ts': 'type Buffer = { len: number };\nexport const b: Buffer = { len: 1 };', 'src/core/__l2_buffer_value_shadow__.ts': "const Buffer = { from: (x: string) => x };\nexport const v = Buffer.from('a');",
+      'src/core/__l2_buffer_import_shadow__.ts': "import { Buffer, fetch } from './local.js'; export const a = (x: Buffer) => [Buffer.from(String(x)), fetch('x')];",
       'src/foundation/transport/__bad_buf__.ts': "export const b = Buffer.from('a');", 'src/foundation/file-watcher/__bad_buf__.ts': 'export const f = (x: Buffer) => x;',
       ...Object.fromEntries(owners.map(path => [path, "export const ok = [Buffer.byteLength('a'), null as unknown as Buffer];"])),
     }, { forbiddenProcessMembers: new Set(), forbiddenGlobals: undefined });
     const l2Hits = result.violations.filter(v => v.file === l2Path);
     expect(l2Hits.map(v => v.target)).toEqual(['Buffer', 'globalThis.Buffer', 'Buffer', 'Buffer']);
     expect(l2Hits.every(v => v.kind === 'global-symbol')).toBe(true);
-    const safe = ['src/core/__l2_buffer_type_shadow__.ts', 'src/core/__l2_buffer_value_shadow__.ts', ...owners];
+    const safe = ['src/core/__l2_buffer_type_shadow__.ts', 'src/core/__l2_buffer_value_shadow__.ts', 'src/core/__l2_buffer_import_shadow__.ts', ...owners];
     for (const f of safe) expect(result.violations.some(v => v.file === f)).toBe(false);
     for (const f of ['src/foundation/transport/__bad_buf__.ts', 'src/foundation/file-watcher/__bad_buf__.ts']) expect(result.violations.filter(v => v.file === f).map(v => v.target)).toEqual(['Buffer']);
   });

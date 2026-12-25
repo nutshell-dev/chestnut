@@ -440,7 +440,7 @@ export function collectDirectGitExecViolations(sourceFile, relPath) {
   return violations;
 }
 
-export function checkL2Boundary({
+export function checkExternalBoundary({
   repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),
   extraFiles,
   forbiddenModules,
@@ -532,6 +532,9 @@ export function checkL2Boundary({
     const virtualSourceCache = new Map();
     const host = {
       ...baseHost,
+      resolveModuleNames(moduleNames) {
+        return moduleNames.map(() => undefined);
+      },
       fileExists(fileName) {
         if (extraMap.has(path.resolve(fileName))) return true;
         return baseHost.fileExists(fileName);
@@ -581,12 +584,12 @@ export function checkL2Boundary({
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const result = checkL2Boundary();
+  const result = checkExternalBoundary();
   if (result.violations.length > 0) {
     for (const v of result.violations) {
-      console.error(`[l2-boundary] ${v.file}:${v.line}:${v.column} ${v.message}`);
+      console.error(`[external-boundary] ${v.file}:${v.line}:${v.column} ${v.message}`);
     }
     process.exit(1);
   }
-  console.log(`l2-boundary ok: ${result.checkedFiles} production source files verified (0 violations)`);
+  console.log(`external-boundary ok: ${result.checkedFiles} production source files verified (0 violations)`);
 }
