@@ -51,9 +51,9 @@ export const EXTERNAL_MODULE_OWNER_RULES = [
     allowed: ['src/foundation/llm-provider/'],
   },
   {
-    owner: 'NodeUtils (crypto/util)',
+    owner: 'NodeUtils (crypto/util/string_decoder)',
     packages: [],
-    builtins: ['crypto', 'util'],
+    builtins: ['crypto', 'util', 'string_decoder'],
     allowed: ['src/foundation/node-utils/'],
   },
   {
@@ -104,9 +104,29 @@ export const FORBIDDEN_GLOBAL_OWNER_RULES = [
   { name: 'crypto', allowed: ['src/foundation/node-utils/'] },
   { name: 'fetch', allowed: ['src/foundation/llm-provider/'] },
   { name: 'WebSocket', allowed: ['src/foundation/transport/'] },
+  {
+    name: 'Buffer',
+    allowed: [
+      'src/foundation/fs/',
+      'src/foundation/process-exec/',
+      'src/foundation/llm-provider/',
+      'src/foundation/node-utils/',
+      'src/foundation/version-engine/',
+    ],
+    forbidTypePosition: true,
+  },
 ];
 
-const TYPECHECK_CANDIDATE_RE = /\b(process|crypto|fetch|WebSocket|globalThis)\b/i;
+const wordRegexCache = new Map();
+function getWordSetRegex(words) {
+  const key = [...words].sort().join('|');
+  let re = wordRegexCache.get(key);
+  if (!re) {
+    re = new RegExp(`\\b(?:${key})\\b`);
+    wordRegexCache.set(key, re);
+  }
+  return re;
+}
 const GIT_EXEC_CALLEES = new Set([
   'exec', 'execWithHandle', 'execute', 'spawn', 'spawnDetached',
   'spawnSync', 'execFile', 'execFileSync',
@@ -294,7 +314,7 @@ function isGlobalDeclarationSymbol(checker, sym) {
     }));
 }
 
-export function collectGlobalSymbolViolations(sourceFile, relPath, checker, forbiddenGlobals) {
+export function collectGlobalSymbolViolations(sourceFile, relPath, checker, forbiddenGlobals, typePositionGlobals = new Set()) {
   const violations = [];
   if (!forbiddenGlobals || forbiddenGlobals.size === 0) return violations;
 
@@ -339,7 +359,13 @@ export function collectGlobalSymbolViolations(sourceFile, relPath, checker, forb
   };
 
   const visit = (node) => {
-    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.name)
+    if (ts.isIdentifier(node) && typePositionGlobals.has(node.text)
+      && node.parent && ts.isTypeReferenceNode(node.parent) && node.parent.typeName === node) {
+      const sym = checker.getSymbolAtLocation(node);
+      if (isGlobalDeclarationSymbol(checker, sym)) {
+        record(node, node.text);
+      }
+    } else if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.name)
       && forbiddenGlobals.has(node.name.text)
       && isGlobalThisType(checker, checker.getTypeAtLocation(node.expression), globalThisType)) {
       record(node, node.name.text, `globalThis.${node.name.text}`);
@@ -476,17 +502,28 @@ export function checkL2Boundary({
       }
     }
     const disallowedGlobalNames = new Set();
+    const typePositionGlobals = new Set();
     for (const rule of FORBIDDEN_GLOBAL_OWNER_RULES) {
       if (!isAllowedForFile(rel, rule.allowed)
         && (!globalFilter || globalFilter.has(rule.name))) {
         disallowedGlobalNames.add(rule.name);
+        if (rule.forbidTypePosition) typePositionGlobals.add(rule.name);
       }
     }
 
-    if ((disallowedMembers.size > 0 || disallowedGlobalNames.size > 0)
-      && TYPECHECK_CANDIDATE_RE.test(content)) {
+    const needsProcessTypecheck = disallowedMembers.size > 0
+      && /\bprocess\b/i.test(content)
+      && getWordSetRegex(disallowedMembers).test(content);
+    const needsGlobalTypecheck = disallowedGlobalNames.size > 0
+      && getWordSetRegex(disallowedGlobalNames).test(content);
+    if (needsProcessTypecheck || needsGlobalTypecheck) {
       typecheckCandidateFiles.push(abs);
-      disallowedByFile.set(abs, { rel, disallowedMembers, disallowedGlobalNames });
+      disallowedByFile.set(abs, {
+        rel,
+        disallowedMembers: needsProcessTypecheck ? disallowedMembers : new Set(),
+        disallowedGlobalNames: needsGlobalTypecheck ? disallowedGlobalNames : new Set(),
+        typePositionGlobals: needsGlobalTypecheck ? typePositionGlobals : new Set(),
+      });
     }
   }
 
@@ -534,7 +571,7 @@ export function checkL2Boundary({
       }
       if (entry.disallowedGlobalNames.size > 0) {
         violations.push(...collectGlobalSymbolViolations(
-          sourceFile, entry.rel, checker, entry.disallowedGlobalNames));
+          sourceFile, entry.rel, checker, entry.disallowedGlobalNames, entry.typePositionGlobals));
       }
     }
   }

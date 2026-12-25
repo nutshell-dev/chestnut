@@ -135,6 +135,17 @@ describe('dependency-cruiser config: allowlist sync (phase 1298 / phase 572 exte
     expect(rule.to.path).toBe('^(node:)?util$');
   });
 
+  it('string-decoder-only-from-foundation-node-utils allowlist and target match node-utils owner (phase 2405)', () => {
+    const rule = config.forbidden.find(
+      (r: { name: string }) => r.name === 'string-decoder-only-from-foundation-node-utils',
+    );
+    expect(rule).toBeDefined();
+    expect(rule.severity).toBe('error');
+    expect(rule.from.path).toBe('^src');
+    expect(rule.from.pathNot).toEqual(['^src/foundation/node-utils/']);
+    expect(rule.to.path).toBe('^(node:)?string_decoder$');
+  });
+
   it('llm-tokenizer-only-from-foundation-llm-provider allowlist and target match llm-provider owner (phase 2404)', () => {
     const rule = config.forbidden.find(
       (r: { name: string }) => r.name === 'llm-tokenizer-only-from-foundation-llm-provider',

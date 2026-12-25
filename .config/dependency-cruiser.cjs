@@ -274,6 +274,21 @@ module.exports = {
       to: { path: '^(node:)?util$' },
     },
     {
+      name: 'string-decoder-only-from-foundation-node-utils',
+      comment: [
+        'M#3 资源唯一归属：node:string_decoder 直 import 仅 foundation/node-utils/ owner module。',
+        '其他 src 必经 L1 NodeUtils createUtf8StreamDecoder 原语 (phase 2405 step C)。',
+      ].join(' '),
+      severity: 'error',
+      from: {
+        path: '^src',
+        pathNot: ['^src/foundation/node-utils/'],
+      },
+      to: {
+        path: '^(node:)?string_decoder$',
+      },
+    },
+    {
       name: 'llm-tokenizer-only-from-foundation-llm-provider',
       comment: 'M#3 资源唯一归属：@huggingface/tokenizers 与 js-tiktoken 直 import 仅 foundation/llm-provider/ owner module (phase 2404 step B)。',
       severity: 'error',

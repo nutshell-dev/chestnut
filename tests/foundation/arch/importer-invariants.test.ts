@@ -199,3 +199,19 @@ describe('node:module importer ratchet (phase 2404 step B)', () => {
     expect(files).toEqual(expected);
   });
 });
+
+describe('node:string_decoder importer ratchet (phase 2405 step C)', () => {
+  const expected = [
+    'foundation/node-utils/stream-decoder.ts',
+  ];
+
+  it('string_decoder direct importers match exact sorted owner list', () => {
+    const srcRoot = path.join(__dirname, '..', '..', '..', 'src');
+    const cmd = `grep -rEln "from ['\\\\\\"](node:)?string_decoder['\\\\\\"]" ${srcRoot} --include='*.ts' || true`;
+    const out = execSync(cmd, { encoding: 'utf8' });
+    const files = out.trim().split('\n').filter(Boolean)
+      .map(file => path.relative(srcRoot, file).split(path.sep).join('/'))
+      .sort();
+    expect(files).toEqual(expected);
+  });
+});

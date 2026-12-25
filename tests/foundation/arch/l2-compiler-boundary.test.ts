@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { checkL2Boundary } from '../../../scripts/check-l2-boundary.mjs';
-
 const NO_TYPECHECK = { forbiddenProcessMembers: new Set(), forbiddenGlobals: new Set() };
 const runFixtures = (extraFiles: Record<string, string>, extraOpts: Record<string, unknown> = {}) =>
   checkL2Boundary({ onlyExtraFiles: true, ...NO_TYPECHECK, ...extraOpts, extraFiles });
@@ -16,12 +15,11 @@ describe('L2+ TypeScript compiler-level external boundary gate (phase 2402 step 
     const l2Path = 'src/core/__x__.ts';
     const result = runFixtures({
       [l2Path]: [
-        "import fs from 'node:fs';", "import os from 'os';", "import cp from 'child_process';", "import net from 'node:net';",
-        "import chokidar from 'chokidar';", "import * as pi from '@earendil-works/pi-ai';", "import crypto from 'node:crypto';", "import util from 'node:util';",
-        "import type * as PiSub from '@earendil-works/pi-ai/providers/all';", "import * as hf from '@huggingface/tokenizers';",
-        "import Tiktoken from 'js-tiktoken/lite';", "import ch from 'chokidar/esm';", "import m from 'node:module';",
-        "import dgram from 'node:dgram';", "import http2 from 'node:http2';",
-        'export const _keep = [fs, os, cp, net, chokidar, pi, crypto, util, PiSub, hf, Tiktoken, ch, m, dgram, http2];',
+        "import fs from 'node:fs'; import os from 'os'; import cp from 'child_process'; import net from 'node:net';",
+        "import chokidar from 'chokidar'; import * as pi from '@earendil-works/pi-ai'; import crypto from 'node:crypto'; import util from 'node:util';",
+        "import type * as PiSub from '@earendil-works/pi-ai/providers/all'; import * as hf from '@huggingface/tokenizers'; import Tiktoken from 'js-tiktoken/lite';",
+        "import ch from 'chokidar/esm'; import m from 'node:module'; import { StringDecoder } from 'node:string_decoder';",
+        "import dgram from 'node:dgram'; import http2 from 'node:http2';", 'export const _keep = [fs, os, cp, net, chokidar, pi, crypto, util, PiSub, hf, Tiktoken, ch, m, dgram, http2, StringDecoder];',
       ].join('\n'),
       'src/foundation/file-watcher/__x__.ts': "import net from 'node:net';\nexport const v = net;\n",
       'src/foundation/fs/__x__.ts': "import type * as P from '@earendil-works/pi-ai/providers/all';\nexport type T = typeof P;\n",
@@ -37,8 +35,9 @@ describe('L2+ TypeScript compiler-level external boundary gate (phase 2402 step 
     for (const target of [
       'node:fs', 'os', 'child_process', 'node:net', 'chokidar', '@earendil-works/pi-ai', 'node:crypto', 'node:util',
       '@earendil-works/pi-ai/providers/all', '@huggingface/tokenizers', 'js-tiktoken/lite', 'chokidar/esm', 'node:module', 'node:dgram', 'node:http2',
+      'node:string_decoder',
     ]) expect(l2Targets).toContain(target);
-    expect(result.violations.filter(v => v.file === l2Path)).toHaveLength(15);
+    expect(result.violations.filter(v => v.file === l2Path)).toHaveLength(16);
     expect(result.violations.some(v => v.file === 'src/foundation/file-watcher/__x__.ts')).toBe(true);
     expect(result.violations.some(v => v.file === 'src/foundation/fs/__x__.ts')).toBe(true);
     for (const allowedFile of [
@@ -129,5 +128,22 @@ describe('L2+ TypeScript compiler-level external boundary gate (phase 2402 step 
     expect(result.violations.filter(v => v.file === cliPath).map(v => v.target)).toEqual(["execFileSync('git')"]);
     expect(result.violations.some(v => v.file === vePath)).toBe(false);
     expect(result.violations.some(v => v.file === 'src/core/__git_safe__.ts')).toBe(false);
+  });
+
+  it('enforces global Buffer value, type position and globalThis ownership with local shadow safety (phase 2405)', () => {
+    const l2Path = 'src/core/__l2_buffer_fixture__.ts';
+    const owners = ['fs', 'process-exec', 'llm-provider', 'node-utils', 'version-engine'].map(m => `src/foundation/${m}/__ok_buf__.ts`);
+    const result = runFixtures({
+      [l2Path]: ["Buffer.byteLength('a', 'utf8');", "globalThis.Buffer.from('a');", 'export const f = (x: Buffer) => x;', 'export const g: Array<Buffer> = [];'].join('\n'),
+      'src/core/__l2_buffer_type_shadow__.ts': 'type Buffer = { len: number };\nexport const b: Buffer = { len: 1 };', 'src/core/__l2_buffer_value_shadow__.ts': "const Buffer = { from: (x: string) => x };\nexport const v = Buffer.from('a');",
+      'src/foundation/transport/__bad_buf__.ts': "export const b = Buffer.from('a');", 'src/foundation/file-watcher/__bad_buf__.ts': 'export const f = (x: Buffer) => x;',
+      ...Object.fromEntries(owners.map(path => [path, "export const ok = [Buffer.byteLength('a'), null as unknown as Buffer];"])),
+    }, { forbiddenProcessMembers: new Set(), forbiddenGlobals: undefined });
+    const l2Hits = result.violations.filter(v => v.file === l2Path);
+    expect(l2Hits.map(v => v.target)).toEqual(['Buffer', 'globalThis.Buffer', 'Buffer', 'Buffer']);
+    expect(l2Hits.every(v => v.kind === 'global-symbol')).toBe(true);
+    const safe = ['src/core/__l2_buffer_type_shadow__.ts', 'src/core/__l2_buffer_value_shadow__.ts', ...owners];
+    for (const f of safe) expect(result.violations.some(v => v.file === f)).toBe(false);
+    for (const f of ['src/foundation/transport/__bad_buf__.ts', 'src/foundation/file-watcher/__bad_buf__.ts']) expect(result.violations.filter(v => v.file === f).map(v => v.target)).toEqual(['Buffer']);
   });
 });
