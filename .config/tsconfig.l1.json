@@ -1,0 +1,27 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "composite": true,
+    "noEmit": false,
+    "emitDeclarationOnly": true,
+    "declaration": true,
+    "declarationMap": false,
+    "sourceMap": false,
+    "rootDir": "../src",
+    "outDir": "../.tsbuild/l1",
+    "tsBuildInfoFile": "../.tsbuild/l1.tsbuildinfo",
+    "types": ["node"]
+  },
+  "include": [
+    "../src/foundation/fs/**/*.ts",
+    "../src/foundation/process-exec/**/*.ts",
+    "../src/foundation/file-watcher/**/*.ts",
+    "../src/foundation/node-utils/**/*.ts",
+    "../src/foundation/llm-provider/**/*.ts",
+    "../src/foundation/llm-provider/**/*.json",
+    "../src/foundation/version-engine/**/*.ts",
+    "../src/foundation/transport/**/*.ts",
+    "../src/foundation/clock/**/*.ts"
+  ],
+  "exclude": []
+}

@@ -30,7 +30,7 @@
     "test:infra": "vitest run --config .config/vitest.config.ts --project=infra",
     "test:diff": "node scripts/test-diff.mjs --config .config/vitest.config.ts",
     "check:drift-backlog": "node scripts/check-drift-backlog.mjs",
-    "typecheck": "tsc --noEmit && tsc -p .config/tsconfig.json && node scripts/check-compile-surfaces.mjs && node scripts/check-external-boundary.mjs",
+    "typecheck": "tsc --noEmit && tsc -p .config/tsconfig.json && tsc -b .config/tsconfig.l1.json && tsc --noEmit -p .config/tsconfig.l2-l5.json && node scripts/check-compile-surfaces.mjs",
     "lint": "pnpm run typecheck && pnpm run lint:arch && pnpm run lint:lint && pnpm run lint:source",
     "lint:arch": "node scripts/lint-arch.mjs",
     "lint:lint": "eslint src/ tests/ --config .config/eslint.config.js",

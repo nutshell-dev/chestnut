@@ -7,6 +7,7 @@ yarn.lock
 dist/
 *.js.map
 *.d.ts
+!.config/tsconfig.l2-l5-ambient.d.ts
 *.d.cts
 
 # Test artifacts
@@ -41,6 +42,7 @@ clawspace/
 # TypeScript incremental build info (pre-commit hook)
 .tsbuildinfo
 .tsbuildinfo.test
+.tsbuild/
 
 # Vitest cache (phase 1367: worktree-local / 避免 multi-worktree node_modules/.vite share race)
 .vitest-cache/

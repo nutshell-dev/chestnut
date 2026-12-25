@@ -1,0 +1,33 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "declaration": false,
+    "declarationMap": false,
+    "sourceMap": false,
+    "rootDir": "..",
+    "lib": ["ES2022"],
+    "types": [],
+    "typeRoots": [],
+    "disableSourceOfProjectReferenceRedirect": true
+  },
+  "include": [
+    "../src/foundation/**/*.ts",
+    "../src/core/**/*.ts",
+    "../src/templates/**/*.ts",
+    "./tsconfig.l2-l5-ambient.d.ts"
+  ],
+  "exclude": [
+    "../src/foundation/fs/**/*",
+    "../src/foundation/process-exec/**/*",
+    "../src/foundation/file-watcher/**/*",
+    "../src/foundation/node-utils/**/*",
+    "../src/foundation/llm-provider/**/*",
+    "../src/foundation/version-engine/**/*",
+    "../src/foundation/transport/**/*",
+    "../src/foundation/clock/**/*"
+  ],
+  "references": [
+    { "path": "./tsconfig.l1.json" }
+  ]
+}
