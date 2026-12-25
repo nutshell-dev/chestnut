@@ -353,6 +353,8 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/cli/audit-query-response-evidence.test.ts',
   // Phase 2322: real built ESM/CJS tokenizer demand loading and private asset failures.
   'tests/foundation/llm-provider/tokenizer-distribution.test.ts',
+  // Phase 2409 Step C: real short-lived Node processes verify Clock keepAlive and cancellation.
+  'tests/foundation/clock/system-clock.integration.test.ts',
   // Phase 2312: real Node compilation cache and independent process state.
   'tests/utils/node-compile-cache.integration.test.ts',
   'tests/core/memory/task-completion-owner.test.ts',
