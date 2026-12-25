@@ -32,6 +32,8 @@ import noCronHandlerWithoutSignal from './eslint-rules/no-cron-handler-without-s
 import typedEmitCascadeFirstLineGuard from './eslint-rules/typed-emit-cascade-first-line-guard.js';
 import foundationDirectoryModule from './eslint-rules/foundation-directory-module.js';
 import noBareTempdirInTests from './eslint-rules/no-bare-tempdir-in-tests.js';
+import noDirectGitExec from './eslint-rules/no-direct-git-exec.js';
+import noBypassL1HostGlobals from './eslint-rules/no-bypass-l1-host-globals.js';
 
 /** @type {import('eslint').Linter.Config[]} */
 export default [
@@ -80,6 +82,8 @@ export default [
           'no-cron-handler-without-signal': noCronHandlerWithoutSignal,
           'typed-emit-cascade-first-line-guard': typedEmitCascadeFirstLineGuard,
           'foundation-directory-module': foundationDirectoryModule,
+          'no-direct-git-exec': noDirectGitExec,
+          'no-bypass-l1-host-globals': noBypassL1HostGlobals,
         },
       },
     },
@@ -118,6 +122,8 @@ export default [
       'chestnut-custom/no-cron-handler-without-signal': 'error',
       'chestnut-custom/typed-emit-cascade-first-line-guard': 'error',
       'chestnut-custom/foundation-directory-module': 'error',
+      'chestnut-custom/no-direct-git-exec': 'error',
+      'chestnut-custom/no-bypass-l1-host-globals': 'error',
     },
   },
   {
