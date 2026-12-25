@@ -599,7 +599,7 @@ export default defineConfig({
         plugins: [workerCapPlugin(UNIT_WORKER_CAP)],
         test: {
           name: 'fast',
-          setupFiles: ['.config/vitest-child-cache.ts'],
+          setupFiles: ['.config/vitest-setup.ts', '.config/vitest-child-cache.ts'],
           sequence: { groupOrder: 0 },
           globals: true,
           environment: 'node',
@@ -628,7 +628,7 @@ export default defineConfig({
         plugins: [workerCapPlugin(UNIT_WORKER_CAP)],
         test: {
           name: 'arch',
-          setupFiles: ['.config/vitest-child-cache.ts'],
+          setupFiles: ['.config/vitest-setup.ts', '.config/vitest-child-cache.ts'],
           sequence: { groupOrder: 0 },
           globals: true,
           environment: 'node',
@@ -650,7 +650,7 @@ export default defineConfig({
         plugins: [workerCapPlugin(UNIT_WORKER_CAP)],
         test: {
           name: 'isolated',
-          setupFiles: ['.config/vitest-child-cache.ts'],
+          setupFiles: ['.config/vitest-setup.ts', '.config/vitest-child-cache.ts'],
           sequence: { groupOrder: 0 },
           globals: true,
           environment: 'node',
@@ -675,7 +675,7 @@ export default defineConfig({
         plugins: [workerCapPlugin(INTEGRATION_WORKER_CAP)],
         test: {
           name: 'integration-process',
-          setupFiles: ['.config/vitest-child-cache.ts'],
+          setupFiles: ['.config/vitest-setup.ts', '.config/vitest-child-cache.ts'],
           sequence: { groupOrder: 1 },
           globals: true,
           environment: 'node',
@@ -692,7 +692,7 @@ export default defineConfig({
         plugins: [workerCapPlugin(INTEGRATION_WORKER_CAP)],
         test: {
           name: 'integration-io',
-          setupFiles: ['.config/vitest-child-cache.ts'],
+          setupFiles: ['.config/vitest-setup.ts', '.config/vitest-child-cache.ts'],
           sequence: { groupOrder: 1 },
           globals: true,
           environment: 'node',
@@ -709,7 +709,7 @@ export default defineConfig({
         plugins: [workerCapPlugin(INFRA_WORKER_CAP)],
         test: {
           name: 'infra',
-          setupFiles: ['.config/vitest-child-cache.ts'],
+          setupFiles: ['.config/vitest-setup.ts', '.config/vitest-child-cache.ts'],
           sequence: { groupOrder: 2 },
           globals: true,
           environment: 'node',
