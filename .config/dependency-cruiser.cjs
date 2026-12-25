@@ -104,7 +104,7 @@ module.exports = {
         pathNot: ['^src/foundation/llm-provider/'],
       },
       to: {
-        path: '^@earendil-works/pi-ai',
+        path: '^(@earendil-works/pi-ai(/|$)|node_modules/.*[/]@earendil-works/pi-ai(/|$))',
       },
     },
     {
@@ -260,6 +260,34 @@ module.exports = {
       },
     },
     {
+      name: 'chokidar-only-from-foundation-file-watcher',
+      comment: 'M#3 资源唯一归属：chokidar 直 import 仅 foundation/file-watcher/ owner module。其他 src 必经 L1 FileWatcher barrel (phase 2404 step B)。',
+      severity: 'error',
+      from: { path: '^src', pathNot: ['^src/foundation/file-watcher/'] },
+      to: { path: '^(chokidar(/|$)|node_modules/.*[/]chokidar(/|$))' },
+    },
+    {
+      name: 'util-only-from-foundation-node-utils',
+      comment: 'M#3 资源唯一归属：node:util 直 import 仅 foundation/node-utils/ owner module。其他 src 必经 L1 NodeUtils formatErr 等原语 (phase 2404 step B)。',
+      severity: 'error',
+      from: { path: '^src', pathNot: ['^src/foundation/node-utils/'] },
+      to: { path: '^(node:)?util$' },
+    },
+    {
+      name: 'llm-tokenizer-only-from-foundation-llm-provider',
+      comment: 'M#3 资源唯一归属：@huggingface/tokenizers 与 js-tiktoken 直 import 仅 foundation/llm-provider/ owner module (phase 2404 step B)。',
+      severity: 'error',
+      from: { path: '^src', pathNot: ['^src/foundation/llm-provider/'] },
+      to: { path: '^((@huggingface/tokenizers|js-tiktoken)(/|$)|node_modules/.*[/](@huggingface/tokenizers|js-tiktoken)(/|$))' },
+    },
+    {
+      name: 'module-only-from-foundation-llm-provider',
+      comment: 'M#3 资源唯一归属：node:module (createRequire) 直 import 仅 foundation/llm-provider/ tokenizer 资源加载使用 (phase 2404 step B)。',
+      severity: 'error',
+      from: { path: '^src', pathNot: ['^src/foundation/llm-provider/'] },
+      to: { path: '^(node:)?module$' },
+    },
+    {
       name: 'no-unused-node-modules',
       comment: [
         'Defensive forbid for Node modules that should not be needed in chestnut:',
@@ -268,11 +296,11 @@ module.exports = {
         'stream (chestnut composes higher-level abstractions、避免直 stream)',
         'worker_threads/cluster (单 process daemon 模式、no clustering)',
         'process (process.env etc. 不该走 import、用 global)',
-        'phase 511 立、防 future drift introducing these unintended deps.',
+        'phase 511 立、phase 2404 扩 http2/dgram/vm/v8/inspector/perf_hooks/zlib、防 future drift introducing these unintended deps.',
       ].join(' '),
       severity: 'error',
       from: { path: '^src' },
-      to: { path: '^(node:)?(http|https|tls|dns|stream|worker_threads|cluster|process)$' },
+      to: { path: '^(node:)?(http|https|http2|tls|dns|dgram|stream|worker_threads|cluster|vm|v8|inspector|perf_hooks|zlib|process)(/|$)' },
     },
     {
       name: 'no-root-constants-readd',
@@ -351,8 +379,10 @@ module.exports = {
       conditionNames: ['import', 'require', 'node'],
     },
     doNotFollow: { path: 'node_modules' },
+    // phase 2404：exclude 不再剔除 node_modules 解析依赖（否则 npm 包独占规则因依赖不进图而空跑）；
+    // 下钻仍由 doNotFollow: node_modules 截断，from.path ^src 保证 npm 内部模块不触发 src 规则。
     exclude: {
-      path: '^(tests|scripts|dist|node_modules)',
+      path: '^(tests|scripts|dist)$',
     },
   },
 };

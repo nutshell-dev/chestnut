@@ -16,7 +16,7 @@
  * - malformed/future-version/multi-state rows are preserved, audited, and stop.
  */
 
-import { formatErr, sha256Hex } from '../../foundation/node-utils/index.js';
+import { formatErr, newUuid, sha256Hex } from '../../foundation/node-utils/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
@@ -158,7 +158,7 @@ export class RetrospectiveStore {
   constructor(deps: RetrospectiveStoreDeps) {
     this.fs = deps.fs;
     this.audit = deps.audit;
-    this.generateTaskId = deps.generateTaskId ?? (() => makeFullTaskId(crypto.randomUUID()));
+    this.generateTaskId = deps.generateTaskId ?? (() => makeFullTaskId(newUuid()));
   }
 
   private rowPath(contractId: ContractId, dir: RowLocation['dir']): string {

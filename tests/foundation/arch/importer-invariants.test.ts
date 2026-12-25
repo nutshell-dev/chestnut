@@ -129,3 +129,73 @@ describe('crypto importer ratchet (phase 492)', () => {
     expect(files.some(f => f.endsWith('foundation/node-utils/crypto.ts'))).toBe(true);
   });
 });
+
+describe('chokidar importer ratchet (phase 2404 step B)', () => {
+  const expected = [
+    'foundation/file-watcher/watcher.ts',
+  ];
+
+  it('chokidar (incl. subpaths) direct importers match exact sorted owner list', () => {
+    const srcRoot = path.join(__dirname, '..', '..', '..', 'src');
+    const cmd = `grep -rEln "from ['\\\\\\"]([^'\\\\\\"]*chokidar)(/[^'\\\\\\"]*)?['\\\\\\"]" ${srcRoot} --include='*.ts' || true`;
+    const out = execSync(cmd, { encoding: 'utf8' });
+    const files = out.trim().split('\n').filter(Boolean)
+      .map(file => path.relative(srcRoot, file).split(path.sep).join('/'))
+      .sort();
+    expect(files).toEqual(expected);
+  });
+});
+
+describe('node:util importer ratchet (phase 2404 step B)', () => {
+  const expected = [
+    'foundation/node-utils/format.ts',
+  ];
+
+  it('node:util direct importers match exact sorted owner list', () => {
+    const srcRoot = path.join(__dirname, '..', '..', '..', 'src');
+    const cmd = `grep -rEln "from ['\\\\\\"](node:)?util(/[^'\\\\\\"]*)?['\\\\\\"]" ${srcRoot} --include='*.ts' || true`;
+    const out = execSync(cmd, { encoding: 'utf8' });
+    const files = out.trim().split('\n').filter(Boolean)
+      .map(file => path.relative(srcRoot, file).split(path.sep).join('/'))
+      .sort();
+    expect(files).toEqual(expected);
+  });
+});
+
+describe('llm tokenizer importer ratchet (phase 2404 step B)', () => {
+  const expected = [
+    'foundation/llm-provider/deepseek-v41-meter.ts',
+    'foundation/llm-provider/glm53-text-meter.ts',
+    'foundation/llm-provider/kimi-k3-text-meter.ts',
+    'foundation/llm-provider/qwen-text-meter.ts',
+    'foundation/llm-provider/token-estimator.ts',
+    'foundation/llm-provider/tokenizer-resource.ts',
+  ];
+
+  it('tokenizer package direct importers match exact sorted owner list', () => {
+    const srcRoot = path.join(__dirname, '..', '..', '..', 'src');
+    const cmd = `grep -rEln "from ['\\\\\\"](@huggingface/tokenizers|js-tiktoken)(/[^'\\\\\\"]*)?['\\\\\\"]" ${srcRoot} --include='*.ts' || true`;
+    const out = execSync(cmd, { encoding: 'utf8' });
+    const files = out.trim().split('\n').filter(Boolean)
+      .map(file => path.relative(srcRoot, file).split(path.sep).join('/'))
+      .sort();
+    expect(files).toEqual(expected);
+  });
+});
+
+describe('node:module importer ratchet (phase 2404 step B)', () => {
+  const expected = [
+    'foundation/llm-provider/token-estimator.ts',
+    'foundation/llm-provider/tokenizer-resource.ts',
+  ];
+
+  it('node:module direct importers match exact sorted owner list', () => {
+    const srcRoot = path.join(__dirname, '..', '..', '..', 'src');
+    const cmd = `grep -rEln "from ['\\\\\\"](node:)?module(/[^'\\\\\\"]*)?['\\\\\\"]" ${srcRoot} --include='*.ts' || true`;
+    const out = execSync(cmd, { encoding: 'utf8' });
+    const files = out.trim().split('\n').filter(Boolean)
+      .map(file => path.relative(srcRoot, file).split(path.sep).join('/'))
+      .sort();
+    expect(files).toEqual(expected);
+  });
+});

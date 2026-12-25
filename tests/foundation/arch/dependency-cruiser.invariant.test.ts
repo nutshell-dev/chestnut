@@ -101,6 +101,61 @@ describe('dependency-cruiser config: allowlist sync (phase 1298 / phase 572 exte
       '^src/foundation/transport/',
     ]);
   });
+
+  it('pi-ai-only-via-llm-provider allowlist and target match llm-provider owner (phase 2404)', () => {
+    const rule = config.forbidden.find(
+      (r: { name: string }) => r.name === 'pi-ai-only-via-llm-provider',
+    );
+    expect(rule).toBeDefined();
+    expect(rule.severity).toBe('error');
+    expect(rule.from.path).toBe('^src');
+    expect(rule.from.pathNot).toEqual(['^src/foundation/llm-provider/']);
+    expect(rule.to.path).toBe('^(@earendil-works/pi-ai(/|$)|node_modules/.*[/]@earendil-works/pi-ai(/|$))');
+  });
+
+  it('chokidar-only-from-foundation-file-watcher allowlist and target match file-watcher owner (phase 2404)', () => {
+    const rule = config.forbidden.find(
+      (r: { name: string }) => r.name === 'chokidar-only-from-foundation-file-watcher',
+    );
+    expect(rule).toBeDefined();
+    expect(rule.severity).toBe('error');
+    expect(rule.from.path).toBe('^src');
+    expect(rule.from.pathNot).toEqual(['^src/foundation/file-watcher/']);
+    expect(rule.to.path).toBe('^(chokidar(/|$)|node_modules/.*[/]chokidar(/|$))');
+  });
+
+  it('util-only-from-foundation-node-utils allowlist and target match node-utils owner (phase 2404)', () => {
+    const rule = config.forbidden.find(
+      (r: { name: string }) => r.name === 'util-only-from-foundation-node-utils',
+    );
+    expect(rule).toBeDefined();
+    expect(rule.severity).toBe('error');
+    expect(rule.from.path).toBe('^src');
+    expect(rule.from.pathNot).toEqual(['^src/foundation/node-utils/']);
+    expect(rule.to.path).toBe('^(node:)?util$');
+  });
+
+  it('llm-tokenizer-only-from-foundation-llm-provider allowlist and target match llm-provider owner (phase 2404)', () => {
+    const rule = config.forbidden.find(
+      (r: { name: string }) => r.name === 'llm-tokenizer-only-from-foundation-llm-provider',
+    );
+    expect(rule).toBeDefined();
+    expect(rule.severity).toBe('error');
+    expect(rule.from.path).toBe('^src');
+    expect(rule.from.pathNot).toEqual(['^src/foundation/llm-provider/']);
+    expect(rule.to.path).toBe('^((@huggingface/tokenizers|js-tiktoken)(/|$)|node_modules/.*[/](@huggingface/tokenizers|js-tiktoken)(/|$))');
+  });
+
+  it('module-only-from-foundation-llm-provider allowlist and target match llm-provider owner (phase 2404)', () => {
+    const rule = config.forbidden.find(
+      (r: { name: string }) => r.name === 'module-only-from-foundation-llm-provider',
+    );
+    expect(rule).toBeDefined();
+    expect(rule.severity).toBe('error');
+    expect(rule.from.path).toBe('^src');
+    expect(rule.from.pathNot).toEqual(['^src/foundation/llm-provider/']);
+    expect(rule.to.path).toBe('^(node:)?module$');
+  });
 });
 });
 
@@ -126,7 +181,7 @@ describe('depcruise-options-baseline-invariant', () => {
  * baseline configuration:
  * - options.tsConfig.fileName === 'tsconfig.json'
  * - options.doNotFollow.path === 'node_modules'
- * - options.exclude.path === '^(tests|scripts|dist|node_modules)'
+ * - options.exclude.path === '^(tests|scripts|dist)$' (phase 2404: npm 依赖保留入图供独占规则匹配，node_modules 下钻由 doNotFollow 截断)
  *
  * Rationale:
  * - tsConfig.fileName drift → depcruise loses path-alias resolution → all
@@ -152,7 +207,7 @@ describe('depcruise options baseline invariant (phase 615)', () => {
     const opts = cfg.options ?? {};
     expect(opts.tsConfig?.fileName).toBe('tsconfig.json');
     expect(opts.doNotFollow?.path).toBe('node_modules');
-    expect(opts.exclude?.path).toBe('^(tests|scripts|dist|node_modules)');
+    expect(opts.exclude?.path).toBe('^(tests|scripts|dist)$');
   });
 });
 });
