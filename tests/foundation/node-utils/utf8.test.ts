@@ -7,6 +7,8 @@ import {
   truncateUtf8Suffix,
   decodeUtf8Bytes,
   decodeHexUtf8,
+  encodeUtf8Bytes,
+  decodeUtf8BytesStrict,
 } from '../../../src/foundation/node-utils/utf8.js';
 import { createUtf8StreamDecoder } from '../../../src/foundation/node-utils/stream-decoder.js';
 
@@ -195,5 +197,25 @@ describe('createUtf8StreamDecoder', () => {
     out += decoder.end();
     expect(out).toBe(input);
     expect(out).not.toContain('\uFFFD');
+  });
+});
+
+describe('encodeUtf8Bytes and decodeUtf8BytesStrict', () => {
+  it('round-trips ASCII, CJK and four-byte emoji as Uint8Array', () => {
+    const input = 'ASCII 中文 😀🚀';
+    const bytes = encodeUtf8Bytes(input);
+    expect(bytes).toBeInstanceOf(Uint8Array);
+    expect(Buffer.isBuffer(bytes)).toBe(false);
+    expect(decodeUtf8BytesStrict(bytes)).toBe(input);
+  });
+
+  it('throws TypeError on invalid UTF-8 sequences instead of U+FFFD replacement', () => {
+    for (const bytes of [
+      new Uint8Array([0xff, 0xfe]),
+      new Uint8Array([0xe4, 0xb8]),
+    ]) {
+      expect(() => decodeUtf8BytesStrict(bytes)).toThrow(TypeError);
+      expect(decodeUtf8Bytes(bytes)).toContain('\uFFFD');
+    }
   });
 });

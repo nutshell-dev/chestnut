@@ -4,6 +4,7 @@ import {
   subscribeHostSignals,
   subscribeHostFatalErrors,
   subscribeHostProcessExit,
+  writeHostStderr,
 } from '../../../src/foundation/process-exec/index.js';
 import type { HostSignal } from '../../../src/foundation/process-exec/index.js';
 
@@ -124,5 +125,30 @@ describe('getCurrentProcessId', () => {
     expect(pid).toBe(process.pid);
     expect(Number.isInteger(pid)).toBe(true);
     expect(pid).toBeGreaterThan(0);
+  });
+});
+
+describe('writeHostStderr', () => {
+  it('writes multiline text verbatim in a single stderr call without adding characters', () => {
+    const spy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    try {
+      const message = 'first line\nsecond line 中文😀\n';
+      writeHostStderr(message);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenCalledWith(message);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('writes an empty string verbatim without adding characters', () => {
+    const spy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    try {
+      writeHostStderr('');
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenCalledWith('');
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });
