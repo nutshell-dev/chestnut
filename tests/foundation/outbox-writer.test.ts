@@ -29,6 +29,7 @@ describe('OutboxWriter', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await cleanupTempDir(tmpDir);
   });
 
