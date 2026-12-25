@@ -51,6 +51,7 @@ import {
   wrapResponseAsStream,
 } from './utils.js';
 import { observeInputBudget, timeoutInputTokens } from './input-budget.js';
+import { writeHostStderr } from '../process-exec/index.js';
 
 export interface InvocationRecoveryLedger extends Pick<
   RecoveryLedger,
@@ -296,9 +297,8 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       try {
         options.onInputMeasurement?.(correlated);
       } catch (error) {
-        console.error( // console: custom observer failure has no guaranteed audit sink; preserve provider result and expose the fact
-          `[LLM INPUT MEASUREMENT CRITICAL] observer failed: request=${observation.requestId} phase=${observation.kind} reason=${formatErr(error)}`,
-        );
+        // console: custom observer failure has no guaranteed audit sink; preserve provider result and expose the fact
+        writeHostStderr(`[LLM INPUT MEASUREMENT CRITICAL] observer failed: request=${observation.requestId} phase=${observation.kind} reason=${formatErr(error)}\n`);
       }
       try {
         this.events.emit({
@@ -313,9 +313,8 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       } catch (error) {
         // Custom sinks do not inherit createLLMEventSink's isolation; keep the
         // provider result unchanged while exposing the dropped observation.
-        console.error( // console: last-resort diagnostic when the event sink itself fails
-          `[LLM EVENT SINK CRITICAL] input measurement emit failed: request=${observation.requestId} phase=${observation.kind} reason=${formatErr(error)}`,
-        );
+        // console: last-resort diagnostic when the event sink itself fails
+        writeHostStderr(`[LLM EVENT SINK CRITICAL] input measurement emit failed: request=${observation.requestId} phase=${observation.kind} reason=${formatErr(error)}\n`);
       }
     };
   }
@@ -495,9 +494,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       invocation.invocationId,
       { name: candidate.name, model: candidate.model, isFallback: candidate.role === 'fallback' },
       options.onProviderObservation,
-      error => console.error( // console: request observer failure must not change provider delivery
-        `[LLM PROVIDER OBSERVATION CRITICAL] observer failed: invocation=${invocation.invocationId} provider=${candidate.name} reason=${formatErr(error)}`,
-      ),
+      error => writeHostStderr(`[LLM PROVIDER OBSERVATION CRITICAL] observer failed: invocation=${invocation.invocationId} provider=${candidate.name} reason=${formatErr(error)}\n`), // console: request observer failure must not change provider delivery
     );
   }
 

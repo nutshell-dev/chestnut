@@ -59,6 +59,7 @@ import {
 import type { LLMRequestBlockedState, LLMRequestGateDecision, EventLoopOptions, EventLoopRuntime, EventLoopExecutionRecoveryDeps, EventLoopStreamCallbacks, EventLoopTurnStateSink, LlmGateReleaseFact, LlmGateReleaseBaseline } from './types.js';
 import type { PreparedInboxBatch, PreparedInboxEntry } from '../runtime/index.js';
 import { ContextInputMeasurementError, type ReactiveTrimOutcome } from '../context_manager/index.js';
+import { writeHostStderr } from '../../foundation/process-exec/index.js';
 
 /**
  * Phase 1869 (Step C): 合并分组内「最新一条」——按 message.timestamp 比较
@@ -1071,7 +1072,7 @@ export class EventLoop {
         );
       } catch (auditError) {
         // 旁路事实与审计均不得阻断 turn；stderr 保留二次失败证据。
-        console.error(`[event-loop] turn-state audit failed: ${formatErr(auditError)}`); // console: audit 通道二次失败，stderr 是最后留证面
+        writeHostStderr(`[event-loop] turn-state audit failed: ${formatErr(auditError)}\n`); // console: audit 通道二次失败，stderr 是最后留证面
       }
     }
   }

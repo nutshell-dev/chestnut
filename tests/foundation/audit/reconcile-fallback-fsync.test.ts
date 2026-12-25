@@ -94,7 +94,7 @@ describe('phase 1374 sub-4: reconcileFallbackDumps fsync', () => {
   });
 
   it('reverse 2: fsync failure is warned but does not block other origins', async () => {
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     await writeDump([
       '/test/a.tsv\t2026-05-18T10:00:00.000Z\tevt_a\tcol1',
       '/test/b.tsv\t2026-05-18T10:00:01.000Z\tevt_b\tcol2',

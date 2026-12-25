@@ -337,7 +337,7 @@ describe('Phase 2321 D — production composition to disk', () => {
 
   it('R15: append failure goes to the existing fallback path without changing the provider result', async () => {
     _resetFallbackForTest();
-    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const consoleError = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     try {
       const dir = createTrackedTempDirSync('chestnut-phase2321-append-');
       const dirFs = new NodeFileSystem({ baseDir: dir });
@@ -368,7 +368,7 @@ describe('Phase 2321 D — production composition to disk', () => {
   });
 
   it('R15: sync failure is exposed as committed_platform_limited while bytes remain on disk', async () => {
-    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const consoleError = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const dir = createTrackedTempDirSync('chestnut-phase2321-sync-');
     const dirFs = new NodeFileSystem({ baseDir: dir });
     const failingFs = proxyFs(dirFs, {

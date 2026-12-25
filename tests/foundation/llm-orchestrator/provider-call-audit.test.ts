@@ -453,7 +453,7 @@ describe('provider 调用路径审计（磁盘重建）', () => {
       providers: { observed: observingProvider('observed') },
       primaryName: 'observed',
     });
-    const critical = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const critical = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
 
     await expect(h.service.call({
       ...CALL,
@@ -871,7 +871,7 @@ describe('provider 调用路径审计（磁盘重建）', () => {
       fallbackNames: ['fallback'],
     });
     const observations: InvocationProviderObservation[] = [];
-    const critical = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const critical = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     try {
       const observed = h.service.withProviderObserver(fact => {
         observations.push(fact);

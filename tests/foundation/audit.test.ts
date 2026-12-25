@@ -15,7 +15,7 @@ describe('AuditWriter', () => {
     vi.restoreAllMocks();
     tmpDir = await createTrackedTempDir('audit-test-');
     nodeFs = new NodeFileSystem({ baseDir: tmpDir });
-    consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    consoleErrorSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
   });
 
   afterEach(async () => {

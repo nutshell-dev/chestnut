@@ -36,7 +36,7 @@ describe('phase 1812: safeCallback 二级 reporter 零递归边界（SE-D5）', 
   it('callback 正常：无 reporter、无 audit、无 console', () => {
     const { audit, entries, eventSink } = makeAudit();
     const reporter = vi.fn();
-    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const errSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
 
     safeCallback('ok', () => {}, { onSafeCallbackError: reporter }, audit);
 
@@ -65,7 +65,7 @@ describe('phase 1812: safeCallback 二级 reporter 零递归边界（SE-D5）', 
     const { audit, entries, eventSink } = makeAudit();
     const first = new Error('first boom');
     const reportErr = new Error('reporter boom');
-    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const errSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
 
     expect(() =>
       safeCallback('onToolCall', () => { throw first; }, {
@@ -91,7 +91,7 @@ describe('phase 1812: safeCallback 二级 reporter 零递归边界（SE-D5）', 
 
   it('无 reporter 时首错仅 audit 留证（回归）', () => {
     const { audit, entries, eventSink } = makeAudit();
-    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const errSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
 
     expect(() =>
       safeCallback('onBeforeLLMCall', () => { throw new Error('boom'); }, undefined, eventSink),

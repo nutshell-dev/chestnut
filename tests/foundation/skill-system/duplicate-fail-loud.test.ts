@@ -203,7 +203,7 @@ describe('phase 1267 D.2: SkillDuplicateError fail-loud in loadAll', () => {
       const audit = createAuditWriter(io, 'audit.tsv', null);
       const sys = new SkillSystem(io, 'skills', audit);
       const writes = vi.spyOn(audit, 'write');
-      const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const errors = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
       const unhandled = vi.fn();
       process.on('unhandledRejection', unhandled);
       try {

@@ -41,7 +41,7 @@ describe('AuditWriter daily rotation probe (phase 1801)', () => {
   let consoleErrSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
-    consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
   });
 
   afterEach(() => {

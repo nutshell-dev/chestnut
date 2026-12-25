@@ -50,7 +50,7 @@ describe('AuditWriter durability outcome（phase 1765）', () => {
     const syncErr = Object.assign(new Error('fsync EIO'), { code: 'EIO' });
     const { fs, appendSync, syncSync } = makeFakeFs({ syncSyncThrows: syncErr });
     const writer = new AuditWriter(fs, FILE_PATH);
-    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const errSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
 
     const outcome = writer.write('test_event', 'k=v');
 
@@ -74,7 +74,7 @@ describe('AuditWriter durability outcome（phase 1765）', () => {
   it('sync 失败仍返回结构化 outcome（非仅 warning 后正常返回）——warning 只是并行观测通道', () => {
     const { fs } = makeFakeFs({ syncSyncThrows: new Error('fsync EPERM') });
     const writer = new AuditWriter(fs, FILE_PATH);
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
 
     const outcome = writer.write('evt');
     expect(outcome.kind).not.toBe('durable');
@@ -85,7 +85,7 @@ describe('AuditWriter durability outcome（phase 1765）', () => {
     const appendErr = Object.assign(new Error('append ENOSPC'), { code: 'ENOSPC' });
     const { fs, appendSync } = makeFakeFs({ appendSyncThrows: appendErr });
     const writer = new AuditWriter(fs, FILE_PATH);
-    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const errSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
 
     const outcome = writer.write('test_event', 'k=v');
 
@@ -105,7 +105,7 @@ describe('AuditWriter durability outcome（phase 1765）', () => {
     const { fs } = makeFakeFs({ syncSyncThrows: new Error('fsync EIO') });
     const writer = new AuditWriter(fs, FILE_PATH);
     writer.traceId = '7b922f1afc4859e5' as import('../../../src/foundation/audit/types.js').TraceId;
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
 
     const outcome = writer.write('traced_event');
     expect(outcome.kind).toBe('committed_platform_limited');
@@ -120,7 +120,7 @@ describe('AuditWriter durability outcome（phase 1765）', () => {
     const { fs, appendSync } = makeFakeFs();
     fs.statSync = vi.fn(() => ({ size: 2 * 1024 * 1024 })) as unknown as FileSystem['statSync'];
     fs.moveSync = vi.fn(() => { throw rotationError; });
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const writer = new AuditWriter(fs, FILE_PATH, 1);
 
     const outcome = writer.write('viewport_render_batch', 'count=1');
@@ -145,7 +145,7 @@ describe('AuditWriter durability outcome（phase 1765）', () => {
       }),
     };
     const fs = fake as unknown as FileSystem;
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const writer = new DispatchingAuditWriter(
       fs,
       '/fake/base',

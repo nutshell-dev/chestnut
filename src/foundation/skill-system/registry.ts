@@ -22,6 +22,7 @@ import {
   SKILL_NO_DESCRIPTION,
   skillLine,
 } from '../../templates/messages/index.js';
+import { writeHostStderr } from '../process-exec/index.js';
 
 /**
  * Minimal semver prefix match: accepts X.Y.Z + optional pre-release / build metadata.
@@ -354,7 +355,7 @@ export class SkillSystem implements SkillContextSource {
   // 防止 fire-and-forget 的 _ensureLoaded() rejection → unhandledRejection 崩进程。
   private _triggerBackgroundLoad(): void {
     void this._ensureLoaded().catch((err) => {
-      console.error(`[SkillSystem WARNING] background load failed: ${formatErr(err)}`); // console: skill-system background load rejection observability (phase 1128 P1-8) — must expose to stderr to prevent unhandledRejection
+      writeHostStderr(`[SkillSystem WARNING] background load failed: ${formatErr(err)}\n`); // console: skill-system background load rejection observability (phase 1128 P1-8) — must expose to stderr to prevent unhandledRejection
       this.audit.write(SKILL_AUDIT_EVENTS.LOAD_FAILED,
         `context=background_ensure_loaded`,
         `error=${formatErr(err)}`);
@@ -365,7 +366,7 @@ export class SkillSystem implements SkillContextSource {
   private maybeWarnUnloaded(op: string): void {
     if (!this._loaded && !this.unloadedWarnEmitted) {
       const msg = `[SkillSystem WARNING] ${op} called before async load completed — returning empty/partial result; first prompt may miss skills. Construct SkillSystem and await loaded state before first sync accessor.`;
-      console.error(msg); // console: skill-system sync accessor race (review N6) — observability only, do not break (phase 432 Step A)
+      writeHostStderr(`${msg}\n`); // console: skill-system sync accessor race (review N6) — observability only, do not break (phase 432 Step A)
       this.unloadedWarnEmitted = true;
     }
   }

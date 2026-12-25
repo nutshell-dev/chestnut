@@ -383,7 +383,7 @@ describe('Phase 2265 Step H: bound delivery through real persistence consumers',
 
   it('degrades Audit durability without changing the delivered request or losing binding and Stream evidence', async () => {
     const logs = await realLogs('bound-delivery-degraded-', true);
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const requestId = 'req-bound-delivery-degraded';
     const defaults = { timeoutMs: DEGRADED_DELIVERY_TIMEOUT_MS, temperature: 0.4, maxTokens: 144 };
     let actualOptions: LLMCallOptions | undefined;

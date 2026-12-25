@@ -15,7 +15,7 @@ describe('AuditWriter rotateIfNeeded TOCTOU race-loser (B3)', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     _resetFallbackForTest();
-    consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    consoleSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
   });
 
   afterEach(() => {

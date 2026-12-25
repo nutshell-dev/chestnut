@@ -67,7 +67,7 @@ describe('AuditWriter fallback buffer (phase 586 / α)', () => {
   });
 
   it('append 失败时 line 入 fallback buffer + exit 时 dump 到 OS temp dir', () => {
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
 
     const writer = new AuditWriter(makeFailingFs(), '/test/audit.tsv');
     writer.write('test_event', 'col1', 'col2');
@@ -90,7 +90,7 @@ describe('AuditWriter fallback buffer (phase 586 / α)', () => {
   });
 
   it('overflow 超 cap 1000 时 FIFO drop-oldest + 首次溢出 1 次 console.error meta', () => {
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
 
     const writer = new AuditWriter(makeFailingFs(), '/test/audit.tsv');
     for (let i = 0; i < 1001; i++) {
@@ -165,7 +165,7 @@ describe('AuditWriter fallback fsync failure retention (phase 1785)', () => {
   });
 
   it('fsync 失败 → pending_retry：batch 内存副本保留、不重复 dump、typed outcome 带 path/error/entries', () => {
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const syncErr = Object.assign(new Error('fsync EIO'), { code: 'EIO' });
     vi.mocked(nodeFs.fsyncSync).mockImplementation(() => { throw syncErr; });
 
@@ -180,7 +180,7 @@ describe('AuditWriter fallback fsync failure retention (phase 1785)', () => {
       entries: 1,
     });
     expect(consoleErrSpy).toHaveBeenCalledWith(
-      expect.stringMatching(/^\[AUDIT WARNING\] fallback fsync failed: .*batch retained \(pending_retry\), no re-dump$/),
+      expect.stringMatching(/^\[AUDIT WARNING\] fallback fsync failed: .*batch retained \(pending_retry\), no re-dump\n?$/),
     );
 
     // 再次 dispose：retry 同 path fsync（仍失败）——不重复 writeFileSync（无重复 dump）
@@ -191,7 +191,7 @@ describe('AuditWriter fallback fsync failure retention (phase 1785)', () => {
   });
 
   it('fsync 重试成功 → 追认 durable：清空内存副本、核销已记录 drop metadata、不重 dump retained batch', () => {
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const syncErr = Object.assign(new Error('fsync EIO'), { code: 'EIO' });
     vi.mocked(nodeFs.fsyncSync).mockImplementation(() => { throw syncErr; });
 
@@ -208,7 +208,7 @@ describe('AuditWriter fallback fsync failure retention (phase 1785)', () => {
     expect(recovered).toBeNull();
     expect(nodeFs.writeFileSync).not.toHaveBeenCalled();  // retained batch 未重 dump
     expect(consoleErrSpy).toHaveBeenCalledWith(
-      expect.stringMatching(/^\[AUDIT WARNING\] fallback fsync recovered: .*entries=1 attempts=1$/),
+      expect.stringMatching(/^\[AUDIT WARNING\] fallback fsync recovered: .*entries=1 attempts=1\n?$/),
     );
 
     // 后续新 batch 正常 durable
@@ -221,7 +221,7 @@ describe('AuditWriter fallback fsync failure retention (phase 1785)', () => {
   });
 
   it('fsync bounded retry 耗尽 → failed_retained：CRITICAL 留证、不再自动重试、不重复 dump', () => {
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const syncErr = Object.assign(new Error('fsync EIO'), { code: 'EIO' });
     vi.mocked(nodeFs.fsyncSync).mockImplementation(() => { throw syncErr; });
 
@@ -243,7 +243,7 @@ describe('AuditWriter fallback fsync failure retention (phase 1785)', () => {
   });
 
   it('retry 时 dump 文件已被外部删除（ENOENT）→ entries 回 buffer 重 dump（原文件消失、非重复）', () => {
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const syncErr = Object.assign(new Error('fsync EIO'), { code: 'EIO' });
     vi.mocked(nodeFs.fsyncSync).mockImplementation(() => { throw syncErr; });
 
@@ -259,7 +259,7 @@ describe('AuditWriter fallback fsync failure retention (phase 1785)', () => {
 
     const outcome = writer.dispose();
     expect(consoleErrSpy).toHaveBeenCalledWith(
-      expect.stringMatching(/^\[AUDIT CRITICAL\] fallback dump file vanished before durability confirm: .*entries restored to buffer for re-dump$/),
+      expect.stringMatching(/^\[AUDIT CRITICAL\] fallback dump file vanished before durability confirm: .*entries restored to buffer for re-dump\n?$/),
     );
     // vanished 分支 entries 回 buffer → 同次调用走正常 dump（writeFileSync openSync mock 仍 ENOENT…）
     // openSync 仍抛 ENOENT → 新 dump 的 fsync 也失败 → 再次 pending_retry（证明 entries 未丢）
@@ -270,7 +270,7 @@ describe('AuditWriter fallback fsync failure retention (phase 1785)', () => {
   });
 
   it('retention 期间新 drop 的 metadata 不丢：追认后下次 dump frontmatter 只记未核销 drop', () => {
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const syncErr = Object.assign(new Error('fsync EIO'), { code: 'EIO' });
 
     const writer = new AuditWriter(makeFailingFs(), '/test/audit.tsv');
@@ -342,7 +342,7 @@ describe('reconcileFallbackDumps — drop event failure observability (phase 178
   }
 
   it('drop event append 失败 → reporter 收到 typed failure（kind/error/entries），主回放不受影响', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     await writeDump([FRONTMATTER, VALID_LINE]);
     const boom = new Error('EIO drop event append');
     const reporter = vi.fn() as unknown as AuditFailureReporter;
@@ -361,7 +361,7 @@ describe('reconcileFallbackDumps — drop event failure observability (phase 178
   });
 
   it('drop event sync 失败 → 同样进 reporter（原 fsync best-effort 空 catch 已治理）', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     await writeDump([FRONTMATTER, VALID_LINE]);
     const boom = new Error('EIO drop event fsync');
     const reporter = vi.fn() as unknown as AuditFailureReporter;
@@ -377,7 +377,7 @@ describe('reconcileFallbackDumps — drop event failure observability (phase 178
   });
 
   it('默认 channel = console 边界：未注入 reporter 时 console.error 留痕且不递归 audit', async () => {
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     await writeDump([FRONTMATTER, VALID_LINE]);
     const boom = new Error('EIO default channel');
 
@@ -389,7 +389,7 @@ describe('reconcileFallbackDumps — drop event failure observability (phase 178
   });
 
   it('reporter 自身抛错 → 最后一道 console 边界保留原 failure，reconcile 不上抛', async () => {
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     await writeDump([FRONTMATTER, VALID_LINE]);
     const boom = new Error('EIO drop event append');
     const reporterBoom = new Error('reporter crashed');
@@ -405,7 +405,7 @@ describe('reconcileFallbackDumps — drop event failure observability (phase 178
   });
 
   it('drop event 正常写入 → 零 reporter 调用（对照）', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const dumpPath = await writeDump([FRONTMATTER, VALID_LINE]);
     const appended: string[] = [];
     const mockFs = {

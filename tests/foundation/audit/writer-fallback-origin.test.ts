@@ -65,7 +65,7 @@ describe('AuditWriter — fallback buffer origin tag (P1.13)', () => {
   });
 
   it('multiple AuditWriter instances tag fallback lines with origin filePath', () => {
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
 
     const writerA = new AuditWriter(makeFailingFs(), '/test/a.tsv');
     const writerB = new AuditWriter(makeFailingFs(), '/test/b.tsv');
@@ -92,7 +92,7 @@ describe('AuditWriter — fallback buffer origin tag (P1.13)', () => {
   });
 
   it('overflow drop-oldest preserves origin information of remaining entries', () => {
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
 
     const writerA = new AuditWriter(makeFailingFs(), '/test/a.tsv');
     const writerB = new AuditWriter(makeFailingFs(), '/test/b.tsv');
@@ -125,7 +125,7 @@ describe('AuditWriter — fallback buffer origin tag (P1.13)', () => {
   });
 
   it('dump body lines prefixed with esc(origin) to prevent tab pollution', () => {
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
 
     // origin 含 tab 字符
     const writer = new AuditWriter(makeFailingFs(), '/test/foo\tbar.tsv');
@@ -199,7 +199,7 @@ describe('reconcileFallbackDumps — malformed line retention (phase 1786)', () 
   });
 
   it('malformed 行 typed evidence + 其余 origin 成功也不删 dump', async () => {
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const dumpPath = await writeDump([
       '/test/a.tsv\t2026-09-07T10:00:00.000Z\tevt_a\tcol1',
       'MALFORMED NO TAB LINE',
@@ -234,7 +234,7 @@ describe('reconcileFallbackDumps — malformed line retention (phase 1786)', () 
   });
 
   it('frontmatter 存在时 malformed lineNo 为原始文件行号', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const dumpPath = await writeDump([
       '# drop_count_since_last_dump=0 drop_count_total=3 first_drop_ts=100 last_drop_ts=200',
       '/test/a.tsv\t2026-09-07T10:00:00.000Z\tevt_a\tcol1',
@@ -252,7 +252,7 @@ describe('reconcileFallbackDumps — malformed line retention (phase 1786)', () 
   });
 
   it('全部 valid → dump 删除、零 malformed（对照）', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const dumpPath = await writeDump([
       '/test/a.tsv\t2026-09-07T10:00:00.000Z\tevt_a\tcol1',
     ]);
@@ -267,7 +267,7 @@ describe('reconcileFallbackDumps — malformed line retention (phase 1786)', () 
   });
 
   it('quarantine 幂等：下轮 reconcile 仍保留并报同一 raw 行（不丢不重复回放）', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const dumpPath = await writeDump([
       '/test/a.tsv\t2026-09-07T10:00:00.000Z\tevt_a\tcol1',
       'STUCK MALFORMED',
@@ -310,7 +310,7 @@ describe('reconcileFallbackDumps — phase 1787 sync failure delete gate', () =>
   });
 
   it('origin sync 失败 → 阻止 dump 删除 + 该 origin 行重写回 dump + typed failed{stage:sync} 报告', async () => {
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const dumpPath = `${dumpDir}/chestnut-audit-fallback-111-222.tsv`;
     await nodeFsPromises.writeFile(dumpPath, '/ok/a.tsv\tevt_a\tcol\n/bad/b.tsv\tevt_b\tcol\n');
     const syncErr = new Error('EIO fsync');
@@ -345,7 +345,7 @@ describe('reconcileFallbackDumps — phase 1787 sync failure delete gate', () =>
   });
 
   it('全部 origin durable → dump 删除 + typed deleted 报告', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const dumpPath = `${dumpDir}/chestnut-audit-fallback-333-444.tsv`;
     await nodeFsPromises.writeFile(dumpPath, '/ok/a.tsv\tevt_a\tcol\n');
     const mockFs = {

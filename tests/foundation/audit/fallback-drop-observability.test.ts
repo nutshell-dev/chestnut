@@ -71,7 +71,7 @@ describe('audit fallback FIFO drop observability (phase 1380)', () => {
   });
 
   it('drop counter accumulates across overflow events (total never resets)', () => {
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
 
     const writer = new AuditWriter(makeFailingFs(), '/test/audit.tsv');
     // fill buffer + overflow 5
@@ -89,7 +89,7 @@ describe('audit fallback FIFO drop observability (phase 1380)', () => {
   });
 
   it('dump file frontmatter contains drop_count_since_last_dump + total + first/last ts', () => {
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
 
     const writer = new AuditWriter(makeFailingFs(), '/test/audit.tsv');
     for (let i = 0; i < FALLBACK_BUFFER_CAP + 5; i++) {
@@ -150,7 +150,7 @@ describe('audit fallback FIFO drop observability (phase 1380)', () => {
   });
 
   it('dropCountSinceLastDump resets after successful dump, total never resets', () => {
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
 
     const writer = new AuditWriter(makeFailingFs(), '/test/audit.tsv');
     // first overflow 5

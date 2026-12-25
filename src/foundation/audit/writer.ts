@@ -27,9 +27,12 @@
  * （依赖 AuditLog 的其他 L2 模块不得效仿）。
  */
 
-import { systemClock, type TimerHandle } from '../clock/index.js';
+import {
+ systemClock, type TimerHandle } from '../clock/index.js';
 import { newShortUuid } from  '../node-utils/index.js';
-import { getCurrentProcessId, subscribeHostProcessExit } from '../process-exec/index.js';
+import { getCurrentProcessId, subscribeHostProcessExit,
+  writeHostStderr,
+} from '../process-exec/index.js';
 import { formatErr } from "../node-utils/index.js";
 import type {
   AuditDisposeOutcome,
@@ -111,17 +114,13 @@ function retryRetainedDump(): FallbackDumpResult | null {
       const lost = retainedDump;
       retainedDump = null;
       pendingFallback.unshift(...lost.entries);
-      console.error(
-        `[AUDIT CRITICAL] fallback dump file vanished before durability confirm: path=${lost.path} entries=${lost.entries.length} — entries restored to buffer for re-dump`,
-      );
+      writeHostStderr(`[AUDIT CRITICAL] fallback dump file vanished before durability confirm: path=${lost.path} entries=${lost.entries.length} — entries restored to buffer for re-dump\n`);
       return null;
     }
     retainedDump.attempts++;
     if (retainedDump.attempts >= FALLBACK_FSYNC_MAX_ATTEMPTS) {
       retainedDump.state = 'failed_retained';
-      console.error(
-        `[AUDIT CRITICAL] fallback fsync retries exhausted: path=${retainedDump.path} entries=${retainedDump.entries.length} reason=${formatErr(retryErr)} — durability unconfirmed; batch retained in memory + file remains for next-boot reconcile`,
-      );
+      writeHostStderr(`[AUDIT CRITICAL] fallback fsync retries exhausted: path=${retainedDump.path} entries=${retainedDump.entries.length} reason=${formatErr(retryErr)} — durability unconfirmed; batch retained in memory + file remains for next-boot reconcile\n`);
       // failed_retained: 不再自动 schedule（防重试风暴）；新 push / exit / dispose 时机会性重试
       return { kind: 'failed_retained', error: retryErr, entries: retainedDump.entries.length };
     }
@@ -137,9 +136,7 @@ function retryRetainedDump(): FallbackDumpResult | null {
     firstDropTs = null;
     lastDropTs = null;
   }
-  console.error(
-    `[AUDIT WARNING] fallback fsync recovered: path=${recovered.path} entries=${recovered.entries.length} attempts=${recovered.attempts}`,
-  );
+  writeHostStderr(`[AUDIT WARNING] fallback fsync recovered: path=${recovered.path} entries=${recovered.entries.length} attempts=${recovered.attempts}\n`);
   return null;
 }
 
@@ -153,9 +150,7 @@ function pushFallback(line: string, origin: string): void {
     lastDropTs = now;
     if (!overflowMetaEmitted) {
       overflowMetaEmitted = true;
-      console.error(
-        `[AUDIT CRITICAL] fallback buffer overflow (cap=${FALLBACK_BUFFER_CAP}), oldest entries dropped — drop counts accumulating to next fallback dump frontmatter`,
-      );
+      writeHostStderr(`[AUDIT CRITICAL] fallback buffer overflow (cap=${FALLBACK_BUFFER_CAP}), oldest entries dropped — drop counts accumulating to next fallback dump frontmatter\n`);
     }
   }
   pendingFallback.push({ origin, line });
@@ -204,9 +199,7 @@ function dumpFallback(): FallbackDumpResult | null {
     pendingFallback.unshift(...batch);
     // drop counter 不动（dropCountSinceLastDump 维持、下次 dump 重试 frontmatter）
     const reason = formatErr(err);
-    console.error(
-      `[AUDIT CRITICAL] fallback dump failed: reason=${reason} pending=${pendingFallback.length}`,
-    );
+    writeHostStderr(`[AUDIT CRITICAL] fallback dump failed: reason=${reason} pending=${pendingFallback.length}\n`);
     // phase 367: 失败重试：重新 schedule timer
     if (pendingFallback.length > 0) ensurePeriodicFlush();
     return { kind: 'failed_retained', error: err, entries: batch.length };
@@ -226,9 +219,7 @@ function dumpFallback(): FallbackDumpResult | null {
       dropsRecorded,
       state: 'pending_retry',
     };
-    console.error(
-      `[AUDIT WARNING] fallback fsync failed: path=${fallbackPath} reason=${reason} — batch retained (pending_retry), no re-dump`,
-    );
+    writeHostStderr(`[AUDIT WARNING] fallback fsync failed: path=${fallbackPath} reason=${reason} — batch retained (pending_retry), no re-dump\n`);
     ensurePeriodicFlush();
     return { kind: 'pending_retry', path: fallbackPath, error: syncErr, entries: batch.length };
   }
@@ -317,9 +308,7 @@ export type AuditFailureReporter = (failure: {
 
 /** 默认 reporter：同步 console 边界（不递归 audit）。 */
 const consoleFailureReporter: AuditFailureReporter = (failure) => {
-  console.error(
-    `[AUDIT WARNING] audit fallback drop event write failed: kind=${failure.kind} entries=${failure.entries} reason=${formatErr(failure.error)}`,
-  );
+  writeHostStderr(`[AUDIT WARNING] audit fallback drop event write failed: kind=${failure.kind} entries=${failure.entries} reason=${formatErr(failure.error)}\n`);
 };
 
 /** 调 reporter 并兜底其自身失败（最后一道 console 边界，保留原 failure）。 */
@@ -330,9 +319,7 @@ function reportAuditFailure(
   try {
     reporter(failure);
   } catch (reporterErr) {
-    console.error(
-      `[AUDIT WARNING] audit failure reporter threw: reason=${formatErr(reporterErr)} — original failure: kind=${failure.kind} entries=${failure.entries} reason=${formatErr(failure.error)}`,
-    );
+    writeHostStderr(`[AUDIT WARNING] audit failure reporter threw: reason=${formatErr(reporterErr)} — original failure: kind=${failure.kind} entries=${failure.entries} reason=${formatErr(failure.error)}\n`);
   }
 }
 
@@ -350,7 +337,7 @@ export async function reconcileFallbackDumps(
   try {
     names = listHostTempEntriesSync();
   } catch (listErr) {
-    console.error(`[AUDIT WARNING] reconcile fallback list failed: tmp=${tmp} reason=${formatErr(listErr)}`);
+    writeHostStderr(`[AUDIT WARNING] reconcile fallback list failed: tmp=${tmp} reason=${formatErr(listErr)}\n`);
     return { ok: false, dumps, ...result };
   }
   for (const name of names) {
@@ -410,7 +397,7 @@ export async function reconcileFallbackDumps(
             // lines 重写回 dump 保留下轮证据（若原 append 实际耐久，下轮回放会产生重复行：
             // 取「宁重复不丢失」与 phase 1115 Step B 同一边界权衡，禁止删除唯一未确认证据）。
             const reason = formatErr(syncErr);
-            console.error(`[AUDIT WARNING] reconcile fallback fsync failed: origin=${origin} reason=${reason}`);
+            writeHostStderr(`[AUDIT WARNING] reconcile fallback fsync failed: origin=${origin} reason=${reason}\n`);
             originResults.push({ kind: 'failed', origin, stage: 'sync', error: syncErr });
             failedOrigins.set(origin, lines);
           }
@@ -437,7 +424,7 @@ export async function reconcileFallbackDumps(
           // 文件被删；console.error 留痕、不依赖 audit 防递归 (我们正在 reconcile audit 自身)。
           failedOrigins.set(origin, lines);
           originResults.push({ kind: 'failed', origin, stage: 'append', error: perOriginErr });
-          console.error(`[AUDIT WARNING] reconcile fallback per-origin write failed: origin=${origin} reason=${formatErr(perOriginErr)}`);
+          writeHostStderr(`[AUDIT WARNING] reconcile fallback per-origin write failed: origin=${origin} reason=${formatErr(perOriginErr)}\n`);
         }
       }
       // phase 1115 Step B + phase 1787: 全部 origin durable（append/sync 均确认）才删 dump；
@@ -450,9 +437,7 @@ export async function reconcileFallbackDumps(
         result.retained += 1;
         result.malformed.push(...malformedLines);
         if (malformedLines.length > 0) {
-          console.error(
-            `[AUDIT WARNING] reconcile fallback malformed lines retained: dump=${dumpPath} count=${malformedLines.length} lines=${malformedLines.map(m => `#${m.lineNo}`).join(',')} — dump kept (not deleted) as final evidence`,
-          );
+          writeHostStderr(`[AUDIT WARNING] reconcile fallback malformed lines retained: dump=${dumpPath} count=${malformedLines.length} lines=${malformedLines.map(m => `#${m.lineNo}`).join(',')} — dump kept (not deleted) as final evidence\n`);
         }
         try {
           const body = [...failedOrigins]
@@ -461,17 +446,17 @@ export async function reconcileFallbackDumps(
             + malformedLines.map(m => `${m.raw}\n`).join('');
           await replaceHostTempFile(name, (frontmatterRaw ?? '') + body);
         } catch (rewriteErr) {
-          console.error(`[AUDIT WARNING] reconcile fallback dump rewrite failed: dumpPath=${dumpPath} reason=${formatErr(rewriteErr)}`);
+          writeHostStderr(`[AUDIT WARNING] reconcile fallback dump rewrite failed: dumpPath=${dumpPath} reason=${formatErr(rewriteErr)}\n`);
           // 重写失败 → 原 dump 保留全量、下轮重试（best-effort 边界）
         }
-        console.error(`[AUDIT WARNING] reconcile fallback dump kept for retry: dumpPath=${dumpPath} failed_origins=${failedOrigins.size}`);
+        writeHostStderr(`[AUDIT WARNING] reconcile fallback dump kept for retry: dumpPath=${dumpPath} failed_origins=${failedOrigins.size}\n`);
         dumps.push({ path: dumpPath, deleted: false, origins: originResults });
       }
     } catch (dumpErr) {
       // phase 426 Step A (review medium silent-catch): outer dump 解析失败 (corrupt /
       // PermissionError on read)；console.error 留痕、下轮 reconcile 重试。
       result.retained += 1;
-      console.error(`[AUDIT WARNING] reconcile fallback dump skipped: dumpPath=${dumpPath} reason=${formatErr(dumpErr)}`);
+      writeHostStderr(`[AUDIT WARNING] reconcile fallback dump skipped: dumpPath=${dumpPath} reason=${formatErr(dumpErr)}\n`);
       dumps.push({ path: dumpPath, deleted: false, origins: [], error: dumpErr });
     }
   }
@@ -542,7 +527,7 @@ export class AuditWriter implements AuditLog {
         // row 已在主文件 page-cache 可见，绝不重复 append / 进 fallback
         // （reconcile 回放会致双份）；durability 恢复责任 owner 内聚。
         const reason = formatErr(syncErr);
-        console.error(`[AUDIT WARNING] sync failed: type=${type} path=${this.filePath} reason=${reason}`);
+        writeHostStderr(`[AUDIT WARNING] sync failed: type=${type} path=${this.filePath} reason=${reason}\n`);
         return { kind: 'committed_platform_limited', path: this.filePath, row: line, error: syncErr };
       }
       if (retentionFailures.length > 0) {
@@ -557,7 +542,7 @@ export class AuditWriter implements AuditLog {
       return { kind: 'durable' };
     } catch (err) {
       const reason = formatErr(err);
-      console.error(`[AUDIT CRITICAL] write failed: type=${type} path=${this.filePath} reason=${reason}`);
+      writeHostStderr(`[AUDIT CRITICAL] write failed: type=${type} path=${this.filePath} reason=${reason}\n`);
       pushFallback(line, this.filePath);
       // phase 1765: append 失败亦结构化交付（row 进 fallback 池、保留证据）
       return { kind: 'pending_fallback', path: this.filePath, row: line, error: err };
@@ -596,7 +581,7 @@ export class AuditWriter implements AuditLog {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (!(err instanceof FileNotFoundError) && code !== 'ENOENT') {
         const reason = formatErr(err);
-        console.error(`[AUDIT CRITICAL] rotation check failed: path=${this.filePath} reason=${reason}`);
+        writeHostStderr(`[AUDIT CRITICAL] rotation check failed: path=${this.filePath} reason=${reason}\n`);
         failures.push({ stage: 'size_rotation', path: this.filePath, error: err });
       }
     }
@@ -633,7 +618,7 @@ export class AuditWriter implements AuditLog {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (!(err instanceof FileNotFoundError) && code !== 'ENOENT') {
         const reason = formatErr(err);
-        console.error(`[AUDIT CRITICAL] daily rotation check failed: path=${this.filePath} reason=${reason}`);
+        writeHostStderr(`[AUDIT CRITICAL] daily rotation check failed: path=${this.filePath} reason=${reason}\n`);
         failures.push({ stage: 'daily_rotation', path: this.filePath, error: err });
       }
     }
@@ -644,7 +629,7 @@ export class AuditWriter implements AuditLog {
    * 禁递归写 audit.tsv；与 phase 1788 AuditFailureReporter 同一边界决策）。
    */
   private reportRotationProbeFailure(probe: Extract<RotationProbe<unknown>, { kind: 'failed' }>): void {
-    console.error(`[AUDIT CRITICAL] daily rotation probe failed: stage=${probe.stage} path=${probe.path} reason=${probe.error}`);
+    writeHostStderr(`[AUDIT CRITICAL] daily rotation probe failed: stage=${probe.stage} path=${probe.path} reason=${probe.error}\n`);
   }
 
   /**
@@ -699,9 +684,9 @@ export class AuditWriter implements AuditLog {
     const deleteArchive = (entry: import('../fs/index.js').FileEntry, reason: string): void => {
       try {
         this.fs.deleteSync(hostPath.join(dir, entry.name));
-        console.error(`[AUDIT WARNING] archive pruned: path=${entry.name} reason=${reason}`);
+        writeHostStderr(`[AUDIT WARNING] archive pruned: path=${entry.name} reason=${reason}\n`);
       } catch (delErr) {
-        console.error(`[AUDIT WARNING] prune archive failed: path=${entry.name} reason=${formatErr(delErr)}`);
+        writeHostStderr(`[AUDIT WARNING] prune archive failed: path=${entry.name} reason=${formatErr(delErr)}\n`);
         failures.push({ stage: 'archive_delete', path: hostPath.join(dir, entry.name), error: delErr });
         retained.push(entry);
       }

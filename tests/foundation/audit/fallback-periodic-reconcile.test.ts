@@ -92,7 +92,7 @@ describe('fallback periodic flush and reconcile', () => {
 
   it('periodic flush dumps and clears buffer after 5s', () => {
     vi.useFakeTimers();
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
 
     const writer = new AuditWriter(makeFailingFs(), '/test/audit.tsv');
     writer.write('evt1', 'col1');
@@ -121,7 +121,7 @@ describe('fallback periodic flush and reconcile', () => {
 
   it('dump-clear atomic — write fail restores entries via unshift', () => {
     vi.useFakeTimers();
-    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const consoleErrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     vi.mocked(nodeFs.writeFileSync).mockImplementation(() => {
       throw new Error('ENOSPC');
     });

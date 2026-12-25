@@ -13,6 +13,7 @@ import { formatErr } from "../../foundation/node-utils/index.js";
 import type { ToolResult } from '../../foundation/tool-protocol/index.js';
 
 import type { StepExecutorEventSink } from './audit-sink.js';
+import { writeHostStderr } from '../../foundation/process-exec/index.js';
 
 
 /**
@@ -31,7 +32,7 @@ export function writeAuditGuarded(
     sink.write(event, ...details);
   } catch (auditErr) {
     // 最后手段留证：审计通道自身失败，绝不能替代/遮蔽正在记录的原失败
-    process.stderr.write(`[step-executor] audit write failed: ${event}: ${formatErr(auditErr)}\n`);
+    writeHostStderr(`[step-executor] audit write failed: ${event}: ${formatErr(auditErr)}\n`);
   }
 }
 
@@ -58,9 +59,8 @@ export function safeCallback(
     try {
       callbacks?.onSafeCallbackError?.(label, err);
     } catch (reportErr) {
-      console.error( // console: 零递归 callback failure 边界——reporter 自身失败不能再走 audit/reporter（防递归），与 audit writer CRITICAL console 边界同决策
-        `[STEP-EXECUTOR CALLBACK-REPORT-FAILED] label=${label} first=${formatErr(err)} report=${formatErr(reportErr)}`,
-      );
+      // console: 零递归 callback failure 边界——reporter 自身失败不能再走 audit/reporter（防递归），与 audit writer CRITICAL console 边界同决策
+      writeHostStderr(`[STEP-EXECUTOR CALLBACK-REPORT-FAILED] label=${label} first=${formatErr(err)} report=${formatErr(reportErr)}\n`);
     }
     // SE-D4 语义保持：留证失败不得逃逸/改变原失败——实现契约要求 sink 不抛
     eventSink?.callbackFailed({ label, error: formatErr(err) });

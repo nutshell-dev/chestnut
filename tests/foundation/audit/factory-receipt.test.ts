@@ -78,7 +78,7 @@ describe('audit factory persistence receipts (Phase 2257 Step I)', () => {
     const appendError = new Error('append EIO');
     const append = vi.spyOn(fs, 'appendSync').mockImplementation(() => { throw appendError; });
     const sync = vi.spyOn(fs, 'syncSync');
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const audit = systemAudit();
 
     const outcome = audit.write('factory_append_failure', 'value=4');
@@ -97,7 +97,7 @@ describe('audit factory persistence receipts (Phase 2257 Step I)', () => {
     const syncError = new Error('sync EIO');
     const append = vi.spyOn(fs, 'appendSync');
     const sync = vi.spyOn(fs, 'syncSync').mockImplementation(() => { throw syncError; });
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const audit = systemAudit();
 
     const outcome = audit.write('factory_sync_failure', 'value=5');
@@ -119,7 +119,7 @@ describe('audit factory persistence receipts (Phase 2257 Step I)', () => {
     const append = vi.spyOn(fs, 'appendSync');
     const sync = vi.spyOn(fs, 'syncSync');
     vi.spyOn(fs, 'moveSync').mockImplementation(() => { throw retentionError; });
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const audit = systemAudit({ maxSizeMb: 0.000001 });
 
     const outcome = audit.write('factory_retention_failure', 'value=6');

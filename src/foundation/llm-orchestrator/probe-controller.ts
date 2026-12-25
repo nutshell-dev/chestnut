@@ -22,6 +22,7 @@ import type {
   ProbeTargetReason,
 } from './types.js';
 import { computeDynamicCallTimeoutMs } from './utils.js';
+import { writeHostStderr } from '../process-exec/index.js';
 
 export interface ProbeRecoveryLedger extends Pick<
   RecoveryLedger,
@@ -118,7 +119,7 @@ export class LLMProbeController {
         if (current.kind === 'ready') {
           for (const listener of this.readyListeners) {
             try { listener(); } catch (error) {
-              console.error('LLM ready listener failed', error); // console: listener 异常须 fail-soft 且保持可观察
+              writeHostStderr(`LLM ready listener failed: ${formatErr(error)}\n`); // console: listener 异常须 fail-soft 且保持可观察
             }
           }
           this.scheduleAutonomousProbe(this.nextAutonomousProbeAt());
