@@ -12,6 +12,7 @@
 import type { AuditLog } from '../../foundation/audit/index.js';
 import type { ExecContext } from '../../foundation/tools/index.js';
 import { AGENT_EXECUTOR_AUDIT_EVENTS, type AgentExecutorEventSink } from '../agent-executor/index.js';
+import { utf8ByteLength } from '../../foundation/node-utils/index.js';
 
 export function createAgentExecutorAuditSink(deps: {
   auditWriter: AuditLog;
@@ -41,7 +42,7 @@ export function createAgentExecutorAuditSink(deps: {
         `contract_id=${currentContractId ?? ''}`,
         `trace_id=${String(execContext.trace_id ?? '')}`,
         `status=${e.success ? 'ok' : 'err'}`,
-        `content_size=${Buffer.byteLength(content, 'utf-8')}`,
+        `content_size=${utf8ByteLength(content)}`,
         `summary=${auditWriter.summary(content)}`,
       );
     },

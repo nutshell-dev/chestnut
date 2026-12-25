@@ -2,7 +2,7 @@
  * StreamWriter - 追加写 stream.jsonl
  */
 import type { FileSystem } from '../fs/index.js';
-import { formatErr } from "../node-utils/index.js";
+import { formatErr, utf8ByteLength } from "../node-utils/index.js";
 import {
   STREAM_FILE,
   STREAM_EVENT_NAMES,
@@ -55,8 +55,8 @@ export class StreamWriter implements StreamLog {
             this.audit.write(
               STREAM_AUDIT_EVENTS.TRUNCATION_REPAIRED,
               `path=${STREAM_FILE}`,
-              `retained_bytes=${Buffer.byteLength(retained, 'utf-8')}`,
-              `dropped_bytes=${Buffer.byteLength(dropped, 'utf-8')}`,
+              `retained_bytes=${utf8ByteLength(retained)}`,
+              `dropped_bytes=${utf8ByteLength(dropped)}`,
               `dropped_preview=${this.audit.preview(dropped)}`,
             );
           }

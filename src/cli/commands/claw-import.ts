@@ -11,7 +11,7 @@ import * as path from 'path';
 import { assertPublishedClaw } from './claw-target.js';
 import { CLAWSPACE_DIR } from '../../foundation/claw-identity/index.js';
 import { CliError } from '../errors.js';
-import { formatErr } from '../../foundation/node-utils/index.js';
+import { formatErr, utf8ByteLength } from '../../foundation/node-utils/index.js';
 import { newShortUuid, sha256Hex } from '../../foundation/node-utils/index.js';
 import { isFileNotFound, type FileSystem, type StatInfo } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
@@ -579,7 +579,7 @@ export async function importCommand(
       throw err;
     }
     stats.files = 1;
-    stats.bytes = Buffer.byteLength(content, 'utf-8');
+    stats.bytes = utf8ByteLength(content);
     const sizeStr = stats.bytes >= 1024
       ? `${(stats.bytes / 1024).toFixed(1)} KB`
       : `${stats.bytes} B`;

@@ -5,7 +5,7 @@
  */
 
 import * as path from 'path';
-import { formatErr, newUuid } from "../node-utils/index.js";
+import { formatErr, newUuid, utf8ByteLength } from "../node-utils/index.js";
 import type { FileSystem } from '../fs/index.js';
 import type { OutboxMessage } from '../messaging/types.js';
 import type { MessagingAuditSink } from './audit-sink.js';
@@ -80,7 +80,7 @@ export class OutboxWriter {
 
       // phase 935: wire size limit covers the encoded payload (body + metadata)
       const content = encodeOutbox(message);
-      const wireSize = Buffer.byteLength(content, 'utf-8');
+      const wireSize = utf8ByteLength(content);
       const maxBytes = this.limits.bodyMaxBytes;
       if (wireSize > maxBytes) {
         emitOutboxBodyOversize(this.audit, {
@@ -88,7 +88,7 @@ export class OutboxWriter {
           to: options.to,
           id: message.id,
           type: options.type,
-          bodySize: Buffer.byteLength(options.content, 'utf-8'),
+          bodySize: utf8ByteLength(options.content),
           wireSize,
           cap: maxBytes,
         });

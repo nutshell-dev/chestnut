@@ -6,4 +6,10 @@ export {
   InvalidUnicodeStringError,
   assertWellFormedUnicode,
   truncateUtf8Prefix,
+  utf8ByteLength,
+  truncateUtf8Suffix,
+  decodeUtf8Bytes,
+  decodeHexUtf8,
 } from './utf8.js';
+export { createUtf8StreamDecoder } from './stream-decoder.js';
+export type { Utf8StreamDecoder } from './stream-decoder.js';

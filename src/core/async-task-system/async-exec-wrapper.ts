@@ -13,7 +13,7 @@ import type { FileSystem } from '../../foundation/fs/index.js';
 import type { ExecHandle, ExecutionGroupTarget, ExecutionIdentity, ExecutionTerminationFact, ExecutionTerminationOutcome } from '../../foundation/process-exec/index.js';
 import { captureExecutionTarget, ProcessExecError, resolveHostCommand } from '../../foundation/process-exec/index.js';
 import type { ExecWithHandleArgs, AsyncMigrationPolicy } from '../../foundation/command-tool/index.js';
-import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
+import { formatErr, newUuid, decodeUtf8Bytes } from '../../foundation/node-utils/index.js';
 import { EXEC_MAX_OUTPUT, EXEC_TOOL_NAME } from '../../foundation/command-tool/index.js';
 import { processExecErrorToToolResult } from '../../foundation/command-tool/index.js';
 import { formatExecOutputToolResult } from '../../foundation/command-tool/index.js';
@@ -346,9 +346,9 @@ export function createAsyncExecWrapper(
           });
         } catch { /* an output EventEmitter callback must never rethrow, including audit failures */ }
       };
-      const appendOutput = (chunk: Buffer | string): void => {
+      const appendOutput = (chunk: Uint8Array | string): void => {
         try {
-          fs.appendSync(resultPath, chunk.toString());
+          fs.appendSync(resultPath, typeof chunk === 'string' ? chunk : decodeUtf8Bytes(chunk));
         } catch (err) {
           if (outputPersistenceError === undefined) {
             outputPersistenceError = err;

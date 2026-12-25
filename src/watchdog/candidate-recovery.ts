@@ -9,7 +9,7 @@
  */
 import type { FileSystem } from '../foundation/fs/index.js';
 import { isFileNotFound } from '../foundation/fs/index.js';
-import { formatErr, newUuid, sha256Hex } from '../foundation/node-utils/index.js';
+import { formatErr, newUuid, sha256Hex, utf8ByteLength } from '../foundation/node-utils/index.js';
 import { WATCHDOG_AUDIT_EVENTS } from './audit-events.js';
 import { WATCHDOG_PATHS } from './layout.js';
 import { getAuditWriter } from './watchdog-context.js';
@@ -270,7 +270,7 @@ function boundedSuccessorId(predecessor: Predecessor): string {
 
 function legacySuccessorId(predecessor: Predecessor): string | undefined {
   const candidate = `recovery-after-${predecessor.id}`;
-  return Buffer.byteLength(candidate, 'utf8') <= 255 ? candidate : undefined;
+  return utf8ByteLength(candidate) <= 255 ? candidate : undefined;
 }
 
 interface WindowSelection {
@@ -468,7 +468,7 @@ function rejected(
 
 function newAttemptId(windowId: string, slot: number): string {
   const legacy = `${windowId}-candidate-${slot}`;
-  if (Buffer.byteLength(legacy, 'utf8') <= 96) return legacy;
+  if (utf8ByteLength(legacy) <= 96) return legacy;
   return `ca2-${sha256Hex(JSON.stringify([windowId, slot]))}`;
 }
 

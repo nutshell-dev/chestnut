@@ -15,12 +15,11 @@
  */
 
 import type { FileSystem } from '../fs/index.js';
-import { formatErr } from "../node-utils/index.js";
+import { formatErr, createUtf8StreamDecoder } from "../node-utils/index.js";
 import type { StreamEvent } from './types.js';
 import type { AuditLog } from '../audit/index.js';
 import { createWatcher, type Watcher, type WatcherFactory } from '../file-watcher/index.js';
 import { STREAM_AUDIT_EVENTS } from './audit-events.js';
-import { StringDecoder } from 'node:string_decoder';
 
 /**
  * 连续 parse_failed 达到此值触发 STREAM_READER_CORRUPT（trigger=consecutive_fail）.
@@ -114,12 +113,12 @@ export function createStreamReader(
   let watcher: Watcher | null = null;
   let offset = 0;
   let pending = '';
-  let decoder = new StringDecoder('utf-8');
+  let decoder = createUtf8StreamDecoder();
 
   const resetReadState = (): void => {
     offset = 0;
     pending = '';
-    decoder = new StringDecoder('utf-8');
+    decoder = createUtf8StreamDecoder();
   };
 
   let started = false;

@@ -63,3 +63,27 @@ export function truncateUtf8Prefix(input: string, maxBytes: number): string {
   }
   return input.slice(0, endCodeUnit);
 }
+
+export function utf8ByteLength(input: string): number {
+  return Buffer.byteLength(input, 'utf8');
+}
+
+export function truncateUtf8Suffix(input: string, maxBytes: number): string {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new RangeError('maxBytes must be a non-negative safe integer');
+  }
+  if (maxBytes === 0 || input.length === 0) return '';
+  const bytes = Buffer.from(input, 'utf8');
+  if (bytes.length <= maxBytes) return input;
+  let start = bytes.length - maxBytes;
+  while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start++;
+  return bytes.subarray(start).toString('utf8');
+}
+
+export function decodeUtf8Bytes(bytes: Uint8Array): string {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8');
+}
+
+export function decodeHexUtf8(hex: string): string {
+  return Buffer.from(hex, 'hex').toString('utf8');
+}

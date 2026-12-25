@@ -1,4 +1,5 @@
 import type { FileSystem } from '../fs/index.js';
+import { utf8ByteLength } from '../node-utils/index.js';
 
 /**
  * Default scan window 字节数 - turn-start 位置 backward 搜寻预算.
@@ -38,13 +39,13 @@ export function findRecentTurnStartOffset(
   // 字节偏移。直接相加在含非 ASCII（CJK）时偏 → StreamReader resume off codepoint
   // → parse_fail loop escalate corrupt detection。改用 Buffer.byteLength 把
   // 前缀字符串重编码为 utf-8 字节数，再加 readStart。
-  const lineStartByteOffsetInBuf = Buffer.byteLength(text.slice(0, lineStartInBuf), 'utf-8');
+  const lineStartByteOffsetInBuf = utf8ByteLength(text.slice(0, lineStartInBuf));
   const fileOffset = readStart + lineStartByteOffsetInBuf;
   if (readStart > 0 && lineStartInBuf === 0) {
     const nextNl = text.indexOf('\n');
     if (nextNl === -1) return size;
     // 同上：nextNl + 1 也是 UTF-16 index，需 byteLength。
-    const nextNlByteOffsetInBuf = Buffer.byteLength(text.slice(0, nextNl + 1), 'utf-8');
+    const nextNlByteOffsetInBuf = utf8ByteLength(text.slice(0, nextNl + 1));
     return readStart + nextNlByteOffsetInBuf;
   }
   return fileOffset;

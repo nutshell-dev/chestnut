@@ -15,7 +15,7 @@
 import type { AuditLog } from '../../foundation/audit/index.js';
 import type { TraceId } from '../../foundation/audit/index.js';
 import { clipMessage, clipSummary } from '../../foundation/audit/index.js';
-import { formatErr } from '../../foundation/node-utils/index.js';
+import { formatErr, utf8ByteLength } from '../../foundation/node-utils/index.js';
 import { SUBAGENT_AUDIT_EVENTS, REACT_LOOP_AUDIT_EVENTS } from './audit-events.js';
 
 type PartialAssistantDiscardCause = 'all_providers_failed' | 'idle_timeout' | 'unknown';
@@ -159,7 +159,7 @@ export function createSubAgentLifecycleSink(opts: SubAgentLifecycleSinkOptions):
       `contract_id=${opts.currentContractId ?? ''}`,
       `trace_id=${opts.traceId ?? ''}`,
       `status=${e.success ? 'ok' : 'err'}`,
-      `content_size=${Buffer.byteLength(e.content, 'utf-8')}`,
+      `content_size=${utf8ByteLength(e.content)}`,
       // clipSummary ≡ AuditLog.summary（同源截断常量）
       `summary=${clipSummary(e.content)}`,
     ),

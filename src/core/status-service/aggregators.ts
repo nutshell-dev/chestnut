@@ -12,7 +12,7 @@
 
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
-import { formatErr } from "../../foundation/node-utils/index.js";
+import { formatErr, utf8ByteLength } from "../../foundation/node-utils/index.js";
 import type { ContractSystem } from '../contract/index.js';
 // phase 1758: task 状态经 AsyncTaskSystem 最小只读 capability 读取、
 // StatusService 不再导入 queue path 常量 / 直接 list 队列目录（owner bypass 修复）
@@ -91,7 +91,7 @@ export async function computeStorageView(fs: FileSystem): Promise<StorageView> {
   try {
     if (await fs.exists(CLAW_MEMORY_FILE)) {
       const content = await fs.read(CLAW_MEMORY_FILE);
-      memoryMd = { type: 'size', bytes: Buffer.byteLength(content, 'utf8') };
+      memoryMd = { type: 'size', bytes: utf8ByteLength(content) };
     } else {
       memoryMd = { type: 'not-found' };
     }

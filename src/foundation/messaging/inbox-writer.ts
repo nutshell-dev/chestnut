@@ -6,7 +6,7 @@
  */
 
 import * as path from 'path';
-import { formatErr, newUuid } from "../node-utils/index.js";
+import { formatErr, newUuid, utf8ByteLength } from "../node-utils/index.js";
 import type { FileSystem } from '../fs/index.js';
 import type { InboxMessage } from '../messaging/types.js';
 import { encodeInbox, parseFrontmatter } from './codec-inbox.js';
@@ -104,7 +104,7 @@ export class InboxWriter {
 
       // phase 933: wire size limit covers the encoded payload (body + metadata + extraFields)
       const encoded = encodeInbox(msg, extraFields);
-      const wireSize = Buffer.byteLength(encoded, 'utf-8');
+      const wireSize = utf8ByteLength(encoded);
       const maxBytes = this.limits.bodyMaxBytes;
       if (wireSize > maxBytes) {
         emitInboxBodyOversize(this.audit, {
@@ -112,7 +112,7 @@ export class InboxWriter {
           to: msg.to,
           id: msg.id,
           type: msg.type,
-          bodySize: Buffer.byteLength(msg.content, 'utf-8'),
+          bodySize: utf8ByteLength(msg.content),
           wireSize,
           cap: maxBytes,
         });
@@ -236,7 +236,7 @@ export class InboxWriter {
 
       // phase 933: wire size limit covers the encoded payload (body + metadata + extraFields)
       const encoded = encodeInbox(message, opts.extraFields);
-      const wireSize = Buffer.byteLength(encoded, 'utf-8');
+      const wireSize = utf8ByteLength(encoded);
       const maxBytes = this.limits.bodyMaxBytes;
       if (wireSize > maxBytes) {
         emitInboxBodyOversize(this.audit, {
@@ -244,7 +244,7 @@ export class InboxWriter {
           to: opts.to,
           id: message.id,
           type: opts.type,
-          bodySize: Buffer.byteLength(opts.body, 'utf-8'),
+          bodySize: utf8ByteLength(opts.body),
           wireSize,
           cap: maxBytes,
         });

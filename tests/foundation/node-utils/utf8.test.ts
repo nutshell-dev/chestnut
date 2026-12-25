@@ -3,7 +3,12 @@ import {
   InvalidUnicodeStringError,
   assertWellFormedUnicode,
   truncateUtf8Prefix,
+  utf8ByteLength,
+  truncateUtf8Suffix,
+  decodeUtf8Bytes,
+  decodeHexUtf8,
 } from '../../../src/foundation/node-utils/utf8.js';
+import { createUtf8StreamDecoder } from '../../../src/foundation/node-utils/stream-decoder.js';
 
 describe('assertWellFormedUnicode', () => {
   it('accepts empty string', () => {
@@ -116,5 +121,79 @@ describe('truncateUtf8Prefix', () => {
       const result = truncateUtf8Prefix(input, budget);
       expect(Buffer.byteLength(result, 'utf8')).toBeLessThanOrEqual(budget);
     }
+  });
+});
+
+describe('utf8ByteLength', () => {
+  it('measures ASCII, CJK, emoji and empty string', () => {
+    expect(utf8ByteLength('hello')).toBe(5);
+    expect(utf8ByteLength('中文')).toBe(6);
+    expect(utf8ByteLength('😀')).toBe(4);
+    expect(utf8ByteLength('')).toBe(0);
+  });
+});
+
+describe('truncateUtf8Suffix', () => {
+  it('returns empty for empty string or zero budget', () => {
+    expect(truncateUtf8Suffix('', 10)).toBe('');
+    expect(truncateUtf8Suffix('中文', 0)).toBe('');
+  });
+
+  it('returns original input when byte length fits budget', () => {
+    expect(truncateUtf8Suffix('中文😀', 10)).toBe('中文😀');
+    expect(truncateUtf8Suffix('hello', 5)).toBe('hello');
+  });
+
+  it('skips continuation bytes and keeps whole trailing code points', () => {
+    const input = 'abc中文😀';
+    for (let budget = 1; budget <= utf8ByteLength(input); budget++) {
+      const result = truncateUtf8Suffix(input, budget);
+      expect(result).not.toContain('\uFFFD');
+      expect(utf8ByteLength(result)).toBeLessThanOrEqual(budget);
+      expect(input.endsWith(result)).toBe(true);
+    }
+    expect(truncateUtf8Suffix('中', 2)).toBe('');
+    expect(truncateUtf8Suffix('a😀', 3)).toBe('');
+  });
+
+  it('rejects negative, non-integer and unsafe maxBytes', () => {
+    expect(() => truncateUtf8Suffix('abc', -1)).toThrow(RangeError);
+    expect(() => truncateUtf8Suffix('abc', 1.5)).toThrow(RangeError);
+    expect(() => truncateUtf8Suffix('abc', Number.MAX_SAFE_INTEGER + 1)).toThrow(RangeError);
+  });
+});
+
+describe('decodeUtf8Bytes', () => {
+  it('decodes full arrays and subarray views with byteOffset/byteLength', () => {
+    const text = '中文😀tail';
+    const full = Buffer.from(text, 'utf8');
+    expect(decodeUtf8Bytes(full)).toBe(text);
+    const padded = Buffer.concat([Buffer.from('xxxx'), full, Buffer.from('yyyy')]);
+    const view = new Uint8Array(padded.buffer, padded.byteOffset + 4, full.byteLength);
+    expect(decodeUtf8Bytes(view.subarray(0))).toBe(text);
+    const mid = Buffer.from('中文😀', 'utf8').subarray(3);
+    expect(decodeUtf8Bytes(mid)).toBe('文😀');
+  });
+});
+
+describe('decodeHexUtf8', () => {
+  it('round-trips ASCII and multibyte UTF-8 hex', () => {
+    expect(decodeHexUtf8(Buffer.from('hello', 'utf8').toString('hex'))).toBe('hello');
+    expect(decodeHexUtf8(Buffer.from('中文😀', 'utf8').toString('hex'))).toBe('中文😀');
+  });
+});
+
+describe('createUtf8StreamDecoder', () => {
+  it('decodes multibyte characters split into single-byte chunks', () => {
+    const input = '😀中a😀文';
+    const bytes = Buffer.from(input, 'utf8');
+    const decoder = createUtf8StreamDecoder();
+    let out = '';
+    for (let i = 0; i < bytes.length; i++) {
+      out += decoder.write(bytes.subarray(i, i + 1));
+    }
+    out += decoder.end();
+    expect(out).toBe(input);
+    expect(out).not.toContain('\uFFFD');
   });
 });

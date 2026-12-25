@@ -11,7 +11,7 @@
  */
 
 import * as path from 'path';
-import { formatErr } from '../node-utils/index.js';
+import { formatErr, decodeHexUtf8 } from '../node-utils/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { isFileNotFound } from '../fs/index.js';
 import { decodeProcessRef, inspectProcessRef } from '../process-exec/index.js';
@@ -398,7 +398,7 @@ export class OutboxReader {
           pid,
           startTimeHex === undefined || startTimeHex === '0'
             ? undefined
-            : Buffer.from(startTimeHex, 'hex').toString('utf8'),
+            : decodeHexUtf8(startTimeHex),
           this.processObserver,
         );
         const store = getObservationStore();

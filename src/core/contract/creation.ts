@@ -11,7 +11,7 @@ import { z } from 'zod';
 import * as yaml from 'js-yaml';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
-import { sha256Hex, formatErr } from '../../foundation/node-utils/index.js';
+import { sha256Hex, formatErr, utf8ByteLength } from '../../foundation/node-utils/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { ContractYamlSchema } from './schemas.js';
 import { type ContractId, type ArchiveDir, ARCHIVE_STATES } from './types.js';
@@ -119,7 +119,7 @@ export function buildCreationIntent(
       ? {
           verification_assets: assets.map((a) => ({
             name: a.name,
-            bytes: Buffer.byteLength(a.content, 'utf-8'),
+            bytes: utf8ByteLength(a.content),
             sha256: sha256Hex(a.content),
           })),
         }

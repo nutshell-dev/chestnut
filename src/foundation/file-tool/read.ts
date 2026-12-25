@@ -16,7 +16,7 @@
  */
 
 import * as nodePath from 'path';
-import { newShortUuid, truncateUtf8Prefix } from  '../node-utils/index.js';
+import { newShortUuid, truncateUtf8Prefix, utf8ByteLength } from '../node-utils/index.js';
 import { z } from 'zod';
 import type { Tool, ExecContext } from '../tools/index.js';
 import type { ToolResult, ToolResultArtifact } from '../tool-protocol/index.js';
@@ -90,7 +90,7 @@ function formatReadOverflowFooter(
   output: string,
   overflow: CommittedReadOverflowResult,
 ): string {
-  const readHint = formatHeadTailReadHint(Buffer.byteLength(output, 'utf8'), overflow.relPath);
+  const readHint = formatHeadTailReadHint(utf8ByteLength(output), overflow.relPath);
   return overflow.kind === 'durable'
     ? readHint
     : `${readHint}\n[artifact committed but durability unconfirmed: ${overflow.kind}]`;
@@ -233,7 +233,7 @@ export const readTool: Tool = {
       let overflowPersistFailed = false;
       let overflowFooterFailed = false;
       let overflowArtifact: ToolResultArtifact | undefined;
-      if (Buffer.byteLength(content, 'utf8') > READ_OUTPUT_HARD_CAP_BYTES) {
+      if (utf8ByteLength(content) > READ_OUTPUT_HARD_CAP_BYTES) {
         byteCapTriggered = true;
         const overflow = await persistOverflow(ctx, content);
         throwIfFileToolAborted(ctx.signal);
@@ -243,7 +243,7 @@ export const readTool: Tool = {
           overflowPersistFailed = true;
           overflowArtifact = { kind: 'failed' };
           const previewBytes = READ_OUTPUT_HARD_CAP_BYTES
-            - Buffer.byteLength(READ_OVERFLOW_FAILURE_NOTE, 'utf8');
+            - utf8ByteLength(READ_OVERFLOW_FAILURE_NOTE);
           content = truncateUtf8Prefix(content, previewBytes) + READ_OVERFLOW_FAILURE_NOTE;
         } else {
           overflowArtifact = { kind: overflow.kind, path: overflow.relPath };
@@ -260,7 +260,7 @@ export const readTool: Tool = {
             ctx.auditWriter?.write(
               FILE_TOOL_AUDIT_EVENTS.READ_OVERFLOW_FOOTER_TOO_LONG,
               `path=${overflow.relPath}`,
-              `footer_bytes=${Buffer.byteLength(footer, 'utf8')}`,
+              `footer_bytes=${utf8ByteLength(footer)}`,
               `reason=exceeds_read_output_hard_cap`,
             );
             content = READ_OVERFLOW_FOOTER_FAILURE;

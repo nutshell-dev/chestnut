@@ -7,7 +7,7 @@
  * phase 524: 抽 file-tool/read.ts 和 command-tool/exec.ts 两 私有 truncateHeadTail 实现。
  * phase 712: 从 utils/ 迁入 file-tool/。
  */
-import { truncateUtf8Prefix } from '../node-utils/index.js';
+import { truncateUtf8Prefix, truncateUtf8Suffix, utf8ByteLength } from '../node-utils/index.js';
 
 const TRUNCATE_HEAD_LIMIT = 600;
 const TRUNCATE_TAIL_LIMIT = 1400;
@@ -24,13 +24,11 @@ export function formatHeadTailReadHint(totalBytes: number, relPath: string): str
  */
 export function truncateHeadTail(content: string, relPath?: string): string {
   const head = truncateUtf8Prefix(content, TRUNCATE_HEAD_LIMIT);
-  const bytes = Buffer.from(content, 'utf8');
-  const totalBytes = bytes.length;
-  const headBytes = Buffer.byteLength(head, 'utf8');
-  let tailStart = Math.max(headBytes, totalBytes - TRUNCATE_TAIL_LIMIT);
-  while (tailStart < totalBytes && (bytes[tailStart]! & 0xc0) === 0x80) tailStart++;
-  const tail = bytes.subarray(tailStart).toString('utf8');
-  const truncatedBytes = totalBytes - headBytes - Buffer.byteLength(tail, 'utf8');
+  const totalBytes = utf8ByteLength(content);
+  const headBytes = utf8ByteLength(head);
+  const tailBudget = Math.min(TRUNCATE_TAIL_LIMIT, Math.max(0, totalBytes - headBytes));
+  const tail = truncateUtf8Suffix(content, tailBudget);
+  const truncatedBytes = totalBytes - headBytes - utf8ByteLength(tail);
   const readHint = relPath ? formatHeadTailReadHint(totalBytes, relPath) : '';
   return truncatedBytes === 0
     ? content + readHint
@@ -53,30 +51,27 @@ export function truncateHeadTailWithinBudget(
     throw new RangeError('maxBytes must be a non-negative safe integer');
   }
 
-  const footerBytes = Buffer.byteLength(footer, 'utf8');
+  const footerBytes = utf8ByteLength(footer);
   const bodyBudget = maxBytes - footerBytes;
-  const bytes = Buffer.from(content, 'utf8');
-  const totalBytes = bytes.length;
+  const totalBytes = utf8ByteLength(content);
   // Reserving the marker with the original byte count is conservative: the
   // actual omitted count has no more digits, so the final marker cannot grow.
-  const markerReserve = Buffer.byteLength(`\n[...truncated ${totalBytes} bytes...]\n`, 'utf8');
+  const markerReserve = utf8ByteLength(`\n[...truncated ${totalBytes} bytes...]\n`);
   if (bodyBudget < markerReserve) return null;
 
   const previewBytes = bodyBudget - markerReserve;
   const headBudget = Math.min(TRUNCATE_HEAD_LIMIT, Math.floor(previewBytes * 0.3));
   const tailBudget = Math.min(TRUNCATE_TAIL_LIMIT, previewBytes - headBudget);
   const head = truncateUtf8Prefix(content, headBudget);
-  const headBytes = Buffer.byteLength(head, 'utf8');
-
-  let tailStart = Math.max(headBytes, totalBytes - tailBudget);
-  while (tailStart < totalBytes && (bytes[tailStart]! & 0xc0) === 0x80) tailStart++;
-  const tail = bytes.subarray(tailStart).toString('utf8');
-  const truncatedBytes = totalBytes - headBytes - Buffer.byteLength(tail, 'utf8');
+  const headBytes = utf8ByteLength(head);
+  const boundedTailBudget = Math.min(tailBudget, Math.max(0, totalBytes - headBytes));
+  const tail = truncateUtf8Suffix(content, boundedTailBudget);
+  const truncatedBytes = totalBytes - headBytes - utf8ByteLength(tail);
   const body = truncatedBytes === 0
     ? content
     : `${head}\n[...truncated ${truncatedBytes} bytes...]\n${tail}`;
   const result = body + footer;
 
   // Defend the total-response contract even for non-overflow direct callers.
-  return Buffer.byteLength(result, 'utf8') <= maxBytes ? result : null;
+  return utf8ByteLength(result) <= maxBytes ? result : null;
 }

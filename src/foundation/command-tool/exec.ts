@@ -30,7 +30,7 @@ import { exec, execWithHandle, resolveHostCommand } from '../process-exec/index.
 import { ProcessExecError } from '../process-exec/index.js';
 import { PROCESS_EXEC_DEFAULT_MAX_BUFFER } from '../process-exec/index.js';
 import type { ExecHandle, ExecutionTerminationFact } from '../process-exec/index.js';
-import { formatErr, truncateUtf8Prefix } from '../node-utils/index.js';
+import { formatErr, truncateUtf8Prefix, truncateUtf8Suffix, utf8ByteLength } from '../node-utils/index.js';
 import { truncateHeadTail } from '../file-tool/index.js';
 import { COMMAND_TOOL_AUDIT_EVENTS } from './audit-events.js';
 import { rejectLongBlockingExec } from './blocking-policy.js';
@@ -122,7 +122,7 @@ const MIN_CLASSIFICATION_BYTES = 32;
 const PREVIEW_HEAD_LIMIT = 600;
 const PREVIEW_TAIL_LIMIT = 1400;
 
-const utf8Bytes = (value: string): number => Buffer.byteLength(value, 'utf8');
+const utf8Bytes = utf8ByteLength;
 
 /** Last guard for every createExecTool exit, including non-output rejections. */
 function boundToolResult(result: ToolResult): ToolResult {
@@ -308,16 +308,15 @@ function formatHeadTailPreview(output: string, budget: number): string {
   const original = truncateHeadTail(output);
   if (utf8Bytes(original) <= budget) return original;
 
-  const bytes = Buffer.from(output, 'utf8');
+  const totalBytes = utf8ByteLength(output);
   let headLimit = Math.min(PREVIEW_HEAD_LIMIT, Math.floor(budget * 0.3));
   let tailLimit = Math.min(PREVIEW_TAIL_LIMIT, budget - headLimit);
   for (let attempt = 0; attempt < 4; attempt++) {
     const head = truncateUtf8Prefix(output, headLimit);
     const headBytes = utf8Bytes(head);
-    let tailStart = Math.max(headBytes, bytes.length - tailLimit);
-    while (tailStart < bytes.length && (bytes[tailStart]! & 0xc0) === 0x80) tailStart++;
-    const tail = bytes.subarray(tailStart).toString('utf8');
-    const truncatedBytes = bytes.length - headBytes - utf8Bytes(tail);
+    const tailBudget = Math.min(tailLimit, Math.max(0, totalBytes - headBytes));
+    const tail = truncateUtf8Suffix(output, tailBudget);
+    const truncatedBytes = totalBytes - headBytes - utf8Bytes(tail);
     const marker = `\n[...truncated ${truncatedBytes} bytes...]\n`;
     const candidate = `${head}${marker}${tail}`;
     if (utf8Bytes(candidate) <= budget) return candidate;

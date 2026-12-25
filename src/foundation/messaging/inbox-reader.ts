@@ -14,7 +14,7 @@
  */
 
 import * as path from 'path';
-import { formatErr } from "../node-utils/index.js";
+import { formatErr, decodeHexUtf8 } from "../node-utils/index.js";
 import { newShortUuid } from  '../node-utils/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { isFileNotFound } from '../fs/index.js';
@@ -470,7 +470,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
         const startTimeHex = match[2];
         facts = observeLegacyClaim(
           pid,
-          startTimeHex === '0' ? undefined : Buffer.from(startTimeHex, 'hex').toString('utf8'),
+          startTimeHex === '0' ? undefined : decodeHexUtf8(startTimeHex),
           this.processObserver,
         );
         await getObservationStore().recordObservation({

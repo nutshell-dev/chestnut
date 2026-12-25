@@ -1,4 +1,4 @@
-import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
+import { formatErr, newUuid, utf8ByteLength } from '../../foundation/node-utils/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import type { InboxMessage } from '../../foundation/messaging/index.js';
@@ -83,12 +83,12 @@ export function chunkRecoveryNoticeItems(
   for (const entry of sorted) {
     const candidate = [...current, entry];
     const tooMany = candidate.length > RECOVERY_NOTICE_MAX_ITEMS;
-    const tooLarge = Buffer.byteLength(JSON.stringify(makeNotice(
+    const tooLarge = utf8ByteLength(JSON.stringify(makeNotice(
       parentClawId,
       candidate.map(e => e.item),
       sorted.length,
       sorted.length > RECOVERY_NOTICE_MAX_ITEMS,
-    )), 'utf8') > RECOVERY_NOTICE_MAX_BYTES;
+    ))) > RECOVERY_NOTICE_MAX_BYTES;
     if (current.length > 0 && (tooMany || tooLarge)) {
       chunks.push(current);
       current = [entry];

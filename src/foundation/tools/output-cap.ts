@@ -5,7 +5,7 @@
  */
 
 import * as nodePath from 'node:path';
-import { formatErr, newShortUuid, truncateUtf8Prefix } from '../node-utils/index.js';
+import { formatErr, newShortUuid, truncateUtf8Prefix, utf8ByteLength } from '../node-utils/index.js';
 import type { ToolResult, ToolResultArtifact } from '../tool-protocol/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { TOOL_AUDIT_EVENTS } from './audit-events.js';
@@ -36,7 +36,7 @@ interface OutputSize {
 
 function measure(content: string): OutputSize {
   return {
-    bytes: Buffer.byteLength(content, 'utf8'),
+    bytes: utf8ByteLength(content),
     lines: content.split('\n').length,
   };
 }
@@ -99,7 +99,7 @@ function withOutput(
 function fitPreview(raw: string, footer: string, bounds: ToolOutputBounds): string | null {
   const separator = bounds.maxLines === 1 ? ' ' : '\n';
   const suffix = `${separator}${footer}`;
-  const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+  const suffixBytes = utf8ByteLength(suffix);
   if (suffixBytes > bounds.maxBytes) return null;
 
   const suffixLines = suffix.split('\n').length;

@@ -22,7 +22,7 @@ import {
   type ContextTrimSummaryStats,
 } from '../../foundation/dialog-store/index.js';
 
-import { truncateUtf8Prefix } from '../../foundation/node-utils/index.js';
+import { truncateUtf8Prefix, utf8ByteLength } from '../../foundation/node-utils/index.js';
 import { ContextInputMeasurementError, requireInputMeasurementTokens } from './errors.js';
 import {
   CONTEXT_TRIM_STARTED,
@@ -1188,6 +1188,6 @@ function incrementTrimmed(
 }
 
 function byteLength(s: string): number {
-  return Buffer.byteLength(s, 'utf8');
+  return utf8ByteLength(s);
 }
 

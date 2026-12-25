@@ -22,6 +22,7 @@ import {
 } from '../../foundation/dialog-store/index.js';
 import type { AuditCommandDeps } from './audit-command-deps.js';
 import { DEFAULT_CLI_OUTPUT, type CliOutput } from '../output.js';
+import { utf8ByteLength } from '../../foundation/node-utils/index.js';
 
 
 interface AuditLookupOpts {
@@ -95,7 +96,7 @@ function emit(result: LookupResult, toolUseId: string, json: boolean, output: Cl
     case 'current': {
       output.stdout.write(`Source: current dialog session\n`);
       output.stdout.write(`Tool use ID: ${toolUseId}\n`);
-      output.stdout.write(`Content size: ${Buffer.byteLength(result.content, 'utf-8')} bytes\n`);
+      output.stdout.write(`Content size: ${utf8ByteLength(result.content)} bytes\n`);
       output.stdout.write(`---\n${result.content}\n`);
       break;
     }
@@ -111,7 +112,7 @@ function emit(result: LookupResult, toolUseId: string, json: boolean, output: Cl
           output.stdout.write(`\x1b[33mDegradation: ${note}\x1b[0m\n`);
         }
       }
-      output.stdout.write(`Content size: ${Buffer.byteLength(result.content, 'utf-8')} bytes\n`);
+      output.stdout.write(`Content size: ${utf8ByteLength(result.content)} bytes\n`);
       output.stdout.write(`---\n${result.content}\n`);
       break;
     }

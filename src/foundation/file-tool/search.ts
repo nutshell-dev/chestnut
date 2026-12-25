@@ -6,7 +6,7 @@
  * + default exclude + Q5 全英 + Q6 全扫 / overflow 落盘 / 预览 20 + Q7 cross-claw prefix）。
  */
 
-import { newShortUuid, truncateUtf8Prefix } from  '../node-utils/index.js';
+import { newShortUuid, truncateUtf8Prefix, utf8ByteLength } from '../node-utils/index.js';
 import * as nodePath from 'path';
 import { z } from 'zod';
 import { isFileNotFound, type FileSystem } from '../fs/index.js';
@@ -198,7 +198,7 @@ const FOOTER_ERROR_MAX_BYTES = 256;
 const BUDGET_ERROR_MESSAGE = 'search: preview unavailable — the full result was saved, but its artifact path does not fit the output byte budget; see audit log for the path.';
 
 function utf8Bytes(text: string): number {
-  return Buffer.byteLength(text, 'utf8');
+  return utf8ByteLength(text);
 }
 
 interface RenderBlock {

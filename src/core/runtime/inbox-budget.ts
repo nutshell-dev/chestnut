@@ -13,6 +13,7 @@
 import type { Message } from '../../foundation/dialog-store/index.js';
 import { PRIORITY_ORDER } from '../../foundation/messaging/index.js';
 import type { PreparedInboxEntry } from './types.js';
+import { utf8ByteLength } from '../../foundation/node-utils/index.js';
 
 /** 单轮注入条数上限（1939 拍板）。 */
 export const INBOX_BATCH_MAX_ITEMS = 20;
@@ -47,5 +48,5 @@ export function orderInboxEntries(
  * 不是原始正文长度。
  */
 export function formattedMessageBytes(message: Message): number {
-  return Buffer.byteLength(JSON.stringify(message), 'utf8');
+  return utf8ByteLength(JSON.stringify(message));
 }

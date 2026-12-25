@@ -11,6 +11,7 @@
 import type { InboxMessage } from './types.js';
 import { encodeInbox } from './codec-inbox.js';
 import { MESSAGING_WRITER_LIMITS_DEFAULT, type MessagingWriterLimits } from './config-schema.js';
+import { utf8ByteLength } from '../node-utils/index.js';
 
 export interface InboxMessageSize {
   readonly wireBytes: number;
@@ -27,7 +28,7 @@ export function measureInboxMessage(
   limits: MessagingWriterLimits = MESSAGING_WRITER_LIMITS_DEFAULT,
 ): InboxMessageSize {
   const encoded = encodeInbox(message);
-  const wireBytes = Buffer.byteLength(encoded, 'utf-8');
+  const wireBytes = utf8ByteLength(encoded);
   const maxBytes = limits.bodyMaxBytes;
   return {
     wireBytes,
