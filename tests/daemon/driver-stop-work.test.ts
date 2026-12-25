@@ -75,8 +75,8 @@ describe('Phase 2257 Step G: daemon driver stop work', () => {
   });
 
   afterEach(async () => {
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
     await cleanupTempDir(agentDir);
   });
 

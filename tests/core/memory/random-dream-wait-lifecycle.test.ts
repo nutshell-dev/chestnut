@@ -21,7 +21,7 @@ function trackAbortListeners(signal: AbortSignal) {
 
 describe('waitForTaskResult resource lifecycle', () => {
   beforeEach(() => { vi.useFakeTimers(); });
-  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
   it('wakes on abort without a full pulse and releases its timer/listener', async () => {
     const controller = new AbortController();

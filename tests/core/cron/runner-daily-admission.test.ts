@@ -54,8 +54,8 @@ describe('CronRunner daily admission (local calendar)', () => {
   });
 
   afterEach(() => {
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('D01: every tick before the local target performs zero handler calls', async () => {

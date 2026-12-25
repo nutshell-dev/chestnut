@@ -94,8 +94,8 @@ async function settle(stream: AsyncIterableIterator<LLMStreamChunk>): Promise<{
 }
 
 afterEach(() => {
-  vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe('Phase 2265 Step F: bound sequential stream execution', () => {

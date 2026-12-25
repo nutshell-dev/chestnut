@@ -23,8 +23,8 @@ describe('CronRunner timeout escalation', () => {
   });
 
   afterEach(() => {
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('handler 永挂 → timeout escalate + running 清 + cancelling 置 / 下 tick 被防御跳过', async () => {
@@ -182,8 +182,8 @@ describe('CronRunner stop timeout keeps job timeout state', () => {
   });
 
   afterEach(() => {
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('stop 观察先到期不解除工作，后续 job timeout 仍进入 cancelling 并可迟到收尾', async () => {

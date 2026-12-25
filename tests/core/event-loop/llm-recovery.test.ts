@@ -88,8 +88,8 @@ afterEach(async () => {
       try { await owner.close(); } catch (error) { errors.push(error); }
     }
   } finally {
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
     for (const dir of cleanupDirs.splice(0)) {
       try { await cleanupTempDir(dir); } catch (error) { errors.push(error); }
     }

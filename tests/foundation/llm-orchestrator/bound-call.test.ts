@@ -76,8 +76,8 @@ function meter(model: string, tokens = 0): ModelInputMeter {
 }
 
 afterEach(() => {
-  vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe('Phase 2265 Step E: bound call execution', () => {

@@ -361,34 +361,38 @@ describe('phase 884: startDispatch + dispatch loop resilience', () => {
 
   it('dispatch loop retries after _getPendingTasks failure and audits the error', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
 
-    await system.initialize();
-    await system.startDispatch();
+      await system.initialize();
+      await system.startDispatch();
 
-    let calls = 0;
-    (system as any)._getPendingTasks = vi.fn(async () => {
-      calls++;
-      if (calls === 1) {
-        throw new Error('transient listing failure');
-      }
-      return [];
-    });
+      let calls = 0;
+      (system as any)._getPendingTasks = vi.fn(async () => {
+        calls++;
+        if (calls === 1) {
+          throw new Error('transient listing failure');
+        }
+        return [];
+      });
 
-    await vi.waitFor(
-      () => auditEvents.some(
-        e => e[0] === TASK_AUDIT_EVENTS.INVARIANT_VIOLATION && e.some(
-          c => typeof c === 'string' && c.includes('kind=dispatch_loop_error'),
+      await vi.waitFor(
+        () => auditEvents.some(
+          e => e[0] === TASK_AUDIT_EVENTS.INVARIANT_VIOLATION && e.some(
+            c => typeof c === 'string' && c.includes('kind=dispatch_loop_error'),
+          ),
         ),
-      ),
-      { timeout: WAIT_FOR_DEFAULT_BUDGET_MS },
-    );
+        { timeout: WAIT_FOR_DEFAULT_BUDGET_MS },
+      );
 
-    await vi.advanceTimersByTimeAsync(DISPATCH_ERROR_RETRY_DELAY_MS + 100);
+      await vi.advanceTimersByTimeAsync(DISPATCH_ERROR_RETRY_DELAY_MS + 100);
 
-    await vi.waitFor(() => calls >= 2, { timeout: WAIT_FOR_DEFAULT_BUDGET_MS });
-    expect(calls).toBeGreaterThanOrEqual(2);
+      await vi.waitFor(() => calls >= 2, { timeout: WAIT_FOR_DEFAULT_BUDGET_MS });
+      expect(calls).toBeGreaterThanOrEqual(2);
 
-    vi.useRealTimers();
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
     await system.shutdown(1).catch(() => { /* silent: shutdown */ });
   });
 });

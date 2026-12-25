@@ -32,8 +32,8 @@ describe('CronRunner stop lifecycle', () => {
   });
 
   afterEach(() => {
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('C1: handler 同步重入 stop 时当前工作已登记，completion 等待真实收尾', async () => {

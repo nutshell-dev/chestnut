@@ -26,8 +26,8 @@ describe('Phase 2193 C2: durable contract notification delivery', () => {
   });
 
   afterEach(async () => {
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
     await cleanupTempDir(root);
   });
 

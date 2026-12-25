@@ -87,8 +87,8 @@ describe('startDaemonLoop - EventLoop delegation', () => {
 
 describe('waitForInbox', () => {
   afterEach(() => {
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('resolves when createWatcher callback fires (new file)', async () => {

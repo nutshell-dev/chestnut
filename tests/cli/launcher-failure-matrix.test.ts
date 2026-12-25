@@ -74,8 +74,8 @@ describe('launcher v2 failure matrix', () => {
 
   afterEach(() => {
     process.exitCode = undefined;
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
     vi.clearAllMocks();
   });
 

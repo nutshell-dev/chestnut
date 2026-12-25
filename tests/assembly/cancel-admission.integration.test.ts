@@ -140,6 +140,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   vi.useRealTimers();
   for (const fixture of fixtures.splice(0)) {
     for (const release of fixture.cleanup.splice(0)) release();
@@ -150,7 +151,6 @@ afterEach(async () => {
   }
   if (previousRoot === undefined) delete process.env.CHESTNUT_ROOT;
   else process.env.CHESTNUT_ROOT = previousRoot;
-  vi.restoreAllMocks();
 });
 
 async function createAssemblyFixture(options: FixtureOptions = {}) {

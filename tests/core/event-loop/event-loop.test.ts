@@ -137,8 +137,8 @@ describe('EventLoop.run', () => {
 
   afterEach(() => {
     require('fs').rmSync(agentDir, { recursive: true, force: true });
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('omitted recoveryDelays uses the production constants as single-source defaults', () => {

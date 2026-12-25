@@ -30,8 +30,8 @@ describe('cron schedule config admission (phase 2313 Step C)', () => {
   });
 
   afterEach(() => {
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('P06: the composed config schema still rejects extra, empty and fractional daily forms', () => {

@@ -64,9 +64,9 @@ afterEach(async () => {
     try { writer.dispose(); } catch (error) { errors.push(error); }
   }
   writers.clear();
-  vi.useRealTimers();
-  vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
   if (errors.length === 1) throw errors[0];
   if (errors.length > 1) throw new AggregateError(errors, 'P2321 recovery fixture cleanup failed');
 });

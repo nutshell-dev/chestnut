@@ -354,8 +354,8 @@ describe('runner-handler-stuck', () => {
     });
 
     afterEach(() => {
-      vi.useRealTimers();
       vi.restoreAllMocks();
+      vi.useRealTimers();
     });
 
     it('handler 永挂 + timeout + N ticks 后 audit HANDLER_STUCK 并标记 degraded，cancelling 继续阻塞同名 job', async () => {

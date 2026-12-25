@@ -38,8 +38,8 @@ const dirs: string[] = [];
 const closers: Array<() => void> = [];
 
 afterEach(async () => {
-  vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.useRealTimers();
   for (const close of closers.splice(0).reverse()) close();
   for (const dir of dirs.splice(0)) await cleanupTempDir(dir);
 });

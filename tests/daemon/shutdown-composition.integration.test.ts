@@ -179,8 +179,8 @@ afterEach(async () => {
   for (const cleanup of driverCleanups.splice(0)) await cleanup();
   await Promise.all(sessionCleanups.splice(0).map(session => session.dispose('test_cleanup')));
   _resetDaemonSignalHandlers();
-  vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   await Promise.all(roots.splice(0).map(cleanupTempDir));
 });

@@ -146,8 +146,8 @@ describe('Runtime dialog mutation authority (Phase 1218 Step A)', () => {
   });
 
   afterEach(() => {
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('stop awaits active turn operation before closing dependencies', async () => {

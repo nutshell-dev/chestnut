@@ -44,8 +44,8 @@ describe('completion owner retains and schedules all unfinished work', () => {
   afterEach(async () => {
     driver.requestStop();
     await driver.whenIdle();
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
     await cleanupTempDir(root);
   });
   async function tick(ms: number, target: DeliveryDriver = driver): Promise<void> {

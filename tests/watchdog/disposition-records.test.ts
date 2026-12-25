@@ -117,8 +117,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.useRealTimers();
   if (tempDir !== undefined) await cleanupTempDir(tempDir);
   tempDir = undefined;
 });

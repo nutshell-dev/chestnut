@@ -53,8 +53,8 @@ describe('daemon-loop dedicated unit (phase 1157 / r127 H fork)', () => {
 
   afterEach(() => {
     cleanupTempDirSync(agentDir);
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   function createMockAudit(): AuditLog & { entries: [string, ...(string | number)[]][] } {

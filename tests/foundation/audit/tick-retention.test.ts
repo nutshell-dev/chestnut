@@ -20,8 +20,8 @@ describe('tick.tsv 30-day rolling retention (phase 1318 Step A)', () => {
 
   afterEach(() => {
     rmSync(tmpDir, { recursive: true, force: true });
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   const makeTypeToFile = () =>

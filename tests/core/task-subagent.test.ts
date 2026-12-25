@@ -306,57 +306,61 @@ function createMockLLM(responses: LLMResponse[]): LLMOrchestrator {
 
     test('should call onIdleTimeout callback when idle timeout triggers', async ({ ctx }) => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
 
-      const onIdleTimeout = vi.fn();
-      
-      // Mock LLM that never yields any delta → idle timer never reset
-      const hangingLLM = {
-        call: vi.fn().mockImplementation(() => {
-          return new Promise(() => {}); // never resolves
-        }),
-        stream: vi.fn(),
-      } as unknown as LLMOrchestrator;
+        const onIdleTimeout = vi.fn();
+        
+        // Mock LLM that never yields any delta → idle timer never reset
+        const hangingLLM = {
+          call: vi.fn().mockImplementation(() => {
+            return new Promise(() => {}); // never resolves
+          }),
+          stream: vi.fn(),
+        } as unknown as LLMOrchestrator;
 
-      const IDLE_TIMEOUT_EXCEEDED_ADVANCE_MS = SUBAGENT_SHORT_TIMEOUT_MS + WAIT_FOR_DEFAULT_POLL_MS;
-      const agent = new SubAgent({
-      inheritedAccess: makeTestAgentAccess(),
-      permissionChecker: makeTestPermissionChecker(),
-        agentId: 'test-idle',
-        resultDir: 'tasks/queues/results/test-idle',
-        messageStore: createDialogStore(
-          ctx.mockFs,
-          'tasks/queues/results/test-idle',
-          new NoopAuditWriter(),
-          'messages.json',
-          'test-system-prompt',
-        ),
-        prompt: 'Test idle',
-        toolExecutor: makeSubAgentToolExecutor({
-          clawDir: ctx.tempDir,
-          fs: ctx.mockFs,
-          registry: ctx.registry,
+        const IDLE_TIMEOUT_EXCEEDED_ADVANCE_MS = SUBAGENT_SHORT_TIMEOUT_MS + WAIT_FOR_DEFAULT_POLL_MS;
+        const agent = new SubAgent({
+        inheritedAccess: makeTestAgentAccess(),
+        permissionChecker: makeTestPermissionChecker(),
+          agentId: 'test-idle',
+          resultDir: 'tasks/queues/results/test-idle',
+          messageStore: createDialogStore(
+            ctx.mockFs,
+            'tasks/queues/results/test-idle',
+            new NoopAuditWriter(),
+            'messages.json',
+            'test-system-prompt',
+          ),
+          prompt: 'Test idle',
+          toolExecutor: makeSubAgentToolExecutor({
+            clawDir: ctx.tempDir,
+            fs: ctx.mockFs,
+            registry: ctx.registry,
+            llm: hangingLLM,
+            auditWriter: new NoopAuditWriter(),
+          }),
           llm: hangingLLM,
-          auditWriter: new NoopAuditWriter(),
-        }),
-        llm: hangingLLM,
-        registry: ctx.registry,
-        fs: ctx.mockFs,
-        maxSteps: 20,
-        timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, // main timeout is long
-        idleTimeoutMs: SUBAGENT_SHORT_TIMEOUT_MS,
-        onIdleTimeout,
-        taskStreamWriter: new NoopStreamWriter(),
-        sink: new NoopLifecycleSink(),
-      });
+          registry: ctx.registry,
+          fs: ctx.mockFs,
+          maxSteps: 20,
+          timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, // main timeout is long
+          idleTimeoutMs: SUBAGENT_SHORT_TIMEOUT_MS,
+          onIdleTimeout,
+          taskStreamWriter: new NoopStreamWriter(),
+          sink: new NoopLifecycleSink(),
+        });
 
-      const runPromise = agent.run().catch(() => { /* silent: expected-failure */ }); // 预期抛 ToolTimeoutError
+        const runPromise = agent.run().catch(() => { /* silent: expected-failure */ }); // 预期抛 ToolTimeoutError
 
-      await vi.advanceTimersByTimeAsync(IDLE_TIMEOUT_EXCEEDED_ADVANCE_MS);
-      await runPromise;
+        await vi.advanceTimersByTimeAsync(IDLE_TIMEOUT_EXCEEDED_ADVANCE_MS);
+        await runPromise;
 
-      expect(onIdleTimeout).toHaveBeenCalled();
+        expect(onIdleTimeout).toHaveBeenCalled();
 
-      vi.useRealTimers();
+      } finally {
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+      }
     });
 
     test('should write audit event when appendToLog fs.append throws', async ({ ctx }) => {

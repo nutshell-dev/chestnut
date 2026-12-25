@@ -29,8 +29,8 @@ describe('handler-sync-throw', () => {
     });
 
     afterEach(() => {
-      vi.useRealTimers();
       vi.restoreAllMocks();
+      vi.useRealTimers();
     });
 
     it('handler sync throw 自动转 reject + audit JOB_ERROR + running 清空', async () => {
@@ -146,8 +146,8 @@ describe('handler-real-abort', () => {
       vi.useFakeTimers({ now: new Date(2026, 5, 25, 10, 0, 0) });
     });
     afterEach(() => {
-      vi.useRealTimers();
       vi.restoreAllMocks();
+      vi.useRealTimers();
     });
 
     // 反向 1: timeout 后 signal.aborted === true + audit HANDLER_ABORTED context=timeout

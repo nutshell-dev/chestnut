@@ -72,8 +72,8 @@ describe('CronRunner', () => {
   });
 
   afterEach(() => {
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('createCronRunner 工厂内自动 start（phase 1445 Step D 裁定②：调用方不再显式 start）', () => {

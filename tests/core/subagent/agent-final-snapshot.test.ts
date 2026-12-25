@@ -190,7 +190,8 @@ describe('phase 1858 Step C: finally 单一快照（SA-D2）', () => {
       ctx: { signal: AbortSignal };
       messages: Array<{ role: string; content: string }>;
     }) => {
-      opts.ctx.signal.addEventListener('abort', () => { abortObservedResolve(); }, { once: true });
+      if (opts.ctx.signal.aborted) abortObservedResolve();
+      else opts.ctx.signal.addEventListener('abort', () => { abortObservedResolve(); }, { once: true });
       await new Promise<void>(resolve => { release = resolve; });
       opts.messages.push({ role: 'assistant', content: 'late final snapshot' });
       return { finalText: 'late final snapshot', stopReason: 'end_turn' };
