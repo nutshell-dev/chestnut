@@ -7,8 +7,9 @@
  * 人类提示（status/contract hint）移至 stderr，不占用协议 stdout。
  */
 
-import { getChestnutRoot } from '../../foundation/claw-identity/index.js';
 import { assertPublishedClaw } from './claw-target.js';
+import { getCliChestnutRoot } from '../instance-root.js';
+
 import { makeClawNotifyTargetResolver } from '../../core/claw-topology/index.js';
 import { createClawNotifier } from '../../foundation/messaging/index.js';
 import { formatNoActiveContractHint } from './claw-shared.js';
@@ -75,7 +76,7 @@ export async function deliverClawMessage(
 
   const target = assertPublishedClaw(deps, name);
 
-  const baseDir = getChestnutRoot();
+  const baseDir = getCliChestnutRoot();
   const clawDir = target.clawDir;
   const fileSystem = deps.fsFactory(baseDir);
   const audit = actionAuditFor(clawDir, deps);

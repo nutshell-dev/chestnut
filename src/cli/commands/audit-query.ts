@@ -6,9 +6,8 @@
  */
 
 import * as path from 'path';
-import { getClawDir, getClawConfigPath } from '../../foundation/claw-identity/index.js';
-import { getNamedSubrootDir } from '../../foundation/claw-identity/index.js';
-import { getChestnutRoot } from '../../foundation/claw-identity/index.js';
+import { getCliChestnutRoot, getCliClawConfigPath, getCliClawDir, getCliNamedSubrootDir } from '../instance-root.js';
+
 import { MOTION_CLAW_ID } from '../../core/claw-topology/index.js';
 import { CliError } from '../errors.js';
 import {
@@ -66,7 +65,7 @@ export async function auditQueryCommand(
   // workspace scope 是根审计 segments 查询、非 claw 目录)
   const isWorkspace = opts.claw === WORKSPACE_AUDIT_SCOPE;
   const isMotion = opts.claw === MOTION_CLAW_ID;
-  if (!isWorkspace && !isMotion && deps.rootConfig.loadClaw(getClawConfigPath(opts.claw)) === undefined) {
+  if (!isWorkspace && !isMotion && deps.rootConfig.loadClaw(getCliClawConfigPath(opts.claw)) === undefined) {
     throw new CliError(`Claw "${opts.claw}" does not exist`);
   }
 
@@ -89,7 +88,7 @@ export async function auditQueryCommand(
   }
 
   // 3. resolve files (motion-aware: mirror claw-steps.ts:20 pattern；workspace scope 无 claw 目录)
-  const clawDir = isMotion ? getNamedSubrootDir(MOTION_CLAW_ID) : getClawDir(opts.claw);
+  const clawDir = isMotion ? getCliNamedSubrootDir(MOTION_CLAW_ID) : getCliClawDir(opts.claw);
   const fs = deps.fsFactory(clawDir);
   const files = isWorkspace
     ? []
@@ -194,7 +193,7 @@ async function auditQueryWorkspaceScope(
   readOpts: ReadOptions,
 ): Promise<{ scannedRows: number; matchedRows: number }> {
   const output = deps.output ?? DEFAULT_CLI_OUTPUT;
-  const chestnutRoot = getChestnutRoot();
+  const chestnutRoot = getCliChestnutRoot();
   const segments = listWorkspaceAuditSegments(deps.fsFactory, chestnutRoot);
 
   const issues: WorkspaceAuditSegmentIssue[] = [];

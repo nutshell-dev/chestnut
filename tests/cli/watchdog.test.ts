@@ -21,11 +21,11 @@ import {
 import { FAKE_LIVE_PID, FAKE_LIVE_PID_ALT } from '../helpers/test-pids.js';
 
 // Mock config so getChestnutDir() and getGlobalConfig() return controllable values
-vi.mock('../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/foundation/claw-identity/instance-paths.js')>();
+vi.mock('../../src/watchdog/instance-root.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/watchdog/instance-root.js')>();
   return {
     ...actual,
-    getNamedSubrootDir: vi.fn(),
+    getWatchdogNamedSubrootDir: vi.fn(),
   };
 });
 vi.mock('../../src/foundation/config-store/index.js', async (importOriginal) => {
@@ -103,7 +103,7 @@ import {
   WatchdogOwnerInspectionError,
 } from '../../src/watchdog/watchdog-pid.js';
 import { startCommand, stopCommand } from '../../src/cli/commands/watchdog-cli.js';
-import { getNamedSubrootDir } from '../../src/foundation/claw-identity/index.js';
+import { getWatchdogNamedSubrootDir } from '../../src/watchdog/instance-root.js';
 import {
   newWatchdogAttempt,
   prepareCandidate,
@@ -135,7 +135,7 @@ describe('logWithAudit — A1 clearance', () => {
     const chestnutDir = path.join(tmpDir, '.chestnut');
     fs.mkdirSync(path.join(chestnutDir, 'motion'), { recursive: true });
     fs.mkdirSync(path.join(chestnutDir, 'logs'), { recursive: true });
-    vi.mocked(getNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
+    vi.mocked(getWatchdogNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
     vi.mocked(readWorkspaceWatchdogConfig).mockReturnValue({
       interval_ms: 30_000,
     });
@@ -224,7 +224,7 @@ describe('shutdownWatchdog — fix 005: save state on signal', () => {
     const chestnutDir = path.join(tmpDir, '.chestnut');
     fs.mkdirSync(path.join(chestnutDir, 'motion'), { recursive: true });
     fs.writeFileSync(path.join(chestnutDir, 'watchdog.pid'), JSON.stringify({ pid: FAKE_LIVE_PID }));
-    vi.mocked(getNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
+    vi.mocked(getWatchdogNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
     vi.mocked(readWorkspaceWatchdogConfig).mockReturnValue({
       interval_ms: 30_000,
     });
@@ -319,7 +319,7 @@ describe('getWatchdogPid', () => {
     tmpDir = path.join(os.tmpdir(), `wd-pid-${randomUUID()}`);
     const chestnutDir = path.join(tmpDir, '.chestnut');
     fs.mkdirSync(chestnutDir, { recursive: true });
-    vi.mocked(getNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
+    vi.mocked(getWatchdogNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
   });
 
   afterEach(() => {
@@ -348,7 +348,7 @@ describe('inspectWatchdogLivenessForCli', () => {
     tmpDir = path.join(os.tmpdir(), `wd-alive-${randomUUID()}`);
     const chestnutDir = path.join(tmpDir, '.chestnut');
     fs.mkdirSync(chestnutDir, { recursive: true });
-    vi.mocked(getNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
+    vi.mocked(getWatchdogNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
     process.env.CHESTNUT_ROOT = '/test/root';
   });
 
@@ -407,7 +407,7 @@ describe('startCommand', () => {
     tmpDir = path.join(os.tmpdir(), `wd-start-${randomUUID()}`);
     const chestnutDir = path.join(tmpDir, '.chestnut');
     fs.mkdirSync(chestnutDir, { recursive: true });
-    vi.mocked(getNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
+    vi.mocked(getWatchdogNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
     vi.mocked(spawn).mockImplementation(() => makeFakeSpawnedChild(FAKE_LIVE_PID) as any);
   });
 
@@ -469,7 +469,7 @@ describe('stopCommand', () => {
     tmpDir = path.join(os.tmpdir(), `wd-stop-${randomUUID()}`);
     const chestnutDir = path.join(tmpDir, '.chestnut');
     fs.mkdirSync(chestnutDir, { recursive: true });
-    vi.mocked(getNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
+    vi.mocked(getWatchdogNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
     vi.mocked(createProcessManagerForCLI).mockReturnValue({
       findProcessesAsync: vi.fn().mockResolvedValue([]),
     } as unknown as ProcessManager);
@@ -540,7 +540,7 @@ describe('runWatchdogLoop', () => {
     chestnutDir = path.join(tmpDir, '.chestnut');
     fs.mkdirSync(path.join(chestnutDir, 'motion', 'logs'), { recursive: true });
     fs.mkdirSync(path.join(chestnutDir, 'logs'), { recursive: true });
-    vi.mocked(getNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
+    vi.mocked(getWatchdogNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
     vi.mocked(readWorkspaceWatchdogConfig).mockReturnValue({
       interval_ms: 5_000,
     });
@@ -823,7 +823,7 @@ describe('loadWatchdogState / saveWatchdogState — A2+A3+A4', () => {
     tmpDir = path.join(os.tmpdir(), `wd-state-${randomUUID()}`);
     chestnutDir = path.join(tmpDir, '.chestnut');
     fs.mkdirSync(chestnutDir, { recursive: true });
-    vi.mocked(getNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
+    vi.mocked(getWatchdogNamedSubrootDir).mockReturnValue(path.join(chestnutDir, 'motion'));
     vi.mocked(readWorkspaceWatchdogConfig).mockReturnValue({
       interval_ms: 30_000,
     });

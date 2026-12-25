@@ -16,8 +16,9 @@
  * - status/history 只读：展示冲突候选与依据；不改变 1917 的提示词格式接口。
  */
 
-import { getNamedSubrootDir, getChestnutRoot } from '../../foundation/claw-identity/index.js';
 import { MOTION_CLAW_ID, requireMotionAccess } from '../../core/claw-topology/index.js';
+import { getCliChestnutRoot, getCliNamedSubrootDir } from '../instance-root.js';
+
 import { getCapturedCliMotionAccess, getCapturedCliSubagentTaskId } from '../motion-cli-guard.js';
 import {
   deriveShortIdFromTaskId,
@@ -60,7 +61,7 @@ async function openVersions(
   extraDeps?: SkillEditExtraDeps,
 ): Promise<SkillVersions> {
   try {
-    return await createDispatchVersions(deps, getChestnutRoot(), extraDeps?.audit, extraDeps?.createSkillVersions);
+    return await createDispatchVersions(deps, getCliChestnutRoot(), extraDeps?.audit, extraDeps?.createSkillVersions);
   } catch (e) {
     throw toCliError(e);
   }
@@ -104,7 +105,7 @@ export async function resolveEditBasis(
   let task: SubAgentTask | undefined;
   try {
     task = taskId.length === 36
-      ? await loadSubAgentTask(deps.fsFactory(getNamedSubrootDir(MOTION_CLAW_ID)), makeFullTaskId(taskId))
+      ? await loadSubAgentTask(deps.fsFactory(getCliNamedSubrootDir(MOTION_CLAW_ID)), makeFullTaskId(taskId))
       : undefined;
   } catch { // silent: lookup failure becomes an unattributed basis and submit exits 5.
     task = undefined;

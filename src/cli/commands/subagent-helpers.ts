@@ -3,9 +3,9 @@
  * Shared helpers for subagent CLI commands
  */
 
-import { getNamedSubrootDir } from '../../foundation/claw-identity/index.js';
-import { getClawDir } from '../../foundation/claw-identity/index.js';
 import * as path from 'path';
+import { getCliClawDir, getCliNamedSubrootDir } from '../instance-root.js';
+
 import { TASKS_QUEUES_RESULTS_DIR } from '../../core/async-task-system/index.js';
 // phase 1874 Step G: task 事实经 ATS owner 窄查询（目录布局 / shape 校验归 owner）
 import { loadSubAgentTask } from '../../core/async-task-system/index.js';
@@ -31,8 +31,6 @@ import { type ContractId, makeContractId } from '../../core/contract/index.js';
 import { AUDIT_FILE, auditFileContains, auditFileGetMtime, auditFirstTimestamp } from '../../foundation/audit/index.js';
 import type { TaskIdResolver } from '../../core/async-task-system/index.js';
 import { deriveShortIdFromTaskId, makeFullTaskId } from '../../core/async-task-system/index.js';
-
-
 
 export const SUBAGENT_KIND_VALUES = ['summon', 'spawn', 'shadow', 'verifier', 'random_dream', 'cron'] as const;
 export type SubagentKind = typeof SUBAGENT_KIND_VALUES[number];
@@ -72,7 +70,7 @@ function deriveDisplayTaskId(id: string): string {
 }
 
 export function resolveClawDir(clawId: string): string {
-  return clawId === MOTION_CLAW_ID ? getNamedSubrootDir(MOTION_CLAW_ID) : getClawDir(clawId);
+  return clawId === MOTION_CLAW_ID ? getCliNamedSubrootDir(MOTION_CLAW_ID) : getCliClawDir(clawId);
 }
 
 export async function inferKind(deps: { fsFactory: (baseDir: string) => FileSystem; shortIdIndex?: TaskIdResolver }, id: string, clawDir: string): Promise<SubagentKind> {

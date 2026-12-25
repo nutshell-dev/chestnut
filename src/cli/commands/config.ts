@@ -3,6 +3,8 @@
  */
 
 import * as path from 'path';
+import { getCliChestnutRoot } from '../instance-root.js';
+
 import * as readline from 'readline';
 import { Command } from 'commander';
 import type { RootConfigAdmin } from '../../assembly/index.js';
@@ -42,7 +44,7 @@ import type { AtomicWriteResult, FileSystem } from '../../foundation/fs/index.js
 // phase 320: hot-reload — CLI 投递 reload_llm_config 给运行中 daemon
 import { makeClawNotifyTargetResolver } from '../../core/claw-topology/index.js';
 import { createClawNotifier } from '../../foundation/messaging/index.js';
-import { CLAWS_DIR, getChestnutRoot } from '../../foundation/claw-identity/index.js';
+import { CLAWS_DIR } from '../../foundation/claw-identity/index.js';
 import { actionAuditFor } from '../action-scope.js';
 import { CLI_AUDIT_EVENTS } from '../audit-events.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
@@ -126,7 +128,7 @@ async function loadRawForCredentialManagement(deps: ConfigCommandDeps): Promise<
     return {
       llm: legacy,
       revision: { id: 'root-unmigrated', revision: 0 },
-      workspaceRoot: getChestnutRoot(),
+      workspaceRoot: getCliChestnutRoot(),
     };
   }
 }
@@ -159,7 +161,7 @@ export async function notifyRunningDaemons(
   committedRevision?: { readonly id: string },
 ): Promise<void> {
   requireMotionAccess(getCapturedCliMotionAccess('configure'), 'configure', 'config/provider');
-  const chestnutRoot = getChestnutRoot();
+  const chestnutRoot = getCliChestnutRoot();
   const pm = createProcessManagerForCLI({ ...deps, baseDir: chestnutRoot });
   const rootFs = deps.fsFactory(chestnutRoot);
   const audit = actionAuditFor(chestnutRoot, deps);
@@ -315,7 +317,7 @@ function requireStableProviderReference(
 // phase 1879 Step D: audit 创建统一经 action scope（有 scope 同 dir 复用 + 统一 dispose；
 // 无 scope 直调回落裸创建）；与 notifyRunningDaemons 同根（chestnutRoot）。
 function configAudit(deps: ConfigCommandDeps): AuditLog {
-  return actionAuditFor(getChestnutRoot(), deps);
+  return actionAuditFor(getCliChestnutRoot(), deps);
 }
 
 function createRL() {

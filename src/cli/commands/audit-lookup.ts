@@ -7,8 +7,8 @@
  */
 
 import * as path from 'path';
-import { getClawDir, getClawConfigPath } from '../../foundation/claw-identity/index.js';
-import { getNamedSubrootDir } from '../../foundation/claw-identity/index.js';
+import { getCliClawConfigPath, getCliClawDir, getCliNamedSubrootDir } from '../instance-root.js';
+
 import { MOTION_CLAW_ID } from '../../core/claw-topology/index.js';
 import { CliError } from '../errors.js';
 import {
@@ -23,7 +23,6 @@ import {
 import type { AuditCommandDeps } from './audit-command-deps.js';
 import { DEFAULT_CLI_OUTPUT, type CliOutput } from '../output.js';
 import { utf8ByteLength } from '../../foundation/node-utils/index.js';
-
 
 interface AuditLookupOpts {
   claw: string;
@@ -49,11 +48,11 @@ export async function auditLookupCommand(
   const output = deps.output ?? DEFAULT_CLI_OUTPUT;
 
   const isMotion = opts.claw === MOTION_CLAW_ID;
-  if (!isMotion && deps.rootConfig.loadClaw(getClawConfigPath(opts.claw)) === undefined) {
+  if (!isMotion && deps.rootConfig.loadClaw(getCliClawConfigPath(opts.claw)) === undefined) {
     throw new CliError(`Claw "${opts.claw}" does not exist`);
   }
 
-  const clawDir = isMotion ? getNamedSubrootDir(MOTION_CLAW_ID) : getClawDir(opts.claw);
+  const clawDir = isMotion ? getCliNamedSubrootDir(MOTION_CLAW_ID) : getCliClawDir(opts.claw);
   const fs = deps.fsFactory(clawDir);
   const dialogDir = path.join(clawDir, DIALOG_DIR);
 

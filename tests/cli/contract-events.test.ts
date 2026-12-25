@@ -13,11 +13,11 @@ import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 
 const mockAuditWrite = vi.hoisted(() => vi.fn());
 
-vi.mock('../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/foundation/claw-identity/instance-paths.js')>();
+vi.mock('../../src/cli/instance-root.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/cli/instance-root.js')>();
   return {
     ...actual,
-    getClawDir: (name: string) => (globalThis as any).__TEST_CLAW_DIR__,
+    getCliClawDir: (name: string) => (globalThis as any).__TEST_CLAW_DIR__,
   };
 });
 vi.mock('../../src/assembly/config/config-load.js', async () => ({

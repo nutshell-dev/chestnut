@@ -1,5 +1,6 @@
 import type { RootConfigAdmin } from '../../assembly/index.js';
-import { getChestnutRoot } from '../../foundation/claw-identity/index.js';
+import { getCliChestnutRoot } from '../instance-root.js';
+
 import { isFileNotFound, restrictToOwnerSync } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
@@ -55,7 +56,7 @@ function needsProvider() {
 
 async function readSession(deps: LauncherSetupDeps): Promise<Session | undefined> {
   try {
-    const raw = await deps.fsFactory(getChestnutRoot()).read(SESSION_PATH);
+    const raw = await deps.fsFactory(getCliChestnutRoot()).read(SESSION_PATH);
     const value = JSON.parse(raw) as Partial<Session>;
     if (value.version !== 1 || typeof value.sessionId !== 'string' || typeof value.providerId !== 'string'
       || !findSetupProvider(value.providerId) || !Array.isArray(value.createdCredentialRefs)) {
@@ -69,14 +70,14 @@ async function readSession(deps: LauncherSetupDeps): Promise<Session | undefined
 }
 
 async function writeSession(deps: LauncherSetupDeps, session: Session): Promise<void> {
-  const fs = deps.fsFactory(getChestnutRoot());
+  const fs = deps.fsFactory(getCliChestnutRoot());
   await fs.writeAtomic(SESSION_PATH, `${JSON.stringify(session)}\n`);
   restrictToOwnerSync(fs, SESSION_PATH, 'file');
 }
 
 async function clearSession(deps: LauncherSetupDeps): Promise<void> {
   try {
-    await deps.fsFactory(getChestnutRoot()).delete(SESSION_PATH);
+    await deps.fsFactory(getCliChestnutRoot()).delete(SESSION_PATH);
   } catch (err) {
     if (!isFileNotFound(err)) throw err;
   }

@@ -10,7 +10,7 @@ import * as path from 'path';
 import { healthCommand } from '../../../src/cli/commands/claw-health.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 // phase 268: hoist 11 dynamic imports of 2 unique modules
-import { getClawDir, getClawConfigPath } from '../../../src/foundation/claw-identity/index.js';
+import { getCliClawDir, getCliClawConfigPath } from '../../../src/cli/instance-root.js';
 import { getGlobalConfigPath } from '../../../src/assembly/config/global-config-path.js';
 import { createProcessManagerForCLI } from '../../../src/foundation/process-manager/factories.js';
 import { makeClawCommandDeps, type FakeClawCommandDeps } from '../../helpers/claw-command-deps.js';
@@ -30,12 +30,12 @@ vi.mock('fs', async (importOriginal) => {
   };
 });
 
-vi.mock('../../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../src/foundation/claw-identity/instance-paths.js')>();
+vi.mock('../../../src/cli/instance-root.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/cli/instance-root.js')>();
   return {
     ...actual,
-    getClawDir: vi.fn(),
-    getClawConfigPath: vi.fn(),
+    getCliClawDir: vi.fn(),
+    getCliClawConfigPath: vi.fn(),
   };
 });
 vi.mock('../../../src/assembly/config/global-config-path.js', async (importOriginal) => {
@@ -62,9 +62,9 @@ describe('claw-health', () => {
     vi.restoreAllMocks();
     consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     commandDeps = makeClawCommandDeps(fsFactory);
-    vi.mocked(getClawDir).mockImplementation((name: string) => path.join('/tmp/chestnut/claws', name));
+    vi.mocked(getCliClawDir).mockImplementation((name: string) => path.join('/tmp/chestnut/claws', name));
     vi.mocked(getGlobalConfigPath).mockReturnValue('/tmp/chestnut/config.yaml');
-    vi.mocked(getClawConfigPath).mockImplementation((name: string) => path.join('/tmp/chestnut/claws', name, 'config.yaml'));
+    vi.mocked(getCliClawConfigPath).mockImplementation((name: string) => path.join('/tmp/chestnut/claws', name, 'config.yaml'));
     vi.mocked(fs.existsSync).mockImplementation((p: fs.PathLike) => {
       const sp = String(p);
       // Phase 1197: .creating is a transient marker, not a published contract.

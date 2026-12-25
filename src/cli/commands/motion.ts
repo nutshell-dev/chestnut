@@ -8,12 +8,13 @@
  * Motion is the manager; it manages other Claws by calling the CLI via exec and has no dedicated tools.
  */
 
-import { getChestnutRoot } from '../../foundation/claw-identity/index.js';
 import * as path from 'path';
+import { getCliChestnutRoot, getCliNamedSubrootDir } from '../instance-root.js';
+
 import { formatErr } from "../../foundation/node-utils/index.js";
 import { fileURLToPath } from 'url';
 import type { RootConfigReader } from '../../assembly/index.js';
-import { getNamedSubrootDir } from '../../foundation/claw-identity/index.js';
+
 import { STATUS_SUBDIR, type StopProcessOutcome } from '../../foundation/process-manager/index.js';
 import {
   resolveClawDaemonDir,
@@ -142,7 +143,7 @@ async function writeTemplate(deps: { fsFactory: (baseDir: string) => FileSystem 
 export async function initCommand(deps: { fsFactory: (baseDir: string) => FileSystem }, silent = false, extraDeps?: { audit?: AuditLog }): Promise<void> {
   requireMotionAccess(getCapturedCliMotionAccess('configure'), 'configure', 'motion/init');
   const audit = extraDeps?.audit;
-  const motionDir = getNamedSubrootDir(MOTION_CLAW_ID);
+  const motionDir = getCliNamedSubrootDir(MOTION_CLAW_ID);
   const motionConfigDir = getMotionConfigDir();
   
   if (!silent) console.log(`Initializing Motion at: ${motionDir}`);
@@ -210,7 +211,7 @@ export async function initCommand(deps: { fsFactory: (baseDir: string) => FileSy
 export async function chatCommand(deps: MotionRuntimeDeps): Promise<void> {
   requireMotionAccess(getCapturedCliMotionAccess('start'), 'start', 'motion/chat');
   const globalConfig = deps.rootConfig.loadGlobal();
-  const motionDir = getNamedSubrootDir(MOTION_CLAW_ID);
+  const motionDir = getCliNamedSubrootDir(MOTION_CLAW_ID);
   // phase 1279 Step A: viewport routing 由 Chat Viewport owner 工厂兑现（四高频事件落 viewport.tsv）
   const systemAudit = createViewportAudit(deps.fsFactory(motionDir), motionDir);
 
@@ -227,7 +228,7 @@ export async function chatCommand(deps: MotionRuntimeDeps): Promise<void> {
     audit: systemAudit,
     fsFactory: deps.fsFactory,
     ensureDaemon: async () => {
-      const pm = createProcessManagerForCLI({ ...deps, baseDir: getChestnutRoot() });
+      const pm = createProcessManagerForCLI({ ...deps, baseDir: getCliChestnutRoot() });
       // Phase 1936 Step B: ensureDaemon 改由 viewport 在 TUI 可见后后台运行，
       // 启动中/失败文案归 viewport 系统消息——本回调不再 console.log（会破坏 TUI 帧）。
       const daemonDir = resolveClawDaemonDir(
@@ -244,7 +245,7 @@ export async function chatCommand(deps: MotionRuntimeDeps): Promise<void> {
       await pm.ensureRunning(daemonDir, createDaemonSpawnOptions({
         clawId: MOTION_CLAW_ID,
         agentDir: motionDir,
-        chestnutRoot: getChestnutRoot(),
+        chestnutRoot: getCliChestnutRoot(),
       }));
     },
     showRecapStream: globalConfig.viewport.show_recap_stream,
@@ -265,7 +266,7 @@ export async function motionOutboxCommand(
 ): Promise<void> {
   requireMotionAccess(getCapturedCliMotionAccess('dispatch'), 'dispatch', 'motion/outbox');
   const audit = extraDeps?.audit;
-  const motionDir = getNamedSubrootDir(MOTION_CLAW_ID);
+  const motionDir = getCliNamedSubrootDir(MOTION_CLAW_ID);
   const motionFs = deps.fsFactory(motionDir);
   if (!motionFs.existsSync('.')) {
     throw new CliError(
@@ -294,7 +295,7 @@ export async function stopCommand(
 ): Promise<StopProcessOutcome> {
   requireMotionAccess(getCapturedCliMotionAccess('stop'), 'stop', 'motion/stop');
   const audit = extraDeps?.audit;
-  const pm = createProcessManagerForCLI({ ...deps, baseDir: getChestnutRoot() });
+  const pm = createProcessManagerForCLI({ ...deps, baseDir: getCliChestnutRoot() });
 
   console.log('Stopping Motion daemon...');
   const motionDaemonDir = resolveClawDaemonDir(

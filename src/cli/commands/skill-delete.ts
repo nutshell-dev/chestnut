@@ -1,5 +1,7 @@
-import { getChestnutRoot } from '../../foundation/claw-identity/index.js';
+
 import { requireMotionAccess } from '../../core/claw-topology/index.js';
+import { getCliChestnutRoot } from '../instance-root.js';
+
 import { SkillVersionError, type createSkillVersions } from '../../core/evolution-system/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
@@ -17,7 +19,7 @@ export async function dispatchSkillDeleteCommand(
   requireMotionAccess(getCapturedCliMotionAccess('dispatch'), 'dispatch', 'dispatch-skill/delete');
   const versions = await createDispatchVersions(
     deps,
-    getChestnutRoot(),
+    getCliChestnutRoot(),
     extraDeps?.audit,
     extraDeps?.createSkillVersions,
   );

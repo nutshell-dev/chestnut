@@ -11,8 +11,10 @@
  */
 
 import * as path from 'path';
+import { getCliNamedSubrootDir } from '../instance-root.js';
+
 import type { RootConfigReader } from '../../assembly/index.js';
-import { getNamedSubrootDir } from '../../foundation/claw-identity/index.js';
+
 import { createProcessManagerForCLI } from '../../foundation/process-manager/index.js';
 import { resolveDaemonEntry } from '../../daemon/index.js';
 import {
@@ -41,7 +43,7 @@ export async function statusCommand(deps: StatusCommandDeps): Promise<void> {
   requireMotionAccess(getCapturedCliMotionAccess('read'), 'read', 'status');
   deps.rootConfig.loadGlobal();
 
-  const motionDir = getNamedSubrootDir(MOTION_CLAW_ID);
+  const motionDir = getCliNamedSubrootDir(MOTION_CLAW_ID);
   const baseDir = path.dirname(motionDir);
   const audit = actionAuditFor(baseDir, deps);
   const pm = createProcessManagerForCLI({ ...deps, baseDir });

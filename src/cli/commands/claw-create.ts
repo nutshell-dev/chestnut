@@ -2,7 +2,9 @@
  * @module L6.CLI.Claw.Create
  */
 
-import { getClawConfigPath, makeClawId } from '../../foundation/claw-identity/index.js';
+import { makeClawId } from '../../foundation/claw-identity/index.js';
+import { getCliClawConfigPath } from '../instance-root.js';
+
 import { MOTION_CLAW_ID } from '../../core/claw-topology/index.js';
 import { resolveClawTarget } from './claw-target.js';
 import {
@@ -29,7 +31,7 @@ export async function createCommand(deps: ClawCreateCommandDeps, name: string, o
   }
 
   // Friendly pre-check（诊断用 + legacy 已发布 claw 只读拒绝；创建权由下方 claim 裁决）
-  const configPath = getClawConfigPath(name);
+  const configPath = getCliClawConfigPath(name);
   if (deps.rootConfig.loadClaw(configPath) !== undefined) {
     throw new CliError(`Claw "${name}" already exists`);
   }

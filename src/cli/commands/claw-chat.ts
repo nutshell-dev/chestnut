@@ -2,8 +2,9 @@
  * @module L6.CLI.Claw.Chat
  */
 
-import { getChestnutRoot } from '../../foundation/claw-identity/index.js';
 import { resolveClawDaemonDir, resolveClawLocation } from '../../core/claw-topology/index.js';
+import { getCliChestnutRoot } from '../instance-root.js';
+
 import { assertPublishedClaw } from './claw-target.js';
 // phase 1874 Step B: viewport 独立模块入口（CLIProcess 只经 barrel 消费）
 import { runChatViewport, createViewportAudit } from '../../viewport/index.js';
@@ -28,7 +29,7 @@ export async function chatCommand(deps: ClawCommandDeps, name: string): Promise<
     audit: systemAudit,
     fsFactory: deps.fsFactory,
     ensureDaemon: async () => {
-      const baseDir = getChestnutRoot();
+      const baseDir = getCliChestnutRoot();
       const pm = createProcessManagerForCLI({ ...deps, baseDir });
       const clawId = target.clawId;
       const daemonDir = resolveClawDaemonDir(
@@ -50,7 +51,7 @@ export async function chatCommand(deps: ClawCommandDeps, name: string): Promise<
       await pm.ensureRunning(daemonDir, createDaemonSpawnOptions({
         clawId,
         agentDir: clawDir,
-        chestnutRoot: getChestnutRoot(),
+        chestnutRoot: getCliChestnutRoot(),
       }));
     },
     showRecapStream: globalConfig.viewport.show_recap_stream,

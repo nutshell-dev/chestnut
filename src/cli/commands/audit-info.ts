@@ -13,9 +13,8 @@
  */
 
 import * as path from 'path';
-import { getClawDir, getClawConfigPath } from '../../foundation/claw-identity/index.js';
-import { getNamedSubrootDir } from '../../foundation/claw-identity/index.js';
-import { getChestnutRoot } from '../../foundation/claw-identity/index.js';
+import { getCliChestnutRoot, getCliClawConfigPath, getCliClawDir, getCliNamedSubrootDir } from '../instance-root.js';
+
 import { MOTION_CLAW_ID } from '../../core/claw-topology/index.js';
 import { CliError } from '../errors.js';
 import {
@@ -27,7 +26,6 @@ import {
 import type { AuditCommandDeps } from './audit-command-deps.js';
 import { DEFAULT_CLI_OUTPUT } from '../output.js';
 import { WORKSPACE_AUDIT_SCOPE } from './audit-query.js';
-
 
 import _snapshotJson from '../audit-events.snapshot.json' with { type: 'json' };
 const snapshotJson = _snapshotJson as SnapshotJson;
@@ -46,7 +44,7 @@ export async function auditInfoCommand(
 
   const isWorkspace = opts.claw === WORKSPACE_AUDIT_SCOPE;
   const isMotion = opts.claw === MOTION_CLAW_ID;
-  if (!isWorkspace && !isMotion && deps.rootConfig.loadClaw(getClawConfigPath(opts.claw)) === undefined) {
+  if (!isWorkspace && !isMotion && deps.rootConfig.loadClaw(getCliClawConfigPath(opts.claw)) === undefined) {
     throw new CliError(`Claw "${opts.claw}" does not exist`);
   }
 
@@ -56,7 +54,7 @@ export async function auditInfoCommand(
     return;
   }
 
-  const clawDir = isMotion ? getNamedSubrootDir(MOTION_CLAW_ID) : getClawDir(opts.claw);
+  const clawDir = isMotion ? getCliNamedSubrootDir(MOTION_CLAW_ID) : getCliClawDir(opts.claw);
   const fs = deps.fsFactory(clawDir);
   const files = listAuditFiles(fs, clawDir);
   const pendingDumps = listPendingFallbackDumps();
@@ -113,7 +111,7 @@ function auditInfoWorkspaceScope(
   snapshot: SnapshotJson,
 ): void {
   const { stdout } = deps.output ?? DEFAULT_CLI_OUTPUT;
-  const chestnutRoot = getChestnutRoot();
+  const chestnutRoot = getCliChestnutRoot();
   const segments = listWorkspaceAuditSegments(deps.fsFactory, chestnutRoot);
   const pendingDumps = listPendingFallbackDumps();
 

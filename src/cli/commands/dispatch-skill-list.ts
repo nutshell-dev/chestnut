@@ -16,8 +16,9 @@
  * Exit code semantics（同 audit 只读族）：0 = success / 1 = CliError only。
  */
 
-import { getChestnutRoot } from '../../foundation/claw-identity/index.js';
 import { SkillVersionError, type createSkillVersions } from '../../core/evolution-system/index.js';
+import { getCliChestnutRoot } from '../instance-root.js';
+
 import type { AuditLog } from '../../foundation/audit/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { CliError } from '../errors.js';
@@ -43,7 +44,7 @@ export async function dispatchSkillListCommand(
   requireMotionAccess(getCapturedCliMotionAccess('read'), 'read', 'dispatch-skill/list');
   let summary: string;
   try {
-    const versions = await createDispatchVersions(deps, getChestnutRoot(), extraDeps?.audit, extraDeps?.createSkillVersions);
+    const versions = await createDispatchVersions(deps, getCliChestnutRoot(), extraDeps?.audit, extraDeps?.createSkillVersions);
     summary = await versions.formatPublishedForContext();
   } catch (e) {
     if (e instanceof SkillVersionError) {

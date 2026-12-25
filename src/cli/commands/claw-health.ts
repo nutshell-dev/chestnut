@@ -4,7 +4,8 @@
  */
 
 import { resolveClawDaemonDir } from '../../core/claw-topology/index.js';
-import { getChestnutRoot } from '../../foundation/claw-identity/index.js';
+import { getCliChestnutRoot } from '../instance-root.js';
+
 import { assertPublishedClaw } from './claw-target.js';
 import { actionAuditFor } from '../action-scope.js';
 import { createProcessManagerForCLI } from '../../foundation/process-manager/index.js';
@@ -22,7 +23,7 @@ export async function healthCommand(deps: ClawCommandDeps, name: string, opts?: 
 
   const target = assertPublishedClaw(deps, name);
   const clawDir = target.clawDir;
-  const baseDir = getChestnutRoot();
+  const baseDir = getCliChestnutRoot();
   const clawFs = deps.fsFactory(clawDir);
 
   const processManager = createProcessManagerForCLI({ ...deps, baseDir });

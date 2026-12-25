@@ -3,7 +3,9 @@
  */
 
 import * as path from 'path';
-import { getClawDir, resolveChestnutRoot } from '../../foundation/claw-identity/index.js';
+import { getCliClawDir } from '../instance-root.js';
+
+import { resolveChestnutRoot } from '../../foundation/claw-identity/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { CLI_AUDIT_EVENTS } from '../audit-events.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
@@ -39,7 +41,7 @@ export async function contractCreateCommand(deps: { fsFactory: (baseDir: string)
   audit?.write(CLI_AUDIT_EVENTS.CONTRACT_CREATE, `claw=${clawId}`, `contract=${contractId}`, `mode=file`);
   console.log(`Contract created: ${contractId} for claw ${clawId}`);
 
-  const clawDir = getClawDir(clawId);
+  const clawDir = getCliClawDir(clawId);
   const chestnutRoot = resolveChestnutRoot(clawDir, /* isMotion */ false);
   notifyContractCreated(deps, clawDir, clawId, makeContractId(contractId), contract, chestnutRoot);
 }

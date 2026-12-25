@@ -1,5 +1,6 @@
 import type { LLMConfigurationAdmin } from '../../core/llm-configuration/index.js';
-import { getNamedSubrootDir } from '../../foundation/claw-identity/index.js';
+import { getCliNamedSubrootDir } from '../instance-root.js';
+
 import { MOTION_CLAW_ID } from '../../core/claw-topology/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
@@ -34,7 +35,7 @@ export async function executeLauncherStart(
   }
   await deps.rootConfig.migrateLLMConfiguration?.();
   await deps.llmConfiguration?.migrateLegacyApiKeys?.();
-  const motionDir = getNamedSubrootDir(MOTION_CLAW_ID);
+  const motionDir = getCliNamedSubrootDir(MOTION_CLAW_ID);
   const result = await ensureStartBootstrap(deps, runtime, {
     interactive: false,
     languageMode: 'auto',

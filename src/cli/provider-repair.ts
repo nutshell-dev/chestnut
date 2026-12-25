@@ -1,5 +1,7 @@
 /** Interactive in-place provider repair shared by config and start. */
 import type * as readline from 'node:readline';
+import { getCliChestnutRoot } from './instance-root.js';
+
 import type { RootConfigAdmin } from '../assembly/index.js';
 import {
   LegacyPresetMigrationError,
@@ -15,7 +17,7 @@ import {
   type LLMSetupDraft,
   type LLMSetupVerified,
 } from '../core/llm-configuration/index.js';
-import { getChestnutRoot } from '../foundation/claw-identity/index.js';
+
 import type { AtomicWriteResult, FileSystem } from '../foundation/fs/index.js';
 import { formatErr, newUuid } from '../foundation/node-utils/index.js';
 import { actionAuditFor } from './action-scope.js';
@@ -224,7 +226,7 @@ export async function repairProviderSlot(
     { ...initial.config.llm, revision: expectedRevision }, slot,
   ) };
   assertStableTarget(deps, slot, expected);
-  const audit = actionAuditFor(getChestnutRoot(), deps);
+  const audit = actionAuditFor(getCliChestnutRoot(), deps);
   let initialAction = options.initialAction;
 
   try {
@@ -339,7 +341,7 @@ export async function providerRepair(
     ].includes(error.code)) throw error;
     console.error(`⚠ Legacy provider requires explicit repair (${error.code} at ${error.role}); source preserved.`);
   }
-  await deps.llmConfiguration.migrateLegacyApiKeys(actionAuditFor(getChestnutRoot(), deps));
+  await deps.llmConfiguration.migrateLegacyApiKeys(actionAuditFor(getCliChestnutRoot(), deps));
   const config = deps.llmConfiguration.loadRaw();
   let resolution = resolveProviderReference(config, reference);
   if (resolution.kind === 'not_found') throw new CliError(`Provider "${reference}" not found`);

@@ -14,19 +14,19 @@ import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { clawStatusCommand } from '../../../src/cli/commands/claw-status.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { CliError } from '../../../src/cli/errors.js';
-import { getClawDir, getClawConfigPath } from '../../../src/foundation/claw-identity/index.js';
+import { getCliClawDir, getCliClawConfigPath } from '../../../src/cli/instance-root.js';
 import { STATUS_AUDIT_EVENTS } from '../../../src/core/status-service/audit-events.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { makeClawCommandDeps, type FakeClawCommandDeps } from '../../helpers/claw-command-deps.js';
 
 const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
 
-vi.mock('../../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../src/foundation/claw-identity/instance-paths.js')>();
+vi.mock('../../../src/cli/instance-root.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/cli/instance-root.js')>();
   return {
     ...actual,
-    getClawDir: vi.fn(),
-    getClawConfigPath: vi.fn(),
+    getCliClawDir: vi.fn(),
+    getCliClawConfigPath: vi.fn(),
   };
 });
 function makeAudit(): AuditLog & { events: [string, ...(string | number)[]][]; dispose: ReturnType<typeof vi.fn> } {
@@ -68,23 +68,27 @@ describe('claw-status (phase 1472 Step C)', () => {
   let consoleLogSpy: ReturnType<typeof vi.spyOn>;
   let tmpRoot: string;
   let clawDir: string;
+  const originalRoot = process.env.CHESTNUT_ROOT;
   let commandDeps: FakeClawCommandDeps;
 
   beforeEach(async () => {
     consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     tmpRoot = await createTrackedTempDir('claw-status-test-');
     clawDir = path.join(tmpRoot, '.chestnut', 'claws', 'foo');
+    process.env.CHESTNUT_ROOT = tmpRoot;
     fs.mkdirSync(clawDir, { recursive: true });
 
-    vi.mocked(getClawConfigPath).mockImplementation((name: string) => path.join('/tmp/chestnut/claws', name, 'config.yaml'));
+    vi.mocked(getCliClawConfigPath).mockImplementation((name: string) => path.join('/tmp/chestnut/claws', name, 'config.yaml'));
     commandDeps = makeClawCommandDeps(fsFactory, {
       loadClaw: (configPath) => configPath.includes('/claws/foo/') ? ({} as never) : undefined,
     });
-    vi.mocked(getClawDir).mockImplementation(() => clawDir);
+    vi.mocked(getCliClawDir).mockImplementation(() => clawDir);
   });
 
   afterEach(async () => {
     consoleLogSpy.mockRestore();
+    if (originalRoot === undefined) delete process.env.CHESTNUT_ROOT;
+    else process.env.CHESTNUT_ROOT = originalRoot;
     await cleanupTempDir(tmpRoot);
     vi.clearAllMocks();
   });

@@ -1,14 +1,11 @@
 import * as path from 'path';
+import { getCliChestnutRoot, getCliNamedSubrootDir } from './instance-root.js';
+
 import type { RootConfigAdmin } from '../assembly/index.js';
 import type { LLMConfigurationAdmin } from '../core/llm-configuration/index.js';
 import { createMotionContractActionContext, initializeClawLayout } from '../assembly/index.js';
 import { createDaemonSpawnOptions, ensureMotionLLMIdentity } from '../daemon/index.js';
-import {
-  CLAW_SPEC_FILE,
-  getChestnutRoot,
-  getNamedSubrootDir,
-  makeChestnutRoot,
-} from '../foundation/claw-identity/index.js';
+import { CLAW_SPEC_FILE, makeChestnutRoot } from '../foundation/claw-identity/index.js';
 import type { AuditLog } from '../foundation/audit/index.js';
 import type { FileSystem } from '../foundation/fs/index.js';
 import { createClawNotifier } from '../foundation/messaging/index.js';
@@ -251,7 +248,7 @@ export async function ensureStartBootstrap(
   });
   await runtime.ensureSupervision();
 
-  const motionDir = getNamedSubrootDir(MOTION_CLAW_ID);
+  const motionDir = getCliNamedSubrootDir(MOTION_CLAW_ID);
   const notifyFs = deps.fsFactory(motionDir);
   const notifyAudit = actionAuditFor(motionDir, deps);
   const notifyChestnutRoot = makeChestnutRoot(path.dirname(motionDir));
@@ -263,12 +260,12 @@ export async function ensureStartBootstrap(
   const motionSpawnOptions = createDaemonSpawnOptions({
     clawId: MOTION_CLAW_ID,
     agentDir: motionDir,
-    chestnutRoot: getChestnutRoot(),
+    chestnutRoot: getCliChestnutRoot(),
     expectedLLMIdentity: verified.snapshot.operationalIdentity,
   });
   if (!deps.fsFactory(motionDir).existsSync(CLAW_SPEC_FILE)) await motionInitCommand(deps, true);
 
-  const pm = createProcessManagerForCLI({ ...deps, baseDir: getChestnutRoot() });
+  const pm = createProcessManagerForCLI({ ...deps, baseDir: getCliChestnutRoot() });
   const motionDaemonDir = resolveClawDaemonDir(
     MOTION_CLAW_ID,
     getCapturedCliMotionAccess('start'),

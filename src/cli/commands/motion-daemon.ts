@@ -6,10 +6,11 @@
  * `clawDaemonCommand`. See phase1421 PHASE1421.md §3-4 for root cause + design.
  */
 
-import { getChestnutRoot } from '../../foundation/claw-identity/index.js';
 import * as path from 'path';
+import { getCliChestnutRoot, getCliNamedSubrootDir } from '../instance-root.js';
+
 import type { RootConfigReader } from '../../assembly/index.js';
-import { getNamedSubrootDir } from '../../foundation/claw-identity/index.js';
+
 import { actionAuditFor } from '../action-scope.js';
 import { createAgentProcessManager } from '../../foundation/process-manager/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
@@ -35,7 +36,7 @@ interface MotionDaemonDeps {
 export async function motionDaemonCommand(deps: MotionDaemonDeps, extraDeps?: { audit?: AuditLog }): Promise<void> {
   requireMotionAccess(getCapturedCliMotionAccess('start'), 'start', 'motion/daemon');
   deps.rootConfig.loadGlobal();
-  const motionDir = getNamedSubrootDir('motion');
+  const motionDir = getCliNamedSubrootDir(MOTION_CLAW_ID);
   // Motion-only callsite: motionDir = <chestnutRoot>/motion → dirname 一层即 chestnutRoot
   const baseDir = path.dirname(motionDir);
   const systemAudit = actionAuditFor(baseDir, deps);
@@ -58,7 +59,7 @@ export async function motionDaemonCommand(deps: MotionDaemonDeps, extraDeps?: { 
   const outcome = await pm.ensureRunning(motionDaemonDir, createDaemonSpawnOptions({
     clawId: MOTION_CLAW_ID,
     agentDir: motionDir,
-    chestnutRoot: getChestnutRoot(),
+    chestnutRoot: getCliChestnutRoot(),
   }));
   if (outcome.kind !== 'spawned') {
     console.warn('⚠ Motion is already running');

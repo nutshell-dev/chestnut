@@ -3,11 +3,13 @@
  */
 
 import * as path from 'path';
+import { getCliClawDir } from '../instance-root.js';
+
 import { resolveChestnutRoot } from '../../foundation/claw-identity/index.js';
 import { CONTRACT_YAML_FILE } from '../../core/contract/index.js';
 import type { ContractSystem, VerificationAssetInput } from '../../core/contract/index.js';
 import { ContractCreatePolicyViolationError } from '../../core/contract/index.js';
-import { getClawDir } from '../../foundation/claw-identity/index.js';
+
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { CLI_AUDIT_EVENTS } from '../audit-events.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
@@ -123,7 +125,7 @@ export async function contractCreateFromDirCommand(
   audit?.write(CLI_AUDIT_EVENTS.CONTRACT_CREATE, `claw=${clawId}`, `contract=${contractId}`, `mode=dir`);
   console.log(`Contract created: ${contractId} for claw ${clawId}`);
 
-  const clawDir = getClawDir(clawId);
+  const clawDir = getCliClawDir(clawId);
   const chestnutRoot = resolveChestnutRoot(clawDir, /* isMotion */ false);
   notifyContractCreated(deps, clawDir, clawId, makeContractId(contractId), contract, chestnutRoot);
 }

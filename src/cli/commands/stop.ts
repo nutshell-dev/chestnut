@@ -3,7 +3,9 @@
  */
 
 import { formatErr } from "../../foundation/node-utils/index.js";
-import { getChestnutRoot, getNamedSubrootDir, type ClawId } from '../../foundation/claw-identity/index.js';
+import { getCliChestnutRoot, getCliNamedSubrootDir } from '../instance-root.js';
+
+import { type ClawId } from '../../foundation/claw-identity/index.js';
 import {
   resolveClawDaemonDir,
   enumerateOrdinaryClaws,
@@ -60,7 +62,7 @@ export async function stopAllCommand(
   let audit: AuditLog | null = extraDeps?.audit ?? null;
   if (!audit) {
     try {
-      const motionDir = getNamedSubrootDir(MOTION_CLAW_ID);
+      const motionDir = getCliNamedSubrootDir(MOTION_CLAW_ID);
       audit = actionAuditFor(motionDir, deps);
     } catch (err) {
       console.error('Failed to construct audit for stop command:', err);
@@ -73,7 +75,7 @@ export async function stopAllCommand(
     'watchdog-action-audit',
     () => watchdogActionAudit.dispose(),
   );
-  const baseDir = getChestnutRoot();
+  const baseDir = getCliChestnutRoot();
   const stopErrors: unknown[] = [];
   const cleanupFailures: string[] = [];
   let disposeError: unknown;

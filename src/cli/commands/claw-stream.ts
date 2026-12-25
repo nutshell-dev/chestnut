@@ -14,8 +14,8 @@
  */
 
 import { resolveClawDaemonDir } from '../../core/claw-topology/index.js';
+import { getCliChestnutRoot } from '../instance-root.js';
 
-import { getChestnutRoot } from '../../foundation/claw-identity/index.js';
 import { assertPublishedClaw } from './claw-target.js';
 import { CliError } from '../errors.js';
 import { actionAuditFor } from '../action-scope.js';
@@ -83,7 +83,7 @@ export async function streamCommand(
 
   const target = assertPublishedClaw(deps, name);
 
-  const baseDir = getChestnutRoot();
+  const baseDir = getCliChestnutRoot();
   const clawDir = target.clawDir;
   const fs = deps.fsFactory(clawDir);
   // audit reused for stream reader internal failure logging; stream session itself does not emit

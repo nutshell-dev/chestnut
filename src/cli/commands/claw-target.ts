@@ -10,7 +10,9 @@
  * assertClawDirExists）。
  */
 
-import { getClawConfigPath, makeClawId } from '../../foundation/claw-identity/index.js';
+import { makeClawId } from '../../foundation/claw-identity/index.js';
+import { getCliClawConfigPath } from '../instance-root.js';
+
 import type { ClawId } from '../../foundation/claw-identity/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { MOTION_CLAW_ID, resolveClawLocation } from '../../core/claw-topology/index.js';
@@ -62,7 +64,7 @@ export function assertPublishedClaw(
     }
     return target;
   }
-  if (deps.rootConfig.loadClaw(getClawConfigPath(name)) === undefined) {
+  if (deps.rootConfig.loadClaw(getCliClawConfigPath(name)) === undefined) {
     throw new CliError(
       `Claw "${name}" does not exist${opts.notFoundHint ? `. ${opts.notFoundHint}` : ''}`,
     );

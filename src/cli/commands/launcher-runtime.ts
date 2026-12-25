@@ -1,6 +1,8 @@
 import type { RootConfigAdmin, RootConfigReader } from '../../assembly/index.js';
+import { getCliChestnutRoot, getCliNamedSubrootDir } from '../instance-root.js';
+
 import { MOTION_CLAW_ID, resolveClawDaemonDir } from '../../core/claw-topology/index.js';
-import { getChestnutRoot, getNamedSubrootDir } from '../../foundation/claw-identity/index.js';
+
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
 import type { ClawId } from '../../foundation/claw-identity/index.js';
@@ -26,7 +28,7 @@ export interface LauncherCommandDeps {
 
 export function readLauncherDaemon(deps: LauncherCommandDeps, name: ClawId = MOTION_CLAW_ID): LauncherDaemonPayload {
   try {
-    const pm = createProcessManagerForCLI({ ...deps, baseDir: getChestnutRoot() });
+    const pm = createProcessManagerForCLI({ ...deps, baseDir: getCliChestnutRoot() });
     const daemonDir = resolveClawDaemonDir(name, getCapturedCliMotionAccess('read'));
     const liveness = pm.liveness(daemonDir);
     if (liveness.kind === 'alive') {
@@ -59,7 +61,7 @@ export function readLauncherSnapshot(deps: LauncherCommandDeps, name = MOTION_CL
   const inspection = deps.rootConfig.inspectInitialization();
   const initialization = inspection.state;
   let current: ReturnType<typeof readCurrentTurnSnapshot> = { active: false, events: [], tailOffset: 0 };
-  let clawDir = getNamedSubrootDir(MOTION_CLAW_ID);
+  let clawDir = getCliNamedSubrootDir(MOTION_CLAW_ID);
   if (initialization === 'ready') {
     const target = assertPublishedClaw(deps, name);
     clawDir = target.clawDir;

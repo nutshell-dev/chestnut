@@ -5,10 +5,12 @@
  */
 
 import * as readline from 'readline';
+import { getCliNamedSubrootDir } from '../instance-root.js';
+
 import type { InitializationInspection, InitializationState, RootConfigAdmin } from '../../assembly/index.js';
 import { MOTION_CLAW_ID, requireMotionAccess } from '../../core/claw-topology/index.js';
 import { getCapturedCliMotionAccess } from '../motion-cli-guard.js';
-import { getNamedSubrootDir } from '../../foundation/claw-identity/index.js';
+
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
 import { runFirstRunSetup, runNonInteractiveFirstRun } from '../first-run-setup.js';
@@ -98,7 +100,7 @@ async function _start(deps: StartCommandDeps, runtime: StartCommandRuntime, llmO
   validateStartLLMOptions(llmOptions);
   if (deps.rootConfig.isInitialized?.()) await migrateStartLegacyApiKeys(deps);
 
-  const motionDir = getNamedSubrootDir(MOTION_CLAW_ID);
+  const motionDir = getCliNamedSubrootDir(MOTION_CLAW_ID);
   const snapshot = getInitializationSnapshot({ ...deps, audit }, motionDir);
   let needsSetup = snapshot.initialization === 'absent';
   if (snapshot.initialization === 'in_progress') {

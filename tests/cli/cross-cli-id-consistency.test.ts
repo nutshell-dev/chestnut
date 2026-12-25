@@ -4,7 +4,7 @@ import { auditQueryCommand as auditQueryCommandImpl } from '../../src/cli/comman
 import { auditLookupCommand as auditLookupCommandImpl } from '../../src/cli/commands/audit-lookup.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import type { FileSystem } from '../../src/foundation/fs/types.js';
-import { getClawDir } from '../../src/foundation/claw-identity/index.js';
+import { getCliClawDir } from '../../src/cli/instance-root.js';
 import * as fsNative from 'fs';  // phase 283: hoist 6 require('fs') calls
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 import { makeAuditCommandDeps } from '../helpers/audit-command-deps.js';
@@ -15,12 +15,12 @@ const auditQueryCommand = (_deps: { fsFactory: typeof fsFactory }, opts: Paramet
 const auditLookupCommand = (_deps: { fsFactory: typeof fsFactory }, opts: Parameters<typeof auditLookupCommandImpl>[1]) =>
   auditLookupCommandImpl(makeAuditCommandDeps(fsFactory), opts);
 
-vi.mock('../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/foundation/claw-identity/instance-paths.js')>();
+vi.mock('../../src/cli/instance-root.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/cli/instance-root.js')>();
   return {
     ...actual,
-    getClawDir: vi.fn((claw: string) => `/tmp/chestnut-test/claws/${claw}`),
-    getClawConfigPath: vi.fn((claw: string) => `/tmp/chestnut-test/claws/${claw}/config.yaml`),
+    getCliClawDir: vi.fn((claw: string) => `/tmp/chestnut-test/claws/${claw}`),
+    getCliClawConfigPath: vi.fn((claw: string) => `/tmp/chestnut-test/claws/${claw}/config.yaml`),
   };
 });
 vi.mock('../../src/foundation/config-store/index.js', async (importOriginal) => {
@@ -94,7 +94,7 @@ describe('cross-CLI id consistency (phase 152 §5.B SoT guard)', () => {
   beforeEach(() => {
     stdoutSpy.mockClear();
     stderrSpy.mockClear();
-    vi.mocked(getClawDir).mockReturnValue(fixture.clawDir);
+    vi.mocked(getCliClawDir).mockReturnValue(fixture.clawDir);
   });
 
   it('audit query --step N row contains step=N col (consistency with motion step / claw step N)', async () => {

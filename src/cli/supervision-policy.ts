@@ -20,6 +20,8 @@
  */
 
 import type { FileSystem } from '../foundation/fs/index.js';
+import { getCliChestnutRoot } from './instance-root.js';
+
 import { newUuid } from '../foundation/node-utils/index.js';
 import type { HostSupervisor, SupervisorReceipt, SupervisorRecovery } from '../foundation/supervision/index.js';
 import { ensureWatchdog, inspectWatchdogLivenessForCli, createWatchdogActionAudit, type WatchdogActionAudit } from '../watchdog/index.js';
@@ -27,7 +29,7 @@ import { withCliErrorHandling } from './with-cli-error-handling.js';
 import { createCliActionScope, setCurrentActionScope, registerActionResource, type CliActionScope } from './action-scope.js';
 import { CLI_AUDIT_EVENTS } from './audit-events.js';
 import { cliExitCodeFor, cliErrorClassFor } from './errors.js';
-import { getChestnutRoot } from '../foundation/claw-identity/index.js';
+
 import { subscribeHostProcessExit } from '../foundation/process-exec/index.js';
 
 export type SupervisionPolicy =
@@ -227,7 +229,7 @@ export function describeCliInvocation(argv: string[] = process.argv.slice(2)): {
 /** CLI 事件写入受守卫：证据面失败不改变 action 结果（console 最后手段，不静默吞）。 */
 function writeCliAuditGuarded(scope: CliActionScope, event: string, ...cols: string[]): void {
   try {
-    scope.auditFor(getChestnutRoot()).write(event, ...cols);
+    scope.auditFor(getCliChestnutRoot()).write(event, ...cols);
   } catch (err) {
     console.error(`[cli] audit write failed: ${event}: ${String(err)}`);
   }

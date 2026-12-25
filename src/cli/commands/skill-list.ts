@@ -15,8 +15,9 @@
  * Exit code semantics（同 audit 只读族）：0 = success / 1 = CliError only。
  */
 
-import { getClawConfigPath, getClawDir, getNamedSubrootDir } from '../../foundation/claw-identity/index.js';
 import { MOTION_CLAW_ID } from '../../core/claw-topology/index.js';
+import { getCliClawConfigPath, getCliClawDir, getCliNamedSubrootDir } from '../instance-root.js';
+
 import { createSkillSystem, SKILLS_DIR_DEFAULT } from '../../foundation/skill-system/index.js';
 import { noopAuditLog } from '../../foundation/audit/index.js';
 import type { RootConfigReader } from '../../assembly/index.js';
@@ -40,10 +41,10 @@ export async function skillListCommand(
   const target = opts.claw ?? MOTION_CLAW_ID;
   deps.rootConfig.loadGlobal();
   const isMotion = target === MOTION_CLAW_ID;
-  if (!isMotion && deps.rootConfig.loadClaw(getClawConfigPath(target)) === undefined) {
+  if (!isMotion && deps.rootConfig.loadClaw(getCliClawConfigPath(target)) === undefined) {
     throw new CliError(`Claw "${target}" does not exist`);
   }
-  const baseDir = isMotion ? getNamedSubrootDir(MOTION_CLAW_ID) : getClawDir(target);
+  const baseDir = isMotion ? getCliNamedSubrootDir(MOTION_CLAW_ID) : getCliClawDir(target);
   const registry = await createSkillSystem(deps.fsFactory(baseDir), SKILLS_DIR_DEFAULT, noopAuditLog);
   (deps.output ?? DEFAULT_CLI_OUTPUT).stdout.write(registry.formatForContext());
 }

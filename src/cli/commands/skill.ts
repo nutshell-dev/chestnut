@@ -10,6 +10,8 @@
  */
 
 import * as path from 'path';
+import { getCliChestnutRoot, getCliClawDir, getCliNamedSubrootDir } from '../instance-root.js';
+
 import {
   createSkillVersions,
   DISPATCH_SKILLS_SUBDIR,
@@ -17,8 +19,8 @@ import {
   type SkillVersions,
 } from '../../core/evolution-system/index.js';
 import { MOTION_CLAW_ID } from '../../core/claw-topology/index.js';
-import { getNamedSubrootDir, getChestnutRoot, type ChestnutRoot } from '../../foundation/claw-identity/index.js';
-import { CLAWSPACE_DIR, getClawDir } from '../../foundation/claw-identity/index.js';
+import { type ChestnutRoot } from '../../foundation/claw-identity/index.js';
+import { CLAWSPACE_DIR } from '../../foundation/claw-identity/index.js';
 import {
   SKILLS_DIR_DEFAULT,
   createSkillInstallations,
@@ -92,8 +94,8 @@ function bindInstallations(
   audit: AuditLog | undefined,
   localSkillsDirectory?: string,
 ): { motionDir: string; installations: SkillInstallations } {
-  const root = getChestnutRoot();
-  const motionDir = getNamedSubrootDir(MOTION_CLAW_ID);
+  const root = getCliChestnutRoot();
+  const motionDir = getCliNamedSubrootDir(MOTION_CLAW_ID);
   const installations = createSkillInstallations({
     fsFactory: deps.fsFactory,
     audit: toFullAudit(audit),
@@ -152,7 +154,7 @@ async function publishPoolSkill(
   audit: AuditLog | undefined,
   input: { name: string; sourceDir: string },
 ): Promise<void> {
-  const versions = await createDispatchVersions(deps, getChestnutRoot(), audit);
+  const versions = await createDispatchVersions(deps, getCliChestnutRoot(), audit);
   await versions.createSkill({ ...input, note: null });
 }
 
@@ -225,7 +227,7 @@ export async function skillInstallUserCommand(
  * Dispatch-pool source install: install a published dispatch skill to a self copy
  * - Source: pinned published commit of the dispatch pool (owner exportSkillVersion)
  * - Target: clawDir/skills/{skillName}/；clawId === 'motion' 时使用 Motion 特殊
- *   目录（getNamedSubrootDir('motion')，绝不写 claws/motion）——Phase 1929 Step D
+ *   目录（getCliNamedSubrootDir(MOTION_CLAW_ID)，绝不写 claws/motion）——Phase 1929 Step D
  */
 export async function skillInstallClawCommand(
   deps: { fsFactory: (baseDir: string) => FileSystem },
@@ -250,7 +252,7 @@ export async function skillInstallClawCommand(
 
   // Phase 1929 Step D：motion 是特殊目标（Motion 自有 skills），不是普通 claw
   const isMotion = clawId === MOTION_CLAW_ID;
-  const clawDir = isMotion ? getNamedSubrootDir(MOTION_CLAW_ID) : getClawDir(clawId);
+  const clawDir = isMotion ? getCliNamedSubrootDir(MOTION_CLAW_ID) : getCliClawDir(clawId);
   const targetSkillsDirectory = path.join(clawDir, SKILLS_DIR_DEFAULT);
   const clawFs = deps.fsFactory(clawDir);
   if (!isMotion && !clawFs.existsSync('.')) {
@@ -259,7 +261,7 @@ export async function skillInstallClawCommand(
 
   let exported: { destination: string; exportRoot: string; sourceVersion: string };
   try {
-    exported = await exportPoolSkillForInstall(deps, audit, skillName, getChestnutRoot());
+    exported = await exportPoolSkillForInstall(deps, audit, skillName, getCliChestnutRoot());
   } catch (error) {
     throw toCliError(error);
   }

@@ -8,7 +8,8 @@
  */
 
 import { resolveClawDaemonDir } from '../../core/claw-topology/index.js';
-import { getChestnutRoot, getClawConfigPath } from '../../foundation/claw-identity/index.js';
+import { getCliChestnutRoot, getCliClawConfigPath } from '../instance-root.js';
+
 import { assertPublishedClaw } from './claw-target.js';
 import { actionAuditFor } from '../action-scope.js';
 import { createAgentProcessManager } from '../../foundation/process-manager/index.js';
@@ -41,13 +42,13 @@ export async function clawDaemonCommand(
 ): Promise<void> {
   await deps.rootConfig.migrateLLMConfiguration?.();
   await deps.rootConfig.migrateLegacyApiKeys?.();
-  await deps.rootConfig.migrateClawLegacyApiKeys?.(getClawConfigPath(name));
+  await deps.rootConfig.migrateClawLegacyApiKeys?.(getCliClawConfigPath(name));
   deps.rootConfig.loadGlobal();
   const target = assertPublishedClaw(deps, name, {
     notFoundHint: 'Try `chestnut claw list` to see existing claws.',
   });
   const clawDir = target.clawDir;
-  const baseDir = getChestnutRoot();
+  const baseDir = getCliChestnutRoot();
   const systemAudit = actionAuditFor(baseDir, deps);
   const pm: DaemonPM = deps.processManager
     ?? createAgentProcessManager({ fsFactory: deps.fsFactory, baseDir }, systemAudit);
@@ -69,7 +70,7 @@ export async function clawDaemonCommand(
   const outcome = await pm.ensureRunning(daemonDir, createDaemonSpawnOptions({
     clawId,
     agentDir: clawDir,
-    chestnutRoot: getChestnutRoot(),
+    chestnutRoot: getCliChestnutRoot(),
   }));
   if (outcome.kind !== 'spawned') {
     console.warn(`⚠ Claw "${name}" is already running`);

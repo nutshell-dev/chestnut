@@ -4,10 +4,9 @@
  */
 
 import * as path from 'path';
-import {
-  CLAWS_DIR,
-  getChestnutRoot,
-} from '../../foundation/claw-identity/index.js';
+import { getCliChestnutRoot } from '../instance-root.js';
+
+import { CLAWS_DIR } from '../../foundation/claw-identity/index.js';
 import {
   createClawTopology,
   MOTION_CLAW_ID,
@@ -45,7 +44,6 @@ function formatField(value: FieldValue): string {
   return 'err';
 }
 
-
 /**
  * List all Claws and their status
  */
@@ -67,7 +65,7 @@ interface ClawEntry {
 export async function listCommand(deps: ClawCommandDeps, opts?: { json?: boolean; summary?: boolean }): Promise<void> {
   deps.rootConfig.loadGlobal();
 
-  const baseDir = getChestnutRoot();
+  const baseDir = getCliChestnutRoot();
 
   const processManager = createProcessManagerForCLI({ ...deps, baseDir });
   const systemAudit = actionAuditFor(baseDir, deps);

@@ -509,9 +509,9 @@ describe('audit CLI motion-aware adaptation (phase 167)', () => {
     for (const name of ['audit-query.ts', 'audit-info.ts', 'audit-lookup.ts']) {
       const content = fs.readFileSync(path.join(srcDir, name), 'utf-8');
       expect(content).toContain('MOTION_CLAW_ID');
-      expect(content).toContain('getNamedSubrootDir');
+      expect(content).toContain('getCliNamedSubrootDir');
       expect(content).toContain('isMotion');
-      expect(content).toContain('isMotion ? getNamedSubrootDir(MOTION_CLAW_ID) : getClawDir');
+      expect(content).toContain('isMotion ? getCliNamedSubrootDir(MOTION_CLAW_ID) : getCliClawDir');
     }
   });
 });

@@ -8,6 +8,8 @@ if (!process.env.CHESTNUT_ROOT) {
 }
 
 import { captureCliCallerIdentity, registerMotionCliGuard } from './motion-cli-guard.js';
+import { getCliChestnutRoot, getCliClawDir, getCliNamedSubrootDir } from './instance-root.js';
+
 // phase 1986 Step G：argv 解析前 capture 调用者身份并删除 env（spawn 的 daemon/watchdog 不继承）
 captureCliCallerIdentity();
 
@@ -51,7 +53,7 @@ import { createTaskCommand } from './commands/task.js';
 import { motionStepsCommand, motionStepCommand } from './commands/motion-steps.js';
 import { actionAuditFor } from './action-scope.js';
 import { CLI_AUDIT_EVENTS } from './audit-events.js';
-import { getChestnutRoot, getClawDir, getNamedSubrootDir } from '../foundation/claw-identity/index.js';
+
 import { MOTION_CLAW_ID } from '../core/claw-topology/index.js';
 // phase 1301 Step A：CLI composition root 只从 Assembly barrel 取 factory，
 // 在 fsFactory 定义后集中创建一次 RootConfig，index 自身 guard 与 router 共用同一实例。
@@ -110,10 +112,10 @@ program
 // phase 1986 Step G：motion CLI 调用者守卫——全局 preAction 钩子，早于一切 action/supervision/audit
 registerMotionCliGuard(program, {
   describeAccess: (clawId) => {
-    const chestnutRoot = getChestnutRoot();
+    const chestnutRoot = getCliChestnutRoot();
     const clawDir = clawId === MOTION_CLAW_ID
-      ? getNamedSubrootDir(MOTION_CLAW_ID)
-      : getClawDir(clawId);
+      ? getCliNamedSubrootDir(MOTION_CLAW_ID)
+      : getCliClawDir(clawId);
     return describeAgentExecutionAccess({
       chestnutRoot,
       clawId,
@@ -122,7 +124,7 @@ registerMotionCliGuard(program, {
     });
   },
   onDenied: (error) => {
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    const audit = actionAuditFor(getCliChestnutRoot(), { fsFactory });
     audit.write(
       CLI_AUDIT_EVENTS.MOTION_ACCESS_DENIED,
       `caller=${error.callerKind}`,
@@ -141,7 +143,7 @@ program.addCommand(createConfigCommand({ fsFactory, rootConfig, llmConfiguration
 // stop command
 rootShape(program.command('stop'), 'stop')
   .action(action('disabled', async () => {
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    const audit = actionAuditFor(getCliChestnutRoot(), { fsFactory });
     await stopAllCommand({ fsFactory }, { audit });
   }));
 
@@ -157,7 +159,7 @@ rootShape(program.command('start'), 'start')
   // commander camelCase 与 StartLLMOptions 键一致（baseUrl/apiKeyEnv/nonInteractive）
   .action(deferredRequiredAction(async (ensureSupervision, opts: import('./start-llm-gate.js').StartLLMOptions) => {
     const { startCommand } = await import('./commands/start.js');
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    const audit = actionAuditFor(getCliChestnutRoot(), { fsFactory });
     await startCommand({ fsFactory, rootConfig, llmConfiguration }, { audit, ensureSupervision }, opts ?? {});
   }));
 
@@ -165,7 +167,7 @@ rootShape(program.command('start'), 'start')
 rootShape(program.command('init'), 'init')
   .action(action('disabled', async () => {
     const { initCommand } = await import('./commands/init.js');
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    const audit = actionAuditFor(getCliChestnutRoot(), { fsFactory });
     await initCommand({ fsFactory, rootConfig, llmConfiguration }, false, { audit });
   }));
 
@@ -177,7 +179,7 @@ launcherCmd.command('setup')
   .action(action('disabled', async (opts: { json?: boolean }) => {
     if (!opts.json) throw new CliError('launcher setup requires --json');
     const { launcherSetupCommand } = await import('./commands/launcher-setup.js');
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    const audit = actionAuditFor(getCliChestnutRoot(), { fsFactory });
     await launcherSetupCommand({ fsFactory, rootConfig, llmConfiguration }, { audit });
   }));
 
@@ -196,7 +198,7 @@ launcherCmd.command('start')
   .action(deferredRequiredAction(async (ensureSupervision, opts: { json?: boolean }) => {
     if (!opts.json) throw new CliError('launcher start requires --json');
     const { launcherStartCommand } = await import('./commands/launcher-start.js');
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    const audit = actionAuditFor(getCliChestnutRoot(), { fsFactory });
     await launcherStartCommand({ fsFactory, rootConfig, llmConfiguration }, { ensureSupervision, audit });
   }));
 
@@ -286,7 +288,7 @@ const motionCmd = program
 // motion init
 motionShape(motionCmd.command('init'), 'init')
   .action(action('disabled', async () => {
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    const audit = actionAuditFor(getCliChestnutRoot(), { fsFactory });
     await motionInitCommand({ fsFactory }, false, { audit });
   }));
 
@@ -299,7 +301,7 @@ motionShape(motionCmd.command('chat'), 'chat')
 // motion stop
 motionShape(motionCmd.command('stop'), 'stop')
   .action(action('disabled', async () => {
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    const audit = actionAuditFor(getCliChestnutRoot(), { fsFactory });
     await motionStopCommand({ fsFactory }, { audit });
   }));
 
@@ -308,7 +310,7 @@ motionShape(motionCmd.command('outbox'), 'outbox')
   // runtimeLiteral（1798 边界）：运行时 default 常量留注册点字面
   .option('--limit <n>', 'Maximum messages to drain', String(DEFAULT_OUTBOX_DRAIN_LIMIT))
   .action(action('required', async (options: { limit: string }) => {
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    const audit = actionAuditFor(getCliChestnutRoot(), { fsFactory });
     const limit = parseIntOption(options.limit, '--limit must be a non-negative integer');
     await motionOutboxCommand({ fsFactory }, { limit }, { audit });
   }));
@@ -329,7 +331,7 @@ motionShape(motionCmd.command('step <n>'), 'step')
 motionShape(motionCmd.command('daemon'), 'daemon')
   .action(action('internal', async () => {
     const { motionDaemonCommand } = await import('./commands/motion-daemon.js');
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    const audit = actionAuditFor(getCliChestnutRoot(), { fsFactory });
     await motionDaemonCommand({ fsFactory, rootConfig }, { audit });
   }));
 
@@ -351,7 +353,7 @@ const contractCmd = program
 contractShape(contractCmd.command('create'), 'create')
   .action(action('required', async (opts: { claw: string; file?: string; dir?: string }) => {
     rootConfig.loadGlobal();
-    const audit = actionAuditFor(getClawDir(opts.claw), { fsFactory });
+    const audit = actionAuditFor(getCliClawDir(opts.claw), { fsFactory });
     if (opts.file && opts.dir) {
       throw new CliError('--file and --dir are mutually exclusive. Use one of --file or --dir, not both.');
     } else if (opts.file) {
@@ -382,7 +384,7 @@ contractShape(contractCmd.command('show'), 'show')
 contractShape(contractCmd.command('cancel'), 'cancel')
   .action(action('required', async (opts: { claw: string; reason: string; contract?: string }) => {
     rootConfig.loadGlobal();
-    const audit = actionAuditFor(getClawDir(opts.claw), { fsFactory });
+    const audit = actionAuditFor(getCliClawDir(opts.claw), { fsFactory });
     await contractCancelCommand({ fsFactory }, opts.claw, opts.reason, opts.contract, { audit });
   }));
 
@@ -424,7 +426,7 @@ miscShape(skillCmd.command('install [source]'), 'skill/install')
     if (opts.skill !== undefined) {
       const target = opts.claw ?? MOTION_CLAW_ID;
       rootConfig.loadGlobal();
-      const audit = actionAuditFor(target === MOTION_CLAW_ID ? getChestnutRoot() : getClawDir(target), { fsFactory });
+      const audit = actionAuditFor(target === MOTION_CLAW_ID ? getCliChestnutRoot() : getCliClawDir(target), { fsFactory });
       await skillInstallClawCommand({ fsFactory }, target, opts.skill, { audit });
       return;
     }
@@ -434,7 +436,7 @@ miscShape(skillCmd.command('install [source]'), 'skill/install')
     if (source === undefined) {
       throw new CliError('source path is required (or use --skill <name> [--claw <id>] to install a published dispatch skill)');
     }
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    const audit = actionAuditFor(getCliChestnutRoot(), { fsFactory });
     await skillInstallUserCommand({ fsFactory }, source, { audit });
   }));
 
@@ -455,7 +457,7 @@ const dispatchSkillEditCmd = dispatchSkillCmd
 
 miscShape(dispatchSkillEditCmd.command('begin <name>'), 'dispatch-skill/edit/begin')
   .action(action('required', async (name: string) => {
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    const audit = actionAuditFor(getCliChestnutRoot(), { fsFactory });
     await skillEditBeginCommand({ fsFactory }, name, { audit });
   }));
 
@@ -466,7 +468,7 @@ miscShape(dispatchSkillEditCmd.command('submit <editId>'), 'dispatch-skill/edit/
   },
 })
   .action(action('required', async (editId: string, opts: { reason?: string; actor?: string; ref?: string[] }) => {
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    const audit = actionAuditFor(getCliChestnutRoot(), { fsFactory });
     await skillEditSubmitCommand({ fsFactory }, editId, opts, { audit });
   }));
 
@@ -474,26 +476,26 @@ miscShape(dispatchSkillEditCmd.command('status <editId>'), 'dispatch-skill/edit/
   .action(action('observe_only', async (editId: string) => {
     // Phase 1929 Step F：查询入口也会经 owner 初始化/恢复/维护投影——审计随
     // action scope 统一装配释放（observe_only 仍不启动 Watchdog）
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    const audit = actionAuditFor(getCliChestnutRoot(), { fsFactory });
     await skillEditStatusCommand({ fsFactory }, editId, { audit });
   }));
 
 miscShape(dispatchSkillCmd.command('list'), 'dispatch-skill/list')
   .action(action('observe_only', async () => {
     // Phase 1929 Step F：同上——owner 维护动作的业务审计不寂寞落 noop
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    const audit = actionAuditFor(getCliChestnutRoot(), { fsFactory });
     await dispatchSkillListCommand({ fsFactory }, { audit });
   }));
 
 miscShape(dispatchSkillCmd.command('history <name>'), 'dispatch-skill/history')
   .action(action('observe_only', async (name: string) => {
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    const audit = actionAuditFor(getCliChestnutRoot(), { fsFactory });
     await skillHistoryCommand({ fsFactory }, name, { audit });
   }));
 
 miscShape(dispatchSkillCmd.command('delete <name>'), 'dispatch-skill/delete')
   .action(action('required', async (name: string) => {
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    const audit = actionAuditFor(getCliChestnutRoot(), { fsFactory });
     await dispatchSkillDeleteCommand({ fsFactory }, name, { audit });
   }));
 

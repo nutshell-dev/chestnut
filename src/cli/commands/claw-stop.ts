@@ -8,12 +8,14 @@
  */
 
 import { CliError } from '../errors.js';
+import { getCliChestnutRoot } from '../instance-root.js';
+
 import { createProcessManagerForCLI } from '../../foundation/process-manager/index.js';
 import { assertPublishedClaw } from './claw-target.js';
 import { resolveClawDaemonDir } from '../../core/claw-topology/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { CLI_AUDIT_EVENTS } from '../audit-events.js';
-import { getChestnutRoot } from '../../foundation/claw-identity/index.js';
+
 import type { ClawCommandDeps } from './claw-command-deps.js';
 import { getCapturedCliMotionAccess } from '../motion-cli-guard.js';
 
@@ -22,7 +24,7 @@ export async function stopCommand(deps: ClawCommandDeps, name: string, extraDeps
 
   const target = assertPublishedClaw(deps, name);
 
-  const processManager = createProcessManagerForCLI({ ...deps, baseDir: getChestnutRoot() });
+  const processManager = createProcessManagerForCLI({ ...deps, baseDir: getCliChestnutRoot() });
   const daemonDir = resolveClawDaemonDir(
     target.clawId,
     getCapturedCliMotionAccess('stop'),
