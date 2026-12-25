@@ -1,6 +1,7 @@
 import { formatErr } from "../../foundation/node-utils/index.js";
 import { MOTION_CLAW_ID, type ClawTopology } from '../claw-topology/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
+import { systemClock, type TimerHandle } from '../../foundation/clock/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { MEMORY_AUDIT_EVENTS } from './audit-events.js';
 import { MEMORY_DREAM_OUTPUTS_DIR } from './memory-paths.js';
@@ -592,15 +593,15 @@ type DreamWaitOutcome =
 function sleepUntilPulse(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise(resolve => {
     let done = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timer: TimerHandle | undefined;
     const finish = () => {
       if (done) return;
       done = true;
-      if (timer !== undefined) clearTimeout(timer);
+      timer?.cancel();
       signal?.removeEventListener('abort', finish);
       resolve();
     };
-    timer = setTimeout(finish, ms);
+    timer = systemClock.scheduleAfter(Math.max(0, ms), finish);
     signal?.addEventListener('abort', finish, { once: true });
     if (signal?.aborted) finish();
   });

@@ -14,6 +14,7 @@ import type { ExecHandle, ExecutionGroupTarget, ExecutionIdentity, ExecutionTerm
 import { captureExecutionTarget, ProcessExecError, resolveHostCommand } from '../../foundation/process-exec/index.js';
 import type { ExecWithHandleArgs, AsyncMigrationPolicy } from '../../foundation/command-tool/index.js';
 import { formatErr, newUuid, decodeUtf8Bytes } from '../../foundation/node-utils/index.js';
+import { systemClock } from '../../foundation/clock/index.js';
 import { EXEC_MAX_OUTPUT, EXEC_TOOL_NAME } from '../../foundation/command-tool/index.js';
 import { processExecErrorToToolResult } from '../../foundation/command-tool/index.js';
 import { formatExecOutputToolResult } from '../../foundation/command-tool/index.js';
@@ -138,8 +139,7 @@ async function raceHandle(
   signal?: AbortSignal,
 ): Promise<{ type: 'result'; value: Awaited<ExecHandle['promise']> } | { type: 'migrate' } | { type: 'abort' }> {
   const softTimeout = new Promise<'migrate'>((resolve) => {
-    const timer = setTimeout(() => resolve('migrate'), softTimeoutMs);
-    timer.unref?.();
+    systemClock.scheduleAfter(Math.max(0, softTimeoutMs), () => resolve('migrate'), { keepAlive: false });
   });
 
   const abort = signal
@@ -801,11 +801,10 @@ export function createAsyncExecWrapper(
         try {
           const remainingMs = Math.max(0, monitoredTask.migratedDeadlineMs! - Date.now());
           const hardTimeout = new Promise<never>((_, reject) => {
-            const timer = setTimeout(() => {
+            systemClock.scheduleAfter(Math.max(0, remainingMs), () => {
               hardTimerWon = true;
               reject(new Error(hardTimeoutMessage));
-            }, remainingMs);
-            timer.unref?.();
+            }, { keepAlive: false });
           });
 
           const result = await Promise.race([resolvedHandle.promise, hardTimeout]);

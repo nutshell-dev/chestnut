@@ -6,6 +6,7 @@
  */
 
 import { formatErr, newUuid, sha256Hex } from '../../foundation/node-utils/index.js';
+import { systemClock, type TimerHandle } from '../../foundation/clock/index.js';
 
 import * as path from 'path';
 
@@ -180,7 +181,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   /** Phase 1934 Step D：同任务等待处置串行化（ready/deadline 扫描互斥）。 */
   private _waitDispositionInFlight: Set<FullTaskId> = new Set();
   /** Phase 1934 Step D：等待到期检查定时器（只按本任务 expiresAt 安排）。 */
-  private _waitDeadlineTimer?: ReturnType<typeof setTimeout>;
+  private _waitDeadlineTimer: TimerHandle | undefined;
   private _waitDeadlineAt?: number;
   private fsFactory: (baseDir: string) => FileSystem;
   private readonly shortIdIndex: ShortIdIndex;
@@ -194,7 +195,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   private readonly writeInboxAsync?: WriteInboxAsync;
   private _shuttingDown = false;
   private _dispatchRunning = false;
-  private _dispatchRetryTimer?: ReturnType<typeof setTimeout>;
+  private _dispatchRetryTimer: TimerHandle | undefined;
   private _dispatchRetryResolve: (() => void) | null = null;
   private _startPromise: Promise<void> | null = null;
   /** Phase 2257 Step B: every admitted async operation, not just executingTasks. */
@@ -669,7 +670,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       }
     }
     if (this._waitDeadlineTimer) {
-      clearTimeout(this._waitDeadlineTimer);
+      this._waitDeadlineTimer.cancel();
       this._waitDeadlineTimer = undefined;
       this._waitDeadlineAt = undefined;
     }
@@ -1213,14 +1214,13 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     if (this._waitDeadlineTimer && this._waitDeadlineAt !== undefined && this._waitDeadlineAt <= expiresAt) {
       return;  // 已有更早（或同时刻）的检查安排
     }
-    if (this._waitDeadlineTimer) clearTimeout(this._waitDeadlineTimer);
+    if (this._waitDeadlineTimer) this._waitDeadlineTimer.cancel();
     this._waitDeadlineAt = expiresAt;
-    const timer = setTimeout(() => {
+    const timer = systemClock.scheduleAfter(Math.max(0, expiresAt - Date.now()), () => {
       void this._runHeldWork('wait_deadline', 'wait_deadline', () => this._onWaitDeadline()).catch(() => {
         // silent: the held-work boundary retained the deadline failure for shutdown observation.
       });
-    }, Math.max(0, expiresAt - Date.now()));
-    timer.unref?.();
+    }, { keepAlive: false });
     this._waitDeadlineTimer = timer;
   }
 
@@ -2378,11 +2378,11 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
             return;
           }
           this._dispatchRetryResolve = resolve;
-          this._dispatchRetryTimer = setTimeout(() => {
+          this._dispatchRetryTimer = systemClock.scheduleAfter(Math.max(0, DISPATCH_ERROR_RETRY_DELAY_MS), () => {
             this._dispatchRetryTimer = undefined;
             this._dispatchRetryResolve = null;
             resolve();
-          }, DISPATCH_ERROR_RETRY_DELAY_MS);
+          });
         });
       }
     }
@@ -3013,18 +3013,17 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
           });
         }
       }
-      let settleTimer: ReturnType<typeof setTimeout> | undefined;
+      let settleTimer: TimerHandle | undefined;
       const settle = await Promise.race<RunningCancelSettle>([
         state.promise.then(
           () => ({ kind: 'fulfilled' as const }),
           (error: unknown) => ({ kind: 'rejected' as const, error: formatErr(error) }),
         ),
         new Promise<RunningCancelSettle>((resolve) => {
-          settleTimer = setTimeout(() => resolve({ kind: 'timeout', timeoutMs: CANCEL_SETTLE_TIMEOUT_MS }), CANCEL_SETTLE_TIMEOUT_MS);
-          settleTimer.unref?.();
+          settleTimer = systemClock.scheduleAfter(Math.max(0, CANCEL_SETTLE_TIMEOUT_MS), () => resolve({ kind: 'timeout', timeoutMs: CANCEL_SETTLE_TIMEOUT_MS }), { keepAlive: false });
         }),
       ]);
-      if (settleTimer !== undefined) clearTimeout(settleTimer);
+      if (settleTimer !== undefined) settleTimer.cancel();
 
       if (settle.kind === 'rejected') {
         // abort 设计意是同步 cancel 不等 settle，但 reject content forensics 留痕
@@ -3205,7 +3204,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
 
     this._signalWork();
     if (this._dispatchRetryTimer) {
-      clearTimeout(this._dispatchRetryTimer);
+      this._dispatchRetryTimer.cancel();
       this._dispatchRetryTimer = undefined;
     }
     if (this._dispatchRetryResolve) {
@@ -3214,7 +3213,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       resolve();
     }
     if (this._waitDeadlineTimer) {
-      clearTimeout(this._waitDeadlineTimer);
+      this._waitDeadlineTimer.cancel();
       this._waitDeadlineTimer = undefined;
       this._waitDeadlineAt = undefined;
     }
@@ -3282,18 +3281,18 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     let snapshot = handle.snapshot();
     if (snapshot.work !== 'active') return this._outcomeForObservation(operation, snapshot);
 
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timer: TimerHandle | undefined;
     try {
       await Promise.race([
         handle.completion,
         new Promise<void>(resolve => {
-          timer = setTimeout(resolve, timeoutMs);
+          timer = systemClock.scheduleAfter(Math.max(0, timeoutMs), resolve);
         }),
       ]);
     } finally {
       // Whichever side wins, the observer timer is cleaned without aborting or
       // releasing any owner work. Later callers observe the same handle.
-      if (timer !== undefined) clearTimeout(timer);
+      if (timer !== undefined) timer.cancel();
     }
     snapshot = handle.snapshot();
     if (snapshot.work === 'active') {

@@ -9,6 +9,7 @@
  */
 
 import { formatErr } from '../../foundation/node-utils/index.js';
+import { sleep, systemClock } from '../../foundation/clock/index.js';
 import { EVENTLOOP_AUDIT_EVENTS, LOOP_INTERRUPT_CAUSES } from './audit-events.js';
 import { INTERRUPT_RECOVERY_DELAY_MS, UNKNOWN_ERROR_RECOVERY_DELAY_MS } from './constants.js';
 import type { LoopErrorContext } from './types.js';
@@ -22,16 +23,9 @@ import { isAgentLoopTerminationError } from '../agent-executor/index.js';
  * 触碰 llmRetry 状态。
  */
 function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise(resolve => {
-    if (signal?.aborted) {
-      resolve();
-      return;
-    }
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener('abort', () => {
-      clearTimeout(timer);
-      resolve();
-    }, { once: true });
+  if (signal?.aborted) return Promise.resolve();
+  return sleep(systemClock, Math.max(0, ms), { signal }).catch((err) => {
+    if (!signal?.aborted) throw err;
   });
 }
 

@@ -32,6 +32,7 @@ import { z } from 'zod';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
 import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
+import { sleep, systemClock } from '../../foundation/clock/index.js';
 
 /** claim 根目录（相对 chestnutRoot）。 */
 export const SUMMON_CREATION_CLAIMS_DIR = 'summons' as const;
@@ -237,7 +238,7 @@ export function createSummonCreationClaimStore(deps: { fs: FileSystem }): Summon
             throw new SummonCreationClaimCorruptedError(path, err);
           }
           if (err instanceof SummonCreationClaimCorruptedError && attempt < 99) {
-            await new Promise<void>(resolve => setImmediate(resolve));
+            await sleep(systemClock, 0);
             continue;
           }
           throw err;

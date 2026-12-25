@@ -13,6 +13,7 @@ import * as path from 'path';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
+import { sleep, systemClock } from '../../foundation/clock/index.js';
 import type { TurnResult } from '../runtime/index.js';
 import { STREAM_EVENT_NAMES, type StreamEvent, type StreamWriter } from '../../foundation/stream/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
@@ -601,16 +602,9 @@ export class EventLoop {
   }
 
   private _sleep(ms: number, signal?: AbortSignal): Promise<void> {
-    return new Promise(resolve => {
-      if (signal?.aborted) {
-        resolve();
-        return;
-      }
-      const timer = setTimeout(resolve, ms);
-      signal?.addEventListener('abort', () => {
-        clearTimeout(timer);
-        resolve();
-      }, { once: true });
+    if (signal?.aborted) return Promise.resolve();
+    return sleep(systemClock, Math.max(0, ms), { signal }).catch((err) => {
+      if (!signal?.aborted) throw err;
     });
   }
 

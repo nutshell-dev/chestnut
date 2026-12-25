@@ -21,6 +21,7 @@
  */
 
 import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
+import { createSystemClock, systemClock, type TimerHandle } from '../../foundation/clock/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { writeInboxAsync as defaultWriteInboxAsync } from '../../foundation/messaging/index.js';
@@ -120,12 +121,6 @@ function backoffMs(attemptNumber: number): number {
   return Math.min(DELIVERY_BACKOFF_CAP_MS, DELIVERY_BACKOFF_BASE_MS * Math.pow(2, exponent));
 }
 
-function defaultMonotonicNow(): number {
-  return typeof performance !== 'undefined' && typeof performance.now === 'function'
-    ? performance.now()
-    : Date.now();
-}
-
 export class DeliveryDriver {
   private readonly fs: FileSystem;
   private readonly auditWriter: AuditLog;
@@ -154,14 +149,16 @@ export class DeliveryDriver {
   private idleResolvers: Array<() => void> = [];
 
   constructor(private readonly deps: DeliveryDriverDeps) {
+    const defaultClock = createSystemClock();
     this.fs = deps.fs;
     this.auditWriter = deps.auditWriter;
     this.writeInbox = deps.writeInboxAsync ?? defaultWriteInboxAsync;
     this.heldWork = deps.heldWork;
     this.now = deps.now ?? (() => Date.now());
-    this.monotonicNow = deps.monotonicNow ?? defaultMonotonicNow;
-    this.setTimeoutFn = deps.setTimeoutFn ?? ((callback, ms) => setTimeout(callback, ms));
-    this.clearTimeoutFn = deps.clearTimeoutFn ?? ((timer) => clearTimeout(timer as ReturnType<typeof setTimeout>));
+    this.monotonicNow = deps.monotonicNow ?? (() => defaultClock.monotonicMs());
+    this.setTimeoutFn = deps.setTimeoutFn ?? ((callback, ms) =>
+      systemClock.scheduleAfter(Math.max(0, ms), callback, { keepAlive: false }));
+    this.clearTimeoutFn = deps.clearTimeoutFn ?? ((timer) => (timer as TimerHandle).cancel());
     this.maxConcurrentPackets = Math.max(1, deps.maxConcurrentPackets ?? DELIVERY_MAX_CONCURRENT_PACKETS);
   }
 
@@ -275,9 +272,7 @@ export class DeliveryDriver {
       this.timer = undefined;
       this.timerAtMs = null;
       void this.scanNow();
-    }, clamped);
-    const unref = (this.timer as { unref?: () => void } | undefined)?.unref;
-    if (typeof unref === 'function') unref.call(this.timer);
+    }, Math.max(0, clamped));
   }
 
   private disarmTimer(): void {

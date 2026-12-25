@@ -11,6 +11,7 @@
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
+import { createSystemClock, scheduleInterval, systemClock, type TimerHandle } from '../../foundation/clock/index.js';
 import { emitRecoveryFailed } from './audit-emit.js';
 import { readCancelIntent } from './cancel-intent.js';
 import { TASKS_QUEUES_PENDING_DIR, TASKS_QUEUES_RESULTS_DIR, TASKS_QUEUES_RUNNING_DIR } from './dirs.js';
@@ -81,7 +82,7 @@ interface TaskSchedule {
   readonly taskId: string;
   attempt: number;
   action?: 'read_evidence' | 'advance_round';
-  timer?: ReturnType<typeof setTimeout>;
+  timer?: TimerHandle;
   running: boolean;
   nextAt?: number;
   dueMonoMs?: number;
@@ -134,7 +135,7 @@ export class CancellationDriver {
   private readonly active = new Map<string, Promise<void>>();
   private stopped = false;
   private initialized = false;
-  private scanTimer?: ReturnType<typeof setInterval>;
+  private scanTimer?: TimerHandle;
   private readonly now: () => number;
   private readonly monotonicNow: () => number;
   private readonly observationSequence = new Map<string, number>();
@@ -143,11 +144,12 @@ export class CancellationDriver {
   private scanInFlight?: Promise<void>;
   private readonly failures = new Map<string, { readonly context: string; readonly error: unknown; readonly taskId?: string; readonly auditError?: unknown; readonly atMs: number }>();
   private readonly failureStore: CancellationFailureStore;
-  private failureRetryTimer?: ReturnType<typeof setTimeout>;
+  private failureRetryTimer?: TimerHandle;
 
   constructor(private readonly deps: CancellationDriverDeps) {
+    const defaultClock = createSystemClock();
     this.now = deps.now ?? Date.now;
-    this.monotonicNow = deps.monotonicNow ?? (() => performance.now());
+    this.monotonicNow = deps.monotonicNow ?? (() => defaultClock.monotonicMs());
     this.failureStore = createCancellationFailureStore({
       fs: deps.fs, auditWriter: deps.auditWriter, now: this.now,
     });
@@ -198,12 +200,11 @@ export class CancellationDriver {
     if (this.stopped) return;
     this.initialized = true;
     if (this.scanTimer === undefined) {
-      this.scanTimer = setInterval(() => {
+      this.scanTimer = scheduleInterval(systemClock, PERIODIC_SCAN_MS, () => {
         void this.scanNow().catch(error => {
           this.auditFailure('cancellation_scan', error);
         });
-      }, PERIODIC_SCAN_MS);
-      this.scanTimer.unref?.();
+      }, { keepAlive: false });
     }
   }
 
@@ -286,16 +287,16 @@ export class CancellationDriver {
   requestStop(): void {
     this.stopped = true;
     if (this.scanTimer !== undefined) {
-      clearInterval(this.scanTimer);
+      this.scanTimer.cancel();
       this.scanTimer = undefined;
     }
     if (this.failureRetryTimer !== undefined) {
-      clearTimeout(this.failureRetryTimer);
+      this.failureRetryTimer.cancel();
       this.failureRetryTimer = undefined;
     }
     for (const schedule of this.schedules.values()) {
       if (schedule.timer !== undefined) {
-        clearTimeout(schedule.timer);
+        schedule.timer.cancel();
         schedule.timer = undefined;
       }
     }
@@ -314,14 +315,14 @@ export class CancellationDriver {
   /** ATS initialization retry only; callers must drain after requestStop first. */
   resetAfterFailedInitialize(): void {
     if (this.active.size > 0) throw new Error('Cannot reset an active cancellation driver');
-    if (this.scanTimer !== undefined) clearInterval(this.scanTimer);
+    if (this.scanTimer !== undefined) this.scanTimer.cancel();
     this.scanTimer = undefined;
     for (const schedule of this.schedules.values()) {
-      if (schedule.timer !== undefined) clearTimeout(schedule.timer);
+      if (schedule.timer !== undefined) schedule.timer.cancel();
     }
     this.schedules.clear();
     this.observationSequence.clear();
-    if (this.failureRetryTimer !== undefined) clearTimeout(this.failureRetryTimer);
+    if (this.failureRetryTimer !== undefined) this.failureRetryTimer.cancel();
     this.failureRetryTimer = undefined;
     this.stopped = false;
     this.initialized = false;
@@ -339,11 +340,11 @@ export class CancellationDriver {
 
   private arm(schedule: TaskSchedule, delayMs: number, action: 'read_evidence' | 'advance_round' = 'advance_round'): void {
     if (this.stopped) return;
-    if (schedule.timer !== undefined) clearTimeout(schedule.timer);
+    if (schedule.timer !== undefined) schedule.timer.cancel();
     schedule.action = action;
     schedule.nextAt = schedule.nextAt ?? this.now() + delayMs;
     schedule.dueMonoMs = this.monotonicNow() + delayMs;
-    const timer = setTimeout(() => {
+    const timer = systemClock.scheduleAfter(Math.max(0, delayMs), () => {
       schedule.timer = undefined;
       const remaining = (schedule.dueMonoMs ?? 0) - this.monotonicNow();
       if (remaining > 0) {
@@ -355,8 +356,7 @@ export class CancellationDriver {
         return;
       }
       void this.run(schedule);
-    }, Math.max(0, delayMs));
-    timer.unref?.();
+    }, { keepAlive: false });
     schedule.timer = timer;
   }
 
@@ -497,7 +497,7 @@ export class CancellationDriver {
 
   private scheduleFailureRetry(): void {
     if (this.stopped || this.failureRetryTimer !== undefined) return;
-    this.failureRetryTimer = setTimeout(() => {
+    this.failureRetryTimer = systemClock.scheduleAfter(Math.max(0, CANCELLATION_ERROR_RECHECK_MS), () => {
       this.failureRetryTimer = undefined;
       void this.failureStore.flush().then(() => {
         if (this.failureStore.observe().unsafe.length > 0) this.scheduleFailureRetry();
@@ -506,8 +506,7 @@ export class CancellationDriver {
         this.auditFailureStoreRetry(error);
         this.scheduleFailureRetry();
       });
-    }, CANCELLATION_ERROR_RECHECK_MS);
-    this.failureRetryTimer.unref?.();
+    }, { keepAlive: false });
   }
 
   private auditFailureStoreRetry(error: unknown): void {

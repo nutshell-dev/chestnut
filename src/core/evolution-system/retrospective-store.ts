@@ -19,6 +19,7 @@
 import { formatErr, newUuid, sha256Hex } from '../../foundation/node-utils/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
+import { sleep, systemClock } from '../../foundation/clock/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import type { ContractId } from '../contract/index.js';
 import { makeContractId } from '../contract/index.js';
@@ -588,7 +589,7 @@ export class RetrospectiveStore {
           : { kind: 'creating' };
       }
       if (attempt + 1 < CLAIM_STABLE_READ_ATTEMPTS) {
-        await new Promise<void>((resolve) => { setTimeout(resolve, CLAIM_STABLE_READ_DELAY_MS); });
+        await sleep(systemClock, CLAIM_STABLE_READ_DELAY_MS);
       }
     }
     return last;
@@ -958,7 +959,7 @@ export class RetrospectiveStore {
         // silent: 仅在循环外超预算后统一抛 corrupt；半写窗口内需保留最后一次解析错误。
         lastParseErr = err;
         if (attempt + 1 < ROW_STABLE_READ_ATTEMPTS) {
-          await new Promise<void>((resolve) => { setTimeout(resolve, ROW_STABLE_READ_DELAY_MS); });
+          await sleep(systemClock, ROW_STABLE_READ_DELAY_MS);
         }
       }
     }
@@ -1162,7 +1163,7 @@ export class RetrospectiveStore {
         // silent: 半写窗口退让后重读——live writer 有限时间内落笔；超预算由循环外
         // invalid_json corrupt 显式登记（崩溃半写/真损坏 fail-closed），此处非吞错
         if (attempt + 1 < ROW_STABLE_READ_ATTEMPTS) {
-          await new Promise<void>((resolve) => { setTimeout(resolve, ROW_STABLE_READ_DELAY_MS); });
+          await sleep(systemClock, ROW_STABLE_READ_DELAY_MS);
         }
       }
     }

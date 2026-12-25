@@ -15,6 +15,7 @@ import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import type { Watcher, WatcherFactory } from '../../foundation/file-watcher/index.js';
 import { createWatcher } from '../../foundation/file-watcher/index.js';
 import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
+import { systemClock, type TimerHandle } from '../../foundation/clock/index.js';
 import type { AgentAccessBinding } from '../../foundation/tools/index.js';
 import { inspectSubagentInputAccess } from './access-binding.js';
 import { SUBAGENT_AUDIT_EVENTS } from './audit-events.js';
@@ -90,7 +91,7 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
   private currentScan?: Promise<void>;
   private pendingWake = false;
   private resolveWait?: () => void;
-  private retryTimer?: ReturnType<typeof setTimeout>;
+  private retryTimer?: TimerHandle;
   private scanFailed = false;
   private watcherFailed = false;
   private readonly applied = new Map<string, { readonly receipt: SubagentStopReceipt; readonly requestDigest: string }>();
@@ -137,7 +138,7 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
   private async closeOnce(): Promise<SubagentStopRequestDriverClose> {
     this.closed = true;
     if (this.retryTimer !== undefined) {
-      clearTimeout(this.retryTimer);
+      this.retryTimer.cancel();
       this.retryTimer = undefined;
     }
     this.wake();
@@ -205,7 +206,7 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
     const resolve = this.resolveWait;
     this.resolveWait = undefined;
     if (this.retryTimer !== undefined) {
-      clearTimeout(this.retryTimer);
+      this.retryTimer.cancel();
       this.retryTimer = undefined;
     }
     resolve?.();
@@ -456,16 +457,15 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
     await new Promise<void>(resolve => {
       this.resolveWait = resolve;
       if (ms !== undefined) {
-        this.retryTimer = setTimeout(() => {
+        this.retryTimer = systemClock.scheduleAfter(Math.max(0, ms), () => {
           this.retryTimer = undefined;
           this.resolveWait = undefined;
           resolve();
-        }, ms);
-        this.retryTimer.unref?.();
+        }, { keepAlive: false });
       }
     });
     if (this.retryTimer !== undefined) {
-      clearTimeout(this.retryTimer);
+      this.retryTimer.cancel();
       this.retryTimer = undefined;
     }
   }

@@ -15,6 +15,7 @@
  */
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
+import { sleep, systemClock } from '../../foundation/clock/index.js';
 import {
   TASKS_QUEUES_PENDING_DIR,
   TASKS_QUEUES_RUNNING_DIR,
@@ -411,7 +412,7 @@ export function createTaskCompletionReader(fs: FileSystem): TaskCompletionReader
     async read(fullId) {
       let present = await locate(fullId, fs);
       for (let attempt = 0; attempt < 2 && present.length > 1; attempt++) {
-        await new Promise(resolve => setTimeout(resolve, 5));
+        await sleep(systemClock, 5);
         present = await locate(fullId, fs);
       }
       if (present.length > 1) {

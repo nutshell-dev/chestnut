@@ -15,6 +15,7 @@
 
 import { formatErr } from "../../foundation/node-utils/index.js";
 import { ToolTimeoutError } from '../../foundation/tools/index.js';
+import { systemClock, type TimerHandle } from '../../foundation/clock/index.js';
 import { StepAbortError } from '../step-executor/index.js';
 import { llmProviderAbort } from '../../foundation/llm-provider/index.js';
 const { makeExternalAbortError } = llmProviderAbort;
@@ -55,15 +56,15 @@ export function createTimeoutController(opts: TimeoutControllerOptions): Timeout
   const remainingMs = opts.deadlineAtMs === undefined
     ? opts.timeoutMs
     : Math.max(0, opts.deadlineAtMs - Date.now());
-  const timeoutId = setTimeout(() => {
+  const timeoutId = systemClock.scheduleAfter(Math.max(0, remainingMs), () => {
     controller.abort({ type: 'turn_timeout', ms: opts.timeoutMs } satisfies TurnTimerAbortReason);
-  }, remainingMs);
+  });
 
-  let idleTimerId: ReturnType<typeof setTimeout> | undefined;
+  let idleTimerId: TimerHandle | undefined;
   const resetIdle = opts.idleTimeoutMs
     ? () => {
-        clearTimeout(idleTimerId);
-        idleTimerId = setTimeout(() => {
+        idleTimerId?.cancel();
+        idleTimerId = systemClock.scheduleAfter(Math.max(0, opts.idleTimeoutMs!), () => {
           try {
             opts.onIdleTimeout?.();
           } catch (err) {
@@ -72,7 +73,7 @@ export function createTimeoutController(opts: TimeoutControllerOptions): Timeout
             opts.sink.idleTimeoutCallbackFailed({ error: formatErr(err) });
           }
           controller.abort({ type: 'idle_timeout', ms: opts.idleTimeoutMs! } satisfies TurnTimerAbortReason);
-        }, opts.idleTimeoutMs!);
+        });
       }
     : undefined;
 
@@ -110,8 +111,8 @@ export function createTimeoutController(opts: TimeoutControllerOptions): Timeout
   });
 
   const cleanup = () => {
-    clearTimeout(timeoutId);
-    clearTimeout(idleTimerId);
+    timeoutId.cancel();
+    idleTimerId?.cancel();
     opts.externalSignal?.removeEventListener('abort', onExternalAbort);
     // 显式 abort 释放 timeoutPromise 的 signal-abort listener。正常 cleanup
     // 产生的外部 abort 不是 timeout，不得污染 TIMEOUT_REJECTION audit。

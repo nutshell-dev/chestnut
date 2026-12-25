@@ -2,6 +2,7 @@ import type { FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import type { ToolResult } from '../../foundation/tool-protocol/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
+import { sleep, systemClock } from '../../foundation/clock/index.js';
 import type { ToolTask, FullTaskId } from './types.js';
 import { taskShortId } from './types.js';
 import { sendToolResult as defaultSendToolResult, sendFallbackResult as defaultSendFallbackResult } from './result-delivery.js';
@@ -337,7 +338,7 @@ export async function executeToolTask(
 
         // Exponential backoff: retryBaseDelayMs, retryBaseDelayMs*2, etc.
         const backoffMs = retryBaseDelayMs * Math.pow(2, attempt);
-        await new Promise(r => setTimeout(r, backoffMs));
+        await sleep(systemClock, Math.max(0, backoffMs));
 
         // Check abort signal after sleep
         if (signal.aborted) {

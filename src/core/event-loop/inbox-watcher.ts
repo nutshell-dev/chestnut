@@ -19,6 +19,7 @@ import { createWatcher } from '../../foundation/file-watcher/index.js';
 import type { Watcher } from '../../foundation/file-watcher/index.js';
 import { makeInboxTarget, MESSAGING_AUDIT_EVENTS } from '../../foundation/messaging/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
+import { systemClock, type TimerHandle } from '../../foundation/clock/index.js';
 
 /**
  * Phase 1958 Step D：inbox 等待结果的判别联合。
@@ -47,6 +48,7 @@ export function waitForInbox(
   const inboxPendingDir = makeInboxTarget(clawRoot).pendingDir;
   return new Promise(resolve => {
     let watcher: Watcher | null = null;
+    let timer: TimerHandle | undefined;
     let settled = false;
 
     // 1. Snapshot existing files
@@ -87,7 +89,7 @@ export function waitForInbox(
     const settleAndClose = async (outcome: InboxWaitResult) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      timer?.cancel();
       signal?.removeEventListener('abort', onAbort);
       try {
         await watcher?.close();
@@ -124,7 +126,7 @@ export function waitForInbox(
     };
 
     // 5. Timeout with last check；最终检查失败 = 观察失败（不是干净 timeout）
-    const timer = setTimeout(() => {
+    timer = systemClock.scheduleAfter(Math.max(0, timeoutMs), () => {
       if (settled) return;
       let outcome: InboxWaitResult = { kind: 'timeout' };
       try {
@@ -133,7 +135,7 @@ export function waitForInbox(
         outcome = { kind: 'observation_failed', error: formatErr(err), context: 'list' };
       }
       void settleAndClose(outcome);
-    }, timeoutMs);
+    });
 
     signal?.addEventListener('abort', onAbort, { once: true });
     if (signal?.aborted) {
