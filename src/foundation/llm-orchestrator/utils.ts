@@ -6,6 +6,7 @@
  * 函数无 this 依赖、纯逻辑、易测试。
  */
 
+import { sleep, systemClock } from '../clock/index.js';
 import type { llmProviderCall } from '../llm-provider/index.js';
 type LLMResponse = llmProviderCall.LLMResponse;
 type ProviderStreamChunk = llmProviderCall.ProviderStreamChunk;
@@ -30,21 +31,11 @@ import {
  * (without this, abort during backoff would wait up to 30s before responding).
  */
 export function delay(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(makeExternalAbortError(signal?.reason));
-      return;
-    }
-    let timer: ReturnType<typeof setTimeout>;
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(makeExternalAbortError(signal?.reason));
-    };
-    timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) {
+    return Promise.reject(makeExternalAbortError(signal.reason));
+  }
+  return sleep(systemClock, Math.max(0, ms), { signal }).catch(() => {
+    throw makeExternalAbortError(signal?.reason);
   });
 }
 

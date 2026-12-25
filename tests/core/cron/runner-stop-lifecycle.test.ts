@@ -239,7 +239,7 @@ describe('CronRunner stop lifecycle', () => {
     const gate = deferred();
     const sink = { write: vi.fn() };
     const handler = vi.fn(() => gate.promise);
-    const setIntervalSpy = vi.spyOn(global, 'setInterval');
+    const setTimeoutSpy = vi.spyOn(global, 'setTimeout');
     const runner = new CronRunner([hourlyJob('repeat-stop', handler)], sink);
     runner.start(1_000);
     runner.tick();
@@ -261,7 +261,7 @@ describe('CronRunner stop lifecycle', () => {
     expect(second).toBe(first);
     expect(second.completion).toBe(first.completion);
     expect(abortSpy).toHaveBeenCalledTimes(1);
-    expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+    expect(setTimeoutSpy).toHaveBeenCalledTimes(3);
     expect(handler).toHaveBeenCalledTimes(1);
 
     gate.resolve();
@@ -276,7 +276,7 @@ describe('CronRunner stop lifecycle', () => {
 
     runner.start(1_000);
     runner.tick();
-    expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+    expect(setTimeoutSpy).toHaveBeenCalledTimes(3);
     expect(handler).toHaveBeenCalledTimes(1);
     expect(abortSpy).toHaveBeenCalledTimes(1);
   });

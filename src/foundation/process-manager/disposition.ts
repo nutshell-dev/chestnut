@@ -11,6 +11,7 @@
  * further driving of that target.
  */
 import * as path from 'node:path';
+import { sleep as clockSleep, systemClock } from '../clock/index.js';
 import { newUuid } from '../node-utils/index.js';
 import {
   acquireOperationSession,
@@ -307,7 +308,7 @@ function returnKindOf(step: TerminationStep): OperationStepReturnKind {
 function sleepUntil(atMs: number, adapters: DispositionAdapters): Promise<void> {
   const now = adapters.now?.() ?? Date.now();
   const delay = Math.max(0, atMs - now);
-  const sleep = adapters.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  const sleep = adapters.sleep ?? ((ms: number) => clockSleep(systemClock, Math.max(0, ms)));
   return sleep(delay);
 }
 

@@ -1,4 +1,5 @@
 /** Neutral library observation and lock-coordinated L1 engine initialization. */
+import { sleep, systemClock } from '../clock/index.js';
 import { IGNORE_PATTERN, isFileNotFound } from '../fs/index.js';
 import { formatErr, newUuid } from '../node-utils/index.js';
 import {
@@ -239,7 +240,7 @@ async function acquireOrOpen(options: ResolvedVersionStoreOptions): Promise<Vers
     if (Date.now() >= deadline) {
       throw failure('init_failed', 'timed out waiting for library initialization; site preserved');
     }
-    await new Promise(resolve => setTimeout(resolve, VERSION_OPEN_POLL_MS));
+    await sleep(systemClock, VERSION_OPEN_POLL_MS);
   }
 }
 

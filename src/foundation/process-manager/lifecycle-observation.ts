@@ -5,6 +5,7 @@
  * Consumers re-read on notification; the stream only signals that disk facts
  * changed. Closing a subscription never changes the resource intent.
  */
+import { scheduleInterval, systemClock } from '../clock/index.js';
 import { liveness } from './alive.js';
 import { readiness } from './ready.js';
 import { readRunIntent, type IntentRead } from './run-intent.js';
@@ -145,7 +146,7 @@ export function subscribeLifecycle(
   };
 
   enqueueIfChanged(inspectLifecycle(ctx, daemonDir));
-  const timer = setInterval(() => {
+  const timer = scheduleInterval(systemClock, Math.max(1, pollIntervalMs), () => {
     if (closed) return;
     try {
       enqueueIfChanged(inspectLifecycle(ctx, daemonDir));
@@ -153,8 +154,7 @@ export function subscribeLifecycle(
       // silent: the typed inspectors deliver unknown states; an unexpected throw
       // is retried on the next poll instead of fabricating a lifecycle fact.
     }
-  }, pollIntervalMs);
-  timer.unref?.();
+  }, { keepAlive: false });
 
   const iterator = (async function* (): AsyncGenerator<LifecycleObservation> {
     while (!closed) {
@@ -172,7 +172,7 @@ export function subscribeLifecycle(
     async close() {
       if (closed) return;
       closed = true;
-      clearInterval(timer);
+      timer.cancel();
       const resolve = wake;
       wake = undefined;
       resolve?.();

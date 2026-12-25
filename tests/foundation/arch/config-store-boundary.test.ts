@@ -5,7 +5,7 @@
  * 1. 物理归属：旧位置 src/assembly/config/config-loader.ts 消失，
  *    实现位于 src/foundation/config-store/store.ts；
  * 2. 依赖方向：ConfigStore production import 只允许 bare package（含 Node
- *    builtin）、模块内部相对路径与 foundation/fs barrel；
+ *    builtin）、模块内部相对路径与已批准的 foundation barrel；
  * 3. 零上层业务符号：ConfigStore 源码（含注释）不出现
  *    assembly|root|claw|watchdog|audit|llm 文本。
  *
@@ -23,6 +23,7 @@ import {
   FS_BARREL,
   PROCESS_EXEC_BARREL,
   NODE_UTILS_BARREL,
+  CLOCK_BARREL,
   OLD_LOADER_PATH,
   stripExtension,
   collectRelativeImportEdges,
@@ -36,13 +37,14 @@ const BUSINESS_TOKEN_RE = /\b(?:assembly|root|claw|watchdog|audit|llm)\b/i;
  * ConfigStore 内部文件的一条相对 import 是否合法：
  * 只允许模块内部文件（./store.js、./errors.js）与 foundation barrel
  * （fs；Phase 1911 起 lock 活性证明/claim token 显式 ratify 消费
- * process-exec 与 node-utils barrel，同为 L1/L2a 同层依赖）。
+ * process-exec、node-utils 与 clock barrel，同为 L1/L2a 同层依赖）。
  */
 function isAllowedConfigStoreRelative(resolved: string): boolean {
   if ((resolved + path.sep).startsWith(CONFIG_STORE_DIR + path.sep)) return true;
   if (resolved === CONFIG_STORE_DIR) return true;
   const stripped = stripExtension(resolved);
-  return stripped === FS_BARREL || stripped === PROCESS_EXEC_BARREL || stripped === NODE_UTILS_BARREL;
+  return stripped === FS_BARREL || stripped === PROCESS_EXEC_BARREL
+    || stripped === NODE_UTILS_BARREL || stripped === CLOCK_BARREL;
 }
 
 describe('phase 1297: ConfigStore 物理归属', () => {
@@ -55,7 +57,7 @@ describe('phase 1297: ConfigStore 物理归属', () => {
 });
 
 describe('phase 1297: ConfigStore 依赖方向', () => {
-  it('production 相对 import 只允许模块内部与 foundation fs/process-exec/node-utils barrel', () => {
+  it('production 相对 import 只允许模块内部与批准的 foundation barrel', () => {
     const edges = collectRelativeImportEdges(CONFIG_STORE_DIR);
     const violations = edges.filter((e) => !isAllowedConfigStoreRelative(e.resolved));
     expect(violations).toEqual([]);
@@ -66,6 +68,7 @@ describe('phase 1297: ConfigStore 依赖方向', () => {
     expect(edges.some((e) => stripExtension(e.resolved) === FS_BARREL)).toBe(true);
     expect(edges.some((e) => stripExtension(e.resolved) === PROCESS_EXEC_BARREL)).toBe(true);
     expect(edges.some((e) => stripExtension(e.resolved) === NODE_UTILS_BARREL)).toBe(true);
+    expect(edges.some((e) => stripExtension(e.resolved) === CLOCK_BARREL)).toBe(true);
     expect(edges.some((e) =>
       (e.resolved + path.sep).startsWith(CONFIG_STORE_DIR + path.sep),
     )).toBe(true);
@@ -79,6 +82,7 @@ describe('phase 1297: ConfigStore 依赖方向', () => {
     expect(isAllowedConfigStoreRelative(path.resolve(dir, '../fs/index.js'))).toBe(true);
     expect(isAllowedConfigStoreRelative(path.resolve(dir, '../process-exec/index.js'))).toBe(true);
     expect(isAllowedConfigStoreRelative(path.resolve(dir, '../node-utils/index.js'))).toBe(true);
+    expect(isAllowedConfigStoreRelative(path.resolve(dir, '../clock/index.js'))).toBe(true);
     expect(isAllowedConfigStoreRelative(path.resolve(dir, './errors.js'))).toBe(true);
   });
 });

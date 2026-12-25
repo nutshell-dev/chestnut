@@ -16,10 +16,11 @@
  * （避免扩大耦合表面、防止第二套时限策略）。
  */
 
+import { sleep as clockSleep, systemClock } from '../clock/index.js';
 import { BOOT_DEADLINE_MS, SPAWN_POLL_INTERVAL_MS } from './constants.js';
 
 const sleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
+  clockSleep(systemClock, Math.max(0, ms));
 
 /**
  * 每轮观察结果：

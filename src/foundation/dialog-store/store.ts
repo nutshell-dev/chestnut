@@ -11,6 +11,7 @@ const CORRUPTED_SUBDIR = 'corrupted';
 /** Sub-directory name for isolated corrupt dialog artifacts */
 
 import * as path from 'path';
+import { sleep, systemClock } from '../clock/index.js';
 import { formatErr } from "../node-utils/index.js";
 import type { FileSystem } from '../fs/index.js';
 import { isFileNotFound } from '../fs/index.js';
@@ -323,7 +324,7 @@ export class DialogStore implements DialogSessionLifecycle, TurnRecoveryPersiste
       }
 
       if (i < maxRetries) {
-        await new Promise(r => setTimeout(r, LOAD_STABLE_RETRY_BASE_DELAY_MS * (i + 1)));
+        await sleep(systemClock, LOAD_STABLE_RETRY_BASE_DELAY_MS * (i + 1));
       }
     }
 

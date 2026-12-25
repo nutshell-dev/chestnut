@@ -11,6 +11,7 @@
  * here; E05 wires the public entrypoints onto this module.
  */
 import * as path from 'node:path';
+import { sleep as clockSleep, systemClock } from '../clock/index.js';
 import { isFileNotFound } from '../fs/index.js';
 import { formatErr } from '../node-utils/index.js';
 import {
@@ -944,7 +945,7 @@ function sleepUntil(
   const now = adapters.now?.() ?? Date.now();
   const delay = Math.max(0, atMs - now);
   const sleep = adapters.sleep ?? ctx.sleep
-    ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+    ?? ((ms: number) => clockSleep(systemClock, Math.max(0, ms)));
   return sleep(delay);
 }
 

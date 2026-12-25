@@ -1,3 +1,4 @@
+import { systemClock, type TimerHandle } from '../clock/index.js';
 import { llmProviderAbort } from '../llm-provider/index.js';
 const { makeExternalAbortError, withCombinedAbortSignal } = llmProviderAbort;
 import { formatErr, newUuid } from '../node-utils/index.js';
@@ -60,7 +61,7 @@ export class LLMProbeController {
   private probeAbort: AbortController | null = null;
   private probeCursor = 0;
   private readyListeners = new Set<() => void>();
-  private scheduleTimer?: ReturnType<typeof setTimeout>;
+  private scheduleTimer?: TimerHandle;
   private scheduleGeneration = 0;
   private closed = false;
   private closePromise: Promise<void> | null = null;
@@ -98,10 +99,10 @@ export class LLMProbeController {
     const effectiveAtMs = decision.kind === 'at' ? Math.max(atMs, decision.nextProbeAt) : atMs;
     const generation = ++this.scheduleGeneration;
     if (this.scheduleTimer !== undefined) {
-      clearTimeout(this.scheduleTimer);
+      this.scheduleTimer.cancel();
       this.scheduleTimer = undefined;
     }
-    this.scheduleTimer = setTimeout(() => {
+    this.scheduleTimer = systemClock.scheduleAfter(Math.max(0, effectiveAtMs - Date.now()), () => {
       this.scheduleTimer = undefined;
       if (generation !== this.scheduleGeneration || this.closed) return;
       const fireGeneration = this.runtime.currentView().generation;
@@ -130,7 +131,7 @@ export class LLMProbeController {
           this.scheduleAutonomousProbe(this.nextAutonomousProbeAt());
         }
       });
-    }, Math.max(0, effectiveAtMs - Date.now()));
+    });
   }
 
   getSharedRecoveryDecision(): SharedRecoveryDecision {
@@ -142,7 +143,7 @@ export class LLMProbeController {
     this.probeCursor = 0;
     this.scheduleGeneration += 1;
     if (this.scheduleTimer !== undefined) {
-      clearTimeout(this.scheduleTimer);
+      this.scheduleTimer.cancel();
       this.scheduleTimer = undefined;
     }
     this.scheduleAutonomousProbe(this.nextAutonomousProbeAt());
@@ -153,7 +154,7 @@ export class LLMProbeController {
     this.closed = true;
     this.scheduleGeneration += 1;
     if (this.scheduleTimer !== undefined) {
-      clearTimeout(this.scheduleTimer);
+      this.scheduleTimer.cancel();
       this.scheduleTimer = undefined;
     }
     this.probeAbort?.abort();

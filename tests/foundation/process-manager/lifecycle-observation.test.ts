@@ -60,7 +60,7 @@ async function nextFor(
 }
 
 beforeEach(async () => {
-  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   tempDir = await createTrackedTempDir('lifecycle-observation-');
   nodeFs = createNoFsyncFileSystem(tempDir);
   const { audit } = makeAudit();

@@ -5,6 +5,7 @@
  * phase 501: 4 interface 抽 to types.ts (C-α 极保守整理性)
  */
 
+import { systemClock, type TimerHandle } from '../clock/index.js';
 import { formatErr, newShortUuid } from "../node-utils/index.js";
 import type { llmProviderProtocol } from '../llm-provider/index.js';
 import { ExecContextImpl, cloneExecContext } from './context.js';
@@ -265,15 +266,15 @@ export class ToolExecutorImpl implements IToolExecutor {
 
     let timeoutPresentation: { reason: ToolTimeoutAbortReason; result: ToolResult } | undefined;
     let cleanupState: 'settled' | 'pending' | undefined;
-    let cleanupTimer: NodeJS.Timeout | undefined;
-    const timeoutId = setTimeout(() => {
+    let cleanupTimer: TimerHandle | undefined;
+    const timeoutId = systemClock.scheduleAfter(Math.max(0, timeoutMs), () => {
       const reason: ToolTimeoutAbortReason = { type: 'tool_timeout', ms: timeoutMs };
       const error = new ToolTimeoutError(toolName, timeoutMs);
       timeoutPresentation = { reason, result: { success: false, content: formatErr(error) } };
       cleanupState = 'settled';
       execution.markTimeout(timeoutPresentation.result, reason);
       void requestStop(reason);
-      cleanupTimer = setTimeout(() => {
+      cleanupTimer = systemClock.scheduleAfter(TOOL_EXEC_CLEANUP_BUDGET_MS, () => {
         cleanupState = 'pending';
         execution.markCleanupPending();
         ctx.auditWriter?.write(
@@ -282,8 +283,8 @@ export class ToolExecutorImpl implements IToolExecutor {
           `toolName=${toolName}`,
           `cleanup_ms=${TOOL_EXEC_CLEANUP_BUDGET_MS}`,
         );
-      }, TOOL_EXEC_CLEANUP_BUDGET_MS);
-    }, timeoutMs);
+      });
+    });
 
     const upstreamSignal = ctx.signal;
     const onUpstreamAbort = () => { void requestStop(upstreamSignal?.reason); };
@@ -291,8 +292,8 @@ export class ToolExecutorImpl implements IToolExecutor {
     if (upstreamSignal?.aborted) onUpstreamAbort();
 
     const clearExecutionControls = () => {
-      clearTimeout(timeoutId);
-      if (cleanupTimer) clearTimeout(cleanupTimer);
+      timeoutId.cancel();
+      cleanupTimer?.cancel();
       upstreamSignal?.removeEventListener('abort', onUpstreamAbort);
     };
 

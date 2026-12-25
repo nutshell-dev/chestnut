@@ -78,32 +78,32 @@ describe('CronRunner', () => {
 
   it('createCronRunner 工厂内自动 start（phase 1445 Step D 裁定②：调用方不再显式 start）', () => {
     const customTickMs = CRON_TICK_INTERVAL_MS * 2;
-    const setIntervalSpy = vi.spyOn(global, 'setInterval');
+    const setTimeoutSpy = vi.spyOn(global, 'setTimeout');
     const job: CronJob = { name: 'test', enabled: true, schedule: { type: 'hourly' }, handler: vi.fn() };
     const runner = createCronRunner([job], sink, customTickMs);
     // tickMs 经工厂参数透传到 start
-    expect(setIntervalSpy).toHaveBeenCalledTimes(1);
-    expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), customTickMs);
+    expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
+    expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), customTickMs);
     expect(sink.write).toHaveBeenCalledWith(CRON_AUDIT_EVENTS.RUNNER_STARTED, 'jobs=1');
     runner.stop();
   });
 
   it('createCronRunner 默认 tickMs = CRON_TICK_INTERVAL_MS', () => {
-    const setIntervalSpy = vi.spyOn(global, 'setInterval');
+    const setTimeoutSpy = vi.spyOn(global, 'setTimeout');
     const job: CronJob = { name: 'test', enabled: true, schedule: { type: 'hourly' }, handler: vi.fn() };
     const runner = createCronRunner([job], sink);
-    expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), CRON_TICK_INTERVAL_MS);
+    expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), CRON_TICK_INTERVAL_MS);
     runner.stop();
   });
 
   it('start is idempotent（重复调 timer 唯一）', () => {
-    const setIntervalSpy = vi.spyOn(global, 'setInterval');
+    const setTimeoutSpy = vi.spyOn(global, 'setTimeout');
     const job: CronJob = { name: 'test', enabled: true, schedule: { type: 'hourly' }, handler: vi.fn() };
     const runner = new CronRunner([job], sink);
     runner.start();
-    expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+    expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
     runner.start();
-    expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+    expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
     runner.stop();
   });
 

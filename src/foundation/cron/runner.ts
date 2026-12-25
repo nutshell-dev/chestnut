@@ -4,6 +4,7 @@
  */
 
 import { formatErr } from "../../foundation/node-utils/index.js";
+import { scheduleInterval, systemClock, type TimerHandle } from '../clock/index.js';
 import { CRON_AUDIT_EVENTS, type CronAuditEvent } from './audit-events.js';
 import { CRON_TICK_INTERVAL_MS, CRON_STOP_DRAIN_TIMEOUT_MS } from './constants.js';
 
@@ -136,7 +137,7 @@ interface CronWork {
   readonly failures: CronStopFailure[];
   handlerPromise: Promise<void> | null;
   controller: AbortController | null;
-  timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  timeoutTimer: TimerHandle | undefined;
   timeoutFiredAt: number;
   timedOut: boolean;
   stopObservationExpired: boolean;
@@ -170,7 +171,7 @@ interface CronStopState {
  * (c) 落盘 lastRunKey 引入 fs 依赖收益不抵成本。
  */
 export class CronRunner {
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: TimerHandle | null = null;
   /** phase 545: 防 stop 二次调用重 drain 30s（与 Runtime._stopped phase 522 同模式）*/
   private _stopped = false;
   private lastRunKey = new Map<string, string>(); // jobName → runKey
@@ -198,7 +199,7 @@ export class CronRunner {
   /** 启动调度器，tickIntervalMs 决定检查粒度（默认 1 秒）；关闭请求后永久封闭。 */
   start(tickIntervalMs = CRON_TICK_INTERVAL_MS): void {
     if (this._stopped || this.timer) return;
-    this.timer = setInterval(() => this.tick(), tickIntervalMs);
+    this.timer = scheduleInterval(systemClock, Math.max(1, tickIntervalMs), () => this.tick());
     this.sink.write(CRON_AUDIT_EVENTS.RUNNER_STARTED, `jobs=${this.jobs.length}`);
   }
 
@@ -210,7 +211,7 @@ export class CronRunner {
     const requestFailures: CronStopFailure[] = [];
     if (this.timer) {
       try {
-        clearInterval(this.timer);
+        this.timer.cancel();
       } catch (error) {
         requestFailures.push({ stage: 'timer_clear', error: formatErr(error) });
       }
@@ -264,15 +265,15 @@ export class CronRunner {
     const current = handle.snapshot();
     if (current.work !== 'active') return current;
 
-    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    let drainTimer: TimerHandle | undefined;
     const timeoutPromise = new Promise<'timeout'>(resolve => {
-      drainTimer = setTimeout(() => resolve('timeout'), drainTimeoutMs);
+      drainTimer = systemClock.scheduleAfter(Math.max(0, drainTimeoutMs), () => resolve('timeout'));
     });
     let winner: CronStopObservation | 'timeout';
     try {
       winner = await Promise.race([handle.completion, timeoutPromise]);
     } finally {
-      if (drainTimer !== undefined) clearTimeout(drainTimer);
+      drainTimer?.cancel();
     }
     if (winner !== 'timeout') return winner;
 
@@ -391,7 +392,7 @@ export class CronRunner {
       if (job.timeoutMs !== undefined) {
         const timeoutMs = job.timeoutMs;
         try {
-          work.timeoutTimer = setTimeout(() => this.onJobTimeout(work, timeoutMs), timeoutMs);
+          work.timeoutTimer = systemClock.scheduleAfter(Math.max(0, timeoutMs), () => this.onJobTimeout(work, timeoutMs));
         } catch (timerError) {
           // silent: timer setup failure is retained with the handler work observation.
           this.recordFailure('handler_timeout_timer', timerError, work);
@@ -447,7 +448,7 @@ export class CronRunner {
     if (work.done) return;
     if (work.timeoutTimer !== undefined) {
       this.attemptWork(work, 'handler_timeout_timer_cleanup', () => {
-        if (work.timeoutTimer !== undefined) clearTimeout(work.timeoutTimer);
+        work.timeoutTimer?.cancel();
       });
       work.timeoutTimer = undefined;
     }

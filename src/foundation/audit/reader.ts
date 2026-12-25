@@ -13,6 +13,7 @@
  */
 
 import * as path from 'path';
+import { sleep as clockSleep, systemClock } from '../clock/index.js';
 import { getHostTempDirectory, listHostTempEntriesSync, statHostTempFileSync } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
 
@@ -215,7 +216,7 @@ export function createAuditReader(
 }
 
 function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
+  return clockSleep(systemClock, Math.max(0, ms));
 }
 
 function *parseContent(content: string, opts: ReadOptions): Generator<AuditRecord> {

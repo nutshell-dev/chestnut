@@ -4,6 +4,7 @@
  * Provider recovery persistence remains behind the narrow ledger capability; this
  * module owns retry/failover/stream/hedge/idle-probe mechanics and invocation-local facts.
  */
+import { systemClock, type TimerHandle } from '../clock/index.js';
 import { llmProviderCall } from '../llm-provider/index.js';
 const { LLMContextExceededError, LLMEmptyResponseError, LLMRateLimitError, LLMStreamAbortedError, LLMTimeoutError } = llmProviderCall;
 type LLMResponse = llmProviderCall.LLMResponse;
@@ -1021,7 +1022,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       let hasContent = false;  // owner predicate: text / thinking / tool-use content
       let lastError: Error | null = null;
       let contextExceededError: Error | null = null;
-      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      let idleTimer: TimerHandle | undefined;
       let idleCtrl: AbortController | null = null;
       let cleanupSignal: (() => void) | undefined;
       for (let retryIndex = 0; retryIndex < limits.maxAttempts; retryIndex++) {
@@ -1036,8 +1037,8 @@ export class LLMInvocationExecutor implements InvocationExecutor {
           idleCtrl = idleMs ? new AbortController() : null;
           const resetIdleTimer = () => {
             if (!idleCtrl || !idleMs) return;
-            clearTimeout(idleTimer);
-            idleTimer = setTimeout(() => idleCtrl!.abort(), idleMs);
+            idleTimer?.cancel();
+            idleTimer = systemClock.scheduleAfter(Math.max(0, idleMs), () => idleCtrl!.abort());
           };
 
           const merged = mergeSignals(candidateOptions.signal, idleCtrl?.signal);
@@ -1256,7 +1257,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
           // Phase 2045 Step C：每 attempt 统一在 finally 清理 idle timer 与 merged signal
           // listener——成功、异常、break/continue 与 consumer 在内容 yield 后提前 return
           // （generator return 必经 finally）都恰好执行一次；正常/catch 路径不再各自清理。
-          clearTimeout(idleTimer);
+          (idleTimer as TimerHandle | undefined)?.cancel();
           cleanupSignal?.();
         }
       }
@@ -1363,7 +1364,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
     userSignal?: AbortSignal,
   ): Promise<{ ok: true } | { ok: false; reason: 'network_timeout' | 'auth_or_model'; error: Error }> {
     const probeCtrl = new AbortController();
-    const probeTimer = setTimeout(() => probeCtrl.abort(), timeoutMs);
+    const probeTimer: TimerHandle = systemClock.scheduleAfter(Math.max(0, timeoutMs), () => probeCtrl.abort());
     const merged = mergeSignals(userSignal, probeCtrl.signal);
     const signal = merged.signal ?? probeCtrl.signal;
     try {
@@ -1392,7 +1393,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       // 其他（含 auth/model 配置错）→ 非 transient 用户配置问题
       return { ok: false, reason: 'auth_or_model', error: e };
     } finally {
-      clearTimeout(probeTimer);
+      probeTimer.cancel();
       merged.cleanup();
     }
   }

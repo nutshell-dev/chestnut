@@ -28,6 +28,7 @@
  */
 
 import * as path from 'node:path';
+import { systemClock, type TimerHandle } from '../clock/index.js';
 import { newShortUuid } from  '../node-utils/index.js';
 import { getCurrentProcessId, subscribeHostProcessExit } from '../process-exec/index.js';
 import { formatErr } from "../node-utils/index.js";
@@ -70,7 +71,7 @@ const pendingFallback: FallbackEntry[] = [];
 let exitHandlerInstalled = false;
 let overflowMetaEmitted = false;
 // phase 367: 单次 setTimeout 替原 setInterval flushTimer; pushFallback trigger 一次、多 push 共用
-let flushMaxLatencyTimer: ReturnType<typeof setTimeout> | null = null;
+let flushMaxLatencyTimer: TimerHandle | null = null;
 const FALLBACK_FLUSH_LATENCY_MS = 5000;  // 同原 5s tick
 
 // phase 1380: drop observability counters (phase 586 D1.b ratify 顺延 + observability 补完)
@@ -179,11 +180,10 @@ function pushFallback(line: string, origin: string): void {
  */
 function ensurePeriodicFlush(): void {
   if (flushMaxLatencyTimer) return;
-  flushMaxLatencyTimer = setTimeout(() => {
+  flushMaxLatencyTimer = systemClock.scheduleAfter(FALLBACK_FLUSH_LATENCY_MS, () => {
     flushMaxLatencyTimer = null;
     dumpFallback();
-  }, FALLBACK_FLUSH_LATENCY_MS);
-  flushMaxLatencyTimer.unref();
+  }, { keepAlive: false });
 }
 
 /**
@@ -760,7 +760,7 @@ export function _resetFallbackForTest(): void {
   lastDropTs = null;
   // phase 367: 清 maxLatency timer (替原 flushTimer)
   if (flushMaxLatencyTimer) {
-    clearTimeout(flushMaxLatencyTimer);
+    flushMaxLatencyTimer.cancel();
     flushMaxLatencyTimer = null;
   }
 }

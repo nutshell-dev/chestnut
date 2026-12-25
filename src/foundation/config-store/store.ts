@@ -18,6 +18,7 @@
  */
 import * as path from 'path';
 import * as yaml from 'js-yaml';
+import { sleep, systemClock } from '../clock/index.js';
 import type { FileSystem } from '../fs/index.js';
 import {
   captureCurrentProcessRef,
@@ -481,12 +482,12 @@ async function acquireConfigLock(
     } else if (observed.kind !== 'ok') {
       lastUnqueriedRaw = null;
       if (Date.now() >= deadline) throw acquireTimeout();
-      await new Promise<void>(resolve => setTimeout(resolve, opts.pollMs));
+      await sleep(systemClock, Math.max(0, opts.pollMs));
       continue;
     } else if (!isLockProbeDue(observed.payload, opts.staleMs)) {
       lastUnqueriedRaw = null;
       if (Date.now() >= deadline) throw acquireTimeout();
-      await new Promise<void>(resolve => setTimeout(resolve, opts.pollMs));
+      await sleep(systemClock, Math.max(0, opts.pollMs));
       continue;
     } else {
       const target = targetOf(observed.payload);
@@ -537,7 +538,7 @@ async function acquireConfigLock(
       await tryReclaimDeadHolder(fs, lockName, observed.raw);
       continue;
     }
-    await new Promise<void>(resolve => setTimeout(resolve, opts.pollMs));
+    await sleep(systemClock, Math.max(0, opts.pollMs));
   }
 }
 
