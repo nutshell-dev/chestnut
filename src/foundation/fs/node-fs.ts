@@ -573,7 +573,7 @@ export class NodeFileSystem implements FileSystem {
     return wrapENOENTSync(relativePath, () => fsSync.readFileSync(absolute, 'utf-8'));
   }
 
-  readBytesSync(relativePath: string, start: number, end: number): Buffer {
+  readBytesSync(relativePath: string, start: number, end: number): Uint8Array {
     const absolute = this.resolveAndCheck(relativePath);
     return wrapENOENTSync(relativePath, () => {
       const fd = fsSync.openSync(absolute, 'r');

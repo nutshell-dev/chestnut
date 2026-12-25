@@ -15,7 +15,7 @@
 
 import type { FileSystem } from '../../foundation/fs/index.js';
 
-import { formatErr } from '../../foundation/node-utils/index.js';
+import { decodeUtf8Bytes, formatErr } from '../../foundation/node-utils/index.js';
 import { ProcessManager, describeLiveness } from '../../foundation/process-manager/index.js';
 import {
   getCurrentProcessId,
@@ -201,7 +201,7 @@ export function computeClawLastActivityAgoMs(clawFs: FileSystem, now: number): C
       const start = Math.max(0, size - AUDIT_TAIL_WINDOW_BYTES);
       const tail = clawFs.readBytesSync(file.path, start, size);
 
-      const text = tail.toString('utf8');
+      const text = decodeUtf8Bytes(tail);
       // Strip trailing newline so the last meaningful row is the final non-empty line
       const trimmed = text.endsWith('\n') ? text.slice(0, -1) : text;
       const lastLine = trimmed.slice(trimmed.lastIndexOf('\n') + 1);

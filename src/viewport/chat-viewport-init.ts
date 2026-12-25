@@ -8,6 +8,7 @@
 import { createSystemAudit } from '../foundation/audit/index.js';
 import { VIEWPORT_AUDIT_EVENTS } from './viewport-audit-events.js';
 import { isFileNotFound } from '../foundation/fs/index.js';
+import { decodeUtf8Bytes } from '../foundation/node-utils/index.js';
 import type { FileSystem } from '../foundation/fs/index.js';
 import type { AuditLog } from '../foundation/audit/index.js';
 import type { TurnTracker } from './chat-viewport-types.js';
@@ -74,7 +75,7 @@ export function initOwnStateFromHistory(deps: InitOwnStateDeps): void {
     const stat = deps.fs.statSync(deps.streamPath);
     if (stat.size === 0) return;
     const buf = deps.fs.readBytesSync(deps.streamPath, 0, stat.size);
-    const lines = buf.toString('utf-8').split('\n');
+    const lines = decodeUtf8Bytes(buf).split('\n');
     lines.pop(); // 末尾不完整行
     for (const line of lines) {
       if (!line.trim()) continue;

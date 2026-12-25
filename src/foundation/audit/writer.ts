@@ -28,7 +28,7 @@
  */
 
 import { systemClock, type TimerHandle } from '../clock/index.js';
-import { newShortUuid, getErrorCode } from '../node-utils/index.js';
+import { decodeUtf8Bytes, newShortUuid, getErrorCode } from '../node-utils/index.js';
 import { getCurrentProcessId, subscribeHostProcessExit, writeHostStderr } from '../process-exec/index.js';
 import { formatErr } from "../node-utils/index.js";
 import type {
@@ -637,7 +637,7 @@ export class AuditWriter implements AuditLog {
   private readFirstLineDate(filePath: string): RotationProbe<string | null> {
     try {
       const buf = this.fs.readBytesSync(filePath, 0, 64);
-      const text = buf.toString('utf8');
+      const text = decodeUtf8Bytes(buf);
       const nl = text.indexOf('\n');
       const firstLine = nl === -1 ? text : text.slice(0, nl);
       const m = firstLine.match(/^(\d{4}-\d{2}-\d{2})/);

@@ -1,5 +1,5 @@
 import * as path from 'path';
-import { formatErr } from "../foundation/node-utils/index.js";
+import { decodeUtf8Bytes, formatErr } from "../foundation/node-utils/index.js";
 
 import { getActiveContractTimestamp } from '../core/contract/index.js';
 import { parseStreamLines } from '../foundation/stream/index.js';
@@ -121,7 +121,7 @@ export const createClawManager = (deps: ClawManagerDeps): ClawManager => {
       if (stat.size > track.fileSize) {
         const buf = fs.readBytesSync(streamFile, track.fileSize, stat.size);
         track.fileSize += buf.length;
-        const { events, leftover } = parseStreamLines(buf.toString('utf-8'), track.leftover);
+        const { events, leftover } = parseStreamLines(decodeUtf8Bytes(buf), track.leftover);
         track.leftover = leftover;
         for (const ev of events as CliStreamEvent[]) {
           try {

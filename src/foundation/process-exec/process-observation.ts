@@ -2,7 +2,17 @@
  * Private L1 observation, not a persisted identity or authorization to terminate.
  * Raw OS facts stay inside ProcessExec; public evidence needs its own encoding.
  */
-import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
+
+export interface RawSpawnSyncResult {
+  readonly pid: number;
+  readonly output: ReadonlyArray<Uint8Array | null>;
+  readonly stdout: Uint8Array | null;
+  readonly stderr: Uint8Array | null;
+  readonly status: number | null;
+  readonly signal: string | null;
+  readonly error?: Error;
+}
 import { PROCESS_EXEC_DEFAULT_MAX_BUFFER } from './constants.js';
 import { makeProcessStartTime, type ProcessStartTime } from './process-starttime.js';
 
@@ -12,7 +22,7 @@ export const PROCESS_OBSERVATION_TIMEOUT_MS = 1000;
 export type ObservationFact =
   | { operation: 'signal0'; outcome: 'ok' }
   | { operation: 'signal0'; outcome: 'error'; error: unknown }
-  | { operation: 'start_time'; outcome: 'result'; raw: SpawnSyncReturns<Buffer> }
+  | { operation: 'start_time'; outcome: 'result'; raw: RawSpawnSyncResult }
   | { operation: 'start_time'; outcome: 'throw'; error: unknown };
 
 export type ProcessObservation =
@@ -65,7 +75,7 @@ export function observeProcess(pid: number): ProcessObservation {
   if (before === 'gone') return { kind: 'gone', pid, evidence };
   if (before === 'unknown') return { kind: 'unknown', pid, reason: 'probe_failed', evidence };
 
-  let raw: SpawnSyncReturns<Buffer> | undefined;
+  let raw: RawSpawnSyncResult | undefined;
   try {
     raw = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], {
       env: { ...process.env, LC_ALL: 'C' },

@@ -491,7 +491,7 @@ class PosixPsProcessListBackend implements ProcessListBackend {
 }
 
 export function createProcessListBackends(
-  platform = process.platform,
+  platform: string = process.platform,
 ): readonly ProcessListBackend[] {
   if (platform === 'darwin' || platform === 'linux' || platform === 'freebsd') {
     return [new PosixPsProcessListBackend()];
@@ -499,9 +499,9 @@ export function createProcessListBackends(
   return [];
 }
 
-const productionRegistries = new Map<NodeJS.Platform, readonly ProcessListBackend[]>();
+const productionRegistries = new Map<string, readonly ProcessListBackend[]>();
 
-function productionProcessListBackends(platform = process.platform): readonly ProcessListBackend[] {
+function productionProcessListBackends(platform: string = process.platform): readonly ProcessListBackend[] {
   const cached = productionRegistries.get(platform);
   if (cached) return cached;
   const backends = createProcessListBackends(platform);
@@ -509,7 +509,7 @@ function productionProcessListBackends(platform = process.platform): readonly Pr
   return backends;
 }
 
-function unsupportedHost(pattern: string, platform: NodeJS.Platform): ProcessListUnavailable {
+function unsupportedHost(pattern: string, platform: string): ProcessListUnavailable {
   return unavailable(
     pattern,
     'backend',

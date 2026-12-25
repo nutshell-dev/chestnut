@@ -10,6 +10,7 @@
  * - `io_error`：非 ENOENT 读取失败——原样携带，由 caller 决定留证（不冒充 none）。
  */
 import { isFileNotFound, type FileSystem } from '../fs/index.js';
+import { decodeUtf8Bytes } from '../node-utils/index.js';
 
 /**
  * audit.tsv 尾部读字节数（用于 readBytesSync(start, end) tail read）.
@@ -52,7 +53,7 @@ export function readLastAuditEvent(
     } else {
       const offset = stat.size - TAIL_BYTES;
       const buf = fs.readBytesSync(auditPath, offset, stat.size);
-      const chunk = buf.toString('utf-8');
+      const chunk = decodeUtf8Bytes(buf);
       // 切掉首段不完整行（offset 落在某行中间的可能）
       const newlineIdx = chunk.indexOf('\n');
       const safeChunk = newlineIdx >= 0 ? chunk.slice(newlineIdx + 1) : chunk;

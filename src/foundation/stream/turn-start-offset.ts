@@ -1,5 +1,5 @@
 import type { FileSystem } from '../fs/index.js';
-import { utf8ByteLength } from '../node-utils/index.js';
+import { decodeUtf8Bytes, utf8ByteLength } from '../node-utils/index.js';
 
 /**
  * Default scan window 字节数 - turn-start 位置 backward 搜寻预算.
@@ -30,7 +30,7 @@ export function findRecentTurnStartOffset(
   if (size === 0) return 0;
   const readStart = Math.max(0, size - scanBytes);
   const buf = fs.readBytesSync(streamPath, readStart, size);
-  const text = buf.toString('utf-8');
+  const text = decodeUtf8Bytes(buf);
   const marker = '"type":"turn_start"';
   const idx = text.lastIndexOf(marker);
   if (idx === -1) return size;

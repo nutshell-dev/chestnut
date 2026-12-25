@@ -135,7 +135,7 @@ export class NoFsyncFileSystem implements FileSystem {
   statFs(p: string): Promise<{ availableBytes: number }> { return this.delegate.statFs(p); }
   utimes(p: string, a: Date, m: Date): Promise<void> { return this.delegate.utimes(p, a, m); }
   readSync(p: string): string { return this.delegate.readSync(p); }
-  readBytesSync(p: string, s: number, e: number): Buffer { return this.delegate.readBytesSync(p, s, e); }
+  readBytesSync(p: string, s: number, e: number): Uint8Array { return this.delegate.readBytesSync(p, s, e); }
   readlinkSync(p: string): string { return this.delegate.readlinkSync(p); }
   appendSync(p: string, c: string): void { return this.delegate.appendSync(p, c); }
   statSync(p: string, o?: FileStatOptions): StatInfo { return this.delegate.statSync(p, o); }

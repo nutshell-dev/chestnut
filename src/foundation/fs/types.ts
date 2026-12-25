@@ -312,10 +312,10 @@ export interface FileSystem {
    * @param path - Relative path within configured baseDir
    * @param start - Byte offset (inclusive)
    * @param end - Byte offset (exclusive); if file shorter, returns available bytes
-   * @returns Buffer containing bytes in [start, end); length ≤ end - start
+   * @returns Uint8Array containing bytes in [start, end); length ≤ end - start
    * @throws FileNotFoundError if file doesn't exist
    */
-  readBytesSync(path: string, start: number, end: number): Buffer;
+  readBytesSync(path: string, start: number, end: number): Uint8Array;
 
   /** Raw symbolic-link target for consumers that must compare link identity exactly. */
   readlinkSync?(path: string): string;

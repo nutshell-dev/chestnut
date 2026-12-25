@@ -24,6 +24,7 @@ vi.mock('fs', async (importOriginal) => {
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
 import { writeAtomic } from '../../src/foundation/fs/atomic.js';
 import { PathGuardError, FileNotFoundError } from '../../src/foundation/fs/types.js';
+import { decodeUtf8Bytes } from '../../src/foundation/node-utils/index.js';
 
 
 describe('FileSystem', () => {
@@ -283,14 +284,14 @@ describe('FileSystem', () => {
       fs.writeAtomicSync('ascii.txt', 'hello world');
       const size = fs.statSync('ascii.txt').size;
       const buf = fs.readBytesSync('ascii.txt', 0, size);
-      expect(buf.toString('utf-8')).toBe('hello world');
+      expect(decodeUtf8Bytes(buf)).toBe('hello world');
       expect(buf.length).toBe(11);
     });
 
     it('读取字节范围 [start, end) 半开区间正确', () => {
       fs.writeAtomicSync('range.txt', 'abcdefgh');
       const buf = fs.readBytesSync('range.txt', 2, 5);
-      expect(buf.toString('utf-8')).toBe('cde');
+      expect(decodeUtf8Bytes(buf)).toBe('cde');
       expect(buf.length).toBe(3);
     });
 

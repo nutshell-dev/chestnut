@@ -1,4 +1,4 @@
-import { formatErr } from '../foundation/node-utils/index.js';
+import { decodeUtf8Bytes, formatErr } from '../foundation/node-utils/index.js';
 
 import type { FileSystem } from '../foundation/fs/index.js';
 
@@ -50,7 +50,7 @@ export function detectUncleanExit(_auditDir: string, auditWriter: AuditLog, fs: 
     const chunkSize = 4096;
     const offset = Math.max(0, stat.size - chunkSize);
     const buf = fs.readBytesSync(AUDIT_FILE, offset, stat.size);
-    const chunk = buf.toString('utf-8');
+    const chunk = decodeUtf8Bytes(buf);
       const lastLine = chunk.split('\n').filter(Boolean).at(-1) ?? '';
       const parts = lastLine.split('\t');
       // phase 1124: 兼容 phase 1125 起的 seq=N col（mirror daemon/last-exit-summary.ts:71-75）

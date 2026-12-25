@@ -16,7 +16,7 @@ import type { FileSystem } from '../fs/index.js';
 import { parseStreamLines } from './parse-stream-lines.js';
 import { findRecentTurnStartOffset } from './turn-start-offset.js';
 import type { StreamEvent } from './types.js';
-import { utf8ByteLength } from '../node-utils/index.js';
+import { decodeUtf8Bytes, utf8ByteLength } from '../node-utils/index.js';
 
 /** turn 终止事件集合（subagent 语义 owner：viewport/stream-event-types.ts）。 */
 const TURN_TERMINAL_TYPES = new Set(['turn_end', 'turn_error', 'turn_interrupted']);
@@ -44,7 +44,7 @@ export function readCurrentTurnSnapshot(fs: FileSystem, streamPath: string): Cur
   if (size === 0) return { active: false, events: [], tailOffset: 0 };
   const start = findRecentTurnStartOffset(fs, streamPath);
   if (start >= size) return { active: false, events: [], tailOffset: size };
-  const text = fs.readBytesSync(streamPath, start, size).toString('utf-8');
+  const text = decodeUtf8Bytes(fs.readBytesSync(streamPath, start, size));
   const { events, leftover } = parseStreamLines(text, '');
   const tailOffset = size - utf8ByteLength(leftover);
   if (events.some((e) => TURN_TERMINAL_TYPES.has(e.type as string))) {
