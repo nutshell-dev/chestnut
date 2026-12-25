@@ -6,7 +6,7 @@
  * recovery policy. A blocked attempt stays in active/ and the next spawn retries
  * it with the same request id; a completed attempt is moved to retired/<id>/.
  */
-import { formatErr, newUuid } from '../node-utils/index.js';
+import { formatErr, newUuid, getErrorCode } from '../node-utils/index.js';
 import { isFileNotFound, hostPath } from '../fs/index.js';
 import { PROCESS_MANAGER_AUDIT_EVENTS } from './audit-events.js';
 import { reconcileOwnedProcesses, type DispositionReceipt } from './disposition.js';
@@ -167,7 +167,7 @@ function beginAttempt(
         ctx.fs.ensureDirSync(getOrphanCleanupActiveDir(daemonDir));
         ctx.fs.writeExclusiveSync(intentPath(daemonDir), JSON.stringify(intent, null, 2));
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        if (getErrorCode(error) !== 'EEXIST') throw error;
         intent = readIntent(ctx, daemonDir);
         recovered = true;
       }

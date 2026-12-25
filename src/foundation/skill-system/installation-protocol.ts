@@ -6,7 +6,7 @@
  * 记录、接管或恢复；中断即失败，已交付目标保留其实际状态。
  */
 
-import { formatErr, newShortUuid, sha256Hex } from '../node-utils/index.js';
+import { formatErr, newShortUuid, sha256Hex, getErrorCode } from '../node-utils/index.js';
 import { copyDirectoryConfirmed, isFileNotFound, type FileSystem, hostPath } from '../fs/index.js';
 import type { AuditLog } from '../audit/index.js';
 import { SKILL_AUDIT_EVENTS } from './audit-events.js';
@@ -56,13 +56,12 @@ export function emitInstallEvent(
 /** Error → 保留 name/message/stack/code + formatErr（含 cause 链限制）。 */
 function projectError(error: unknown): unknown {
   if (error instanceof Error) {
-    const e = error as NodeJS.ErrnoException;
     return {
-      name: e.name,
-      message: e.message,
-      code: e.code,
-      stack: e.stack,
-      formatted: formatErr(e),
+      name: error.name,
+      message: error.message,
+      code: getErrorCode(error),
+      stack: error.stack,
+      formatted: formatErr(error),
     };
   }
   if (typeof error === 'object' && error !== null && 'kind' in error) {
@@ -109,7 +108,7 @@ export function installationError(
 /** 只有明确缺席（FileNotFoundError / ENOENT / ENOTDIR）才是 absent；其它 I/O 为 unknown。 */
 function isAbsentError(err: unknown): boolean {
   if (isFileNotFound(err)) return true;
-  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  const code = getErrorCode(err);
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
@@ -137,7 +136,7 @@ export function probeSourcePublishMarker(sourceFs: FileSystem): MarkerObservatio
     return { kind: 'present' };
   } catch (err) {
     if (isFileNotFound(err)) return { kind: 'absent' };
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOTDIR') return { kind: 'absent' };
+    if (getErrorCode(err) === 'ENOTDIR') return { kind: 'absent' };
     return { kind: 'unknown', error: err };
   }
 }
@@ -327,7 +326,7 @@ async function createSkillDir(
   } catch (err) {
     await parentFs.removeDir(stageName).catch((e: unknown) =>
       ctx.diagnostics.push({ stage: 'staging_cleanup', path: stageName, error: e }));
-    if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+    if (getErrorCode(err) === 'EEXIST') {
       throw installationError(ctx, 'target_exists',
         `Skill target "${destAbs}" already exists; install only creates (delete it first to replace)`,
         { evidence: [destAbs], cause: err });

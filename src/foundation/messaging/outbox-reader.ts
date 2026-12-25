@@ -10,7 +10,7 @@
  * phase 42 NEW（前置：outbox-summary 重构、消除 MLP-3 违反）。
  */
 
-import { formatErr, decodeHexUtf8 } from '../node-utils/index.js';
+import { formatErr, decodeHexUtf8, getErrorCode } from '../node-utils/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { isFileNotFound, hostPath } from '../fs/index.js';
 import { decodeProcessRef, inspectProcessRef } from '../process-exec/index.js';
@@ -555,7 +555,7 @@ export class OutboxReader {
         try {
           this.fs.writeExclusiveSync(targetPath, stageContent);
         } catch (err) {
-          if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+          if (getErrorCode(err) !== 'EEXIST') {
             emitOutboxClaimFailed(this.audit, {
               file: entry.name,
               op: 'reconcile_pending',
@@ -903,7 +903,7 @@ export class OutboxReader {
       try {
         this.fs.writeExclusiveSync(targetPath, stageContent);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST' && !isFileNotFound(error)) {
+        if (getErrorCode(error) !== 'EEXIST' && !isFileNotFound(error)) {
           await recordRecoveryIo(observationStore, this.audit, {
             operation: 'restore',
             stage: 'move',
@@ -956,7 +956,7 @@ export class OutboxReader {
         await deleteStage();
         return 'restored';
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        if (getErrorCode(err) !== 'EEXIST') throw err;
         try {
           targetContent = await read(targetPath);
         } catch (readErr) {

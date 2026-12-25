@@ -10,7 +10,7 @@
  * writers.
  */
 import { isFileNotFound, type FileSystem, hostPath } from '../fs/index.js';
-import { newUuid } from '../node-utils/index.js';
+import { newUuid, getErrorCode } from '../node-utils/index.js';
 import { getProcessStatusDir, getResourceStatePath, RESOURCE_STATE_FILE } from './paths.js';
 
 export const RESOURCE_STATE_VERSION = 2 as const;
@@ -245,7 +245,7 @@ export function ensureResourceState(
     fs.writeExclusiveSync(resourcePath, JSON.stringify(record, null, 2));
   } catch (error) {
     // silent: a lost initialization race is re-read and verified below.
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+    if (getErrorCode(error) === 'EEXIST') {
       const raced = readResourceState(fs, daemonDir);
       if (raced.kind !== 'ok') {
         return blocked(`resource-initialize-race:${resourcePath}`,

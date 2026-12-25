@@ -28,7 +28,7 @@ import {
   type ProcessRefDecode,
   type ProcessRefObservation,
 } from '../process-exec/index.js';
-import { newShortUuid } from '../node-utils/index.js';
+import { newShortUuid, getErrorCode } from '../node-utils/index.js';
 import { ConfigStoreError } from './errors.js';
 import { LockObservationWriter } from './lock-observations.js';
 
@@ -38,7 +38,7 @@ import { LockObservationWriter } from './lock-observations.js';
  */
 function formatUnknownError(error: unknown): string {
   if (error instanceof Error) {
-    const code = (error as NodeJS.ErrnoException).code;
+    const code = getErrorCode(error);
     const head = error.message || error.name || 'Error';
     return code ? `[${code}] ${head}` : head;
   }
@@ -244,7 +244,7 @@ export function writeYamlConfigExclusive(
   try {
     fs.writeExclusiveSync(basename, content);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+    if (getErrorCode(err) === 'EEXIST') {
       throw new ConfigStoreError('already_exists', `Config already exists: ${configPath}`, { cause: err });
     }
     throw err;
@@ -296,7 +296,7 @@ function observeLock(fs: FileSystem, lockName: string): LockObservation {
   try {
     raw = fs.readSync(lockName);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { kind: 'absent' };
+    if (getErrorCode(err) === 'ENOENT') return { kind: 'absent' };
     return { kind: 'unreadable' }; // 读错误 ≠ 可回收（1911：不再折叠成可删）
   }
   let parsed: unknown;
@@ -393,7 +393,7 @@ async function tryReclaimDeadHolder(
     try {
       fs.writeExclusiveSync(lockName, claimedRaw);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+      if (getErrorCode(err) === 'EEXIST') {
         throw new ConfigStoreError(
           'lock_indeterminate',
           `Config lock reclaim grabbed a newer generation and restore is blocked; ` +
@@ -467,7 +467,7 @@ async function acquireConfigLock(
       fs.writeExclusiveSync(lockName, JSON.stringify(myPayload));
       return myToken;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+      if (getErrorCode(err) !== 'EEXIST') throw err;
     }
     if (Date.now() >= deadline) throw acquireTimeout();
 
@@ -563,7 +563,7 @@ function releaseConfigLock(fs: FileSystem, lockName: string, myToken: string): C
   try {
     fs.deleteSync(lockName);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null; // 锁已不在 —— 释放目标已达成
+    if (getErrorCode(err) === 'ENOENT') return null; // 锁已不在 —— 释放目标已达成
     return new ConfigStoreError(
       'lock_lost',
       `Config lock ${lockName} release failed: ${formatUnknownError(err)}`,

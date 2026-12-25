@@ -1,4 +1,4 @@
-import { formatErr } from "../../node-utils/index.js";
+import { formatErr, getErrorCode } from "../../node-utils/index.js";
 /**
  * @module L2a.AuditLog.AuditSizeMonitor
  * @layer L2a
@@ -116,7 +116,7 @@ export async function runAuditSizeMonitor(opts: AuditSizeMonitorOptions): Promis
       opts.audit.write(
         AUDIT_SIZE_MONITOR_AUDIT_EVENTS.CHECK_FAILED,
         `path=${p}`,
-        `code=${(err as NodeJS.ErrnoException)?.code ?? 'unknown'}`,
+        `code=${getErrorCode(err) ?? 'unknown'}`,
         `error=${formatErr(err)}`,
       );
     }

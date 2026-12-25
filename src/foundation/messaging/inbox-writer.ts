@@ -5,7 +5,7 @@
  * Uses FileSystem for async, atomic writes.
  */
 
-import { formatErr, newUuid, utf8ByteLength } from "../node-utils/index.js";
+import { formatErr, newUuid, utf8ByteLength, getErrorCode } from "../node-utils/index.js";
 import type { FileSystem } from '../fs/index.js';
 import type { InboxMessage } from '../messaging/types.js';
 import { encodeInbox, parseFrontmatter } from './codec-inbox.js';
@@ -363,10 +363,10 @@ export class InboxWriter {
       if (isFileNotFound(e)) {
         return { ok: false as const, error: { kind: 'not_found', cause: e } };
       }
-      if ((e as NodeJS.ErrnoException).code === 'EACCES' || (e as NodeJS.ErrnoException).code === 'EPERM') {
+      if (getErrorCode(e) === 'EACCES' || getErrorCode(e) === 'EPERM') {
         return { ok: false as const, error: { kind: 'permission_denied', cause: e } };
       }
-      if ((e as NodeJS.ErrnoException).code === 'EIO' || (e as NodeJS.ErrnoException).code === 'EBUSY' || (e as NodeJS.ErrnoException).code === 'ENOSPC') {
+      if (getErrorCode(e) === 'EIO' || getErrorCode(e) === 'EBUSY' || getErrorCode(e) === 'ENOSPC') {
         return { ok: false as const, error: { kind: 'io_failed', cause: e } };
       }
         return { ok: false as const, error: { kind: 'read_failed', cause: e } };

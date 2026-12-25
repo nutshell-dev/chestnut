@@ -2,6 +2,7 @@ import type { ProcessEvidence } from '../process-exec/index.js';
 import { encodeProcessEvidence } from '../process-exec/index.js';
 import { MESSAGING_AUDIT_EVENTS } from './audit-events.js';
 import type { MessagingAuditSink } from './audit-sink.js';
+import { getErrorCode } from '../node-utils/index.js';
 
 export type RecoveryIoOperation = 'restore' | 'list' | 'stat' | 'read' | 'move' | 'delete';
 
@@ -26,7 +27,7 @@ export type RecoveryIoInput = Omit<RecoveryIoEvidence, 'code' | 'error'> & {
 function errorCode(error: unknown): string | undefined {
   try {
     if (typeof error !== 'object' || error === null || !('code' in error)) return undefined;
-    const code = (error as NodeJS.ErrnoException).code;
+    const code = getErrorCode(error);
     return typeof code === 'string' ? code : undefined;
   } catch {
     // Evidence encoding must not execute a hostile accessor a second time.

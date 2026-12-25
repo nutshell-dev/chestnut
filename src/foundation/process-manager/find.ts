@@ -8,6 +8,7 @@ import {
 } from '../process-exec/index.js';
 import { PROCESS_MANAGER_AUDIT_EVENTS } from './audit-events.js';
 import type { ProcessManagerContext } from './types.js';
+import { getErrorCode } from '../node-utils/index.js';
 
 function auditListFailure(
   ctx: ProcessManagerContext,
@@ -18,7 +19,7 @@ function auditListFailure(
     ? {
         name: err.cause.name,
         message: err.cause.message,
-        code: (err.cause as NodeJS.ErrnoException).code ?? null,
+        code: getErrorCode(err.cause) ?? null,
       }
     : String(err.cause);
   ctx.audit.write(

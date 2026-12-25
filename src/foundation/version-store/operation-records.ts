@@ -1,6 +1,7 @@
 /** Private persisted operation shapes and their non-trusting deserializers. */
 import { hostPath } from '../fs/index.js';
 import type { TreeId, VersionId } from '../version-engine/index.js';
+import { encodeUtf8Bytes, decodeUtf8BytesStrict } from '../node-utils/index.js';
 import {
   VersionStoreError,
   type OperationId,
@@ -225,12 +226,12 @@ function canonical(value: unknown): unknown {
 }
 
 export function serializeRecord(record: OperationRecord | CandidateRecord | WorkspaceLocatorRecord): Uint8Array {
-  return new TextEncoder().encode(JSON.stringify(canonical(record)));
+  return encodeUtf8Bytes(JSON.stringify(canonical(record)));
 }
 
 export function parseRecordBytes(payload: Uint8Array): unknown {
   try {
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload));
+    return JSON.parse(decodeUtf8BytesStrict(payload));
   } catch (cause) {
     throw new VersionStoreError('record_corrupt', 'operation slot is not valid UTF-8 JSON', {
       cause,

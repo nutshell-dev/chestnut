@@ -1,7 +1,7 @@
 /** Neutral library observation and lock-coordinated L1 engine initialization. */
 import { sleep, systemClock } from '../clock/index.js';
 import { IGNORE_PATTERN, isFileNotFound } from '../fs/index.js';
-import { formatErr, newUuid } from '../node-utils/index.js';
+import { formatErr, newUuid, getErrorCode } from '../node-utils/index.js';
 import {
   VersionEngineError,
   type VersionEngine,
@@ -228,7 +228,7 @@ async function acquireOrOpen(options: ResolvedVersionStoreOptions): Promise<Vers
       await options.fs.writeExclusive(VERSION_INIT_LOCK, newUuid());
       return null;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+      if (getErrorCode(error) !== 'EEXIST') {
         throw failure('init_failed', `initialization lock acquire failed: ${formatErr(error)}`, error);
       }
     }

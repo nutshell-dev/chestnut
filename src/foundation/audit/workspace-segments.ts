@@ -21,7 +21,7 @@
 
 import { hostPath } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
-import { formatErr } from '../node-utils/index.js';
+import { formatErr, getErrorCode } from '../node-utils/index.js';
 import { AUDIT_PATHS, AUDIT_LEGACY_PATHS } from './layout.js';
 import { createAuditReader, type AuditRecord, type ReadOptions } from './reader.js';
 
@@ -111,7 +111,7 @@ export function listWorkspaceAuditSegments(
           origin,
           path: segmentPath,
           stage: 'probe' as const,
-          code: (err as NodeJS.ErrnoException)?.code ?? 'unknown',
+          code: getErrorCode(err) ?? 'unknown',
           message: formatErr(err),
         },
       };
@@ -165,7 +165,7 @@ export async function readWorkspaceAuditMerged(
         origin: segment.origin,
         path: segment.path,
         stage: 'read',
-        code: (err as NodeJS.ErrnoException)?.code ?? 'unknown',
+        code: getErrorCode(err) ?? 'unknown',
         message: formatErr(err),
       });
     }

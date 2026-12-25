@@ -1,5 +1,5 @@
 import type { FileSystem } from '../fs/index.js';
-import { newUuid } from '../node-utils/index.js';
+import { newUuid, getErrorCode } from '../node-utils/index.js';
 import type { ClaimProcessFacts } from './claim-process-observation.js';
 import type { ClaimRecordEvidence } from './claim-record.js';
 import type { RecoveryIoEvidence } from './recovery-io-evidence.js';
@@ -100,7 +100,7 @@ const MAX_DIRECTORY_CLAIMS = 3;
 
 function isEexist(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error
-    && (error as NodeJS.ErrnoException).code === 'EEXIST';
+    && getErrorCode(error) === 'EEXIST';
 }
 
 /** Durable per-scan claim facts; no message state or recovery action is owned here. */

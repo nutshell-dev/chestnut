@@ -1,5 +1,5 @@
 import type { FileSystem } from '../fs/index.js';
-import { newUuid } from '../node-utils/index.js';
+import { newUuid, getErrorCode } from '../node-utils/index.js';
 import { captureCurrentProcessRef } from '../process-exec/index.js';
 import {
   isValidClaimOriginalName,
@@ -75,7 +75,7 @@ const MAX_DIRECTORY_CLAIMS = 3;
 
 function isEexist(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error
-    && (error as NodeJS.ErrnoException).code === 'EEXIST';
+    && getErrorCode(error) === 'EEXIST';
 }
 
 function serialize(value: unknown): string {

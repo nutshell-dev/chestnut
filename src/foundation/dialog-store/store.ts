@@ -11,7 +11,7 @@ const CORRUPTED_SUBDIR = 'corrupted';
 /** Sub-directory name for isolated corrupt dialog artifacts */
 
 import { sleep, systemClock } from '../clock/index.js';
-import { formatErr } from "../node-utils/index.js";
+import { formatErr, getErrorCode } from "../node-utils/index.js";
 import type { FileSystem } from '../fs/index.js';
 import { isFileNotFound, hostPath } from '../fs/index.js';
 
@@ -251,7 +251,7 @@ export class DialogStore implements DialogSessionLifecycle, TurnRecoveryPersiste
         this.audit.write(
           DIALOG_AUDIT_EVENTS.LOAD_FAILED,
           `file=current.json`,
-          `code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}`,
+          `code=${getErrorCode(err) ?? 'unknown'}`,
           `reason=${formatErr(err)}`,
         );
         return { source: 'io_error', error: formatErr(err), session: null };
@@ -272,7 +272,7 @@ export class DialogStore implements DialogSessionLifecycle, TurnRecoveryPersiste
       this.audit.write(
         DIALOG_AUDIT_EVENTS.LOAD_FAILED,
         `file=archive`,
-        `code=${(err as NodeJS.ErrnoException).code ?? 'unknown'}`,
+        `code=${getErrorCode(err) ?? 'unknown'}`,
         `reason=${formatErr(err)}`,
       );
       return { source: 'io_error', error: formatErr(err), session: null };

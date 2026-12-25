@@ -6,7 +6,7 @@
  * + default exclude + Q5 全英 + Q6 全扫 / overflow 落盘 / 预览 20 + Q7 cross-claw prefix）。
  */
 
-import { newShortUuid, truncateUtf8Prefix, utf8ByteLength } from '../node-utils/index.js';
+import { newShortUuid, truncateUtf8Prefix, utf8ByteLength, getErrorCode } from '../node-utils/index.js';
 import { z } from 'zod';
 import { isFileNotFound, type FileSystem, hostPath } from '../fs/index.js';
 import type { Tool, ExecContext } from '../tools/index.js';
@@ -64,7 +64,7 @@ function isExcludedName(name: string): boolean {
 
 function classifyError(err: unknown): SkipReason {
   if (err instanceof Error && 'code' in err) {
-    const code = (err as NodeJS.ErrnoException).code;
+    const code = getErrorCode(err);
     if (code === 'EACCES' || code === 'EPERM') return 'permission';
   }
   return 'io_error';

@@ -2,7 +2,7 @@
  * StreamWriter - 追加写 stream.jsonl
  */
 import type { FileSystem } from '../fs/index.js';
-import { formatErr, utf8ByteLength } from "../node-utils/index.js";
+import { formatErr, utf8ByteLength, getErrorCode } from "../node-utils/index.js";
 import {
   STREAM_FILE,
   STREAM_EVENT_NAMES,
@@ -106,7 +106,7 @@ export class StreamWriter implements StreamLog {
         'reason=ensure_reader_watcher_compat',
       );
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+      if (getErrorCode(err) === 'EEXIST') {
         // CLI cross-process append won the race — preserve raced content as start of new session
         const racedContent = this.fs.readSync(STREAM_FILE);
         this.audit.write(

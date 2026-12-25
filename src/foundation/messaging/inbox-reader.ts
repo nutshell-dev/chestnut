@@ -13,7 +13,7 @@
  * File-watching orchestration lives in Runtime (assembly layer).
  */
 
-import { formatErr, decodeHexUtf8 } from "../node-utils/index.js";
+import { formatErr, decodeHexUtf8, getErrorCode } from "../node-utils/index.js";
 import { newShortUuid } from  '../node-utils/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { isFileNotFound, hostPath } from '../fs/index.js';
@@ -73,7 +73,7 @@ class InboxReadError extends Error {
 
 function classifyErrno(err: unknown): 'ENOSPC' | 'EACCES' | 'EIO' | 'EMFILE' | 'ENOENT' | 'OTHER' {
   if (err && typeof err === 'object' && 'code' in err) {
-    const code = (err as NodeJS.ErrnoException).code;
+    const code = getErrorCode(err);
     if (code === 'ENOSPC' || code === 'EACCES' || code === 'EIO' || code === 'EMFILE' || code === 'ENOENT') {
       return code;
     }
@@ -785,7 +785,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
       try {
         this.fs.writeExclusiveSync(targetPath, stageContent);
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'EEXIST' || isFileNotFound(err)) throw err;
+        if (getErrorCode(err) === 'EEXIST' || isFileNotFound(err)) throw err;
         await recordRecoveryIo(observationStore, this.audit, {
           operation: 'restore',
           stage: 'recover_stage',
@@ -846,7 +846,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
         await deleteStage();
         return 'restored';
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        if (getErrorCode(err) !== 'EEXIST') throw err;
         // 并发写入出现了 target → 重读，fall through 到三向决策
         targetContent = await read(targetPath);
         if (targetContent === null) {
@@ -1504,7 +1504,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
       try {
         this.fs.writeExclusiveSync(targetPath, stageContent);
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'EEXIST' || isFileNotFound(err)) throw err;
+        if (getErrorCode(err) === 'EEXIST' || isFileNotFound(err)) throw err;
         await fail('restore', targetPath, err, stagePath);
         throw err;
       }
@@ -1521,7 +1521,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
         await deleteStage();
         return 'restored';
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        if (getErrorCode(err) !== 'EEXIST') throw err;
         // target appeared concurrently → re-read and fall through to Stage 3
         targetContent = await readTarget();
         if (targetContent === null) return 'vanished';

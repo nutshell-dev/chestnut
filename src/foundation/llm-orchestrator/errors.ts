@@ -15,6 +15,7 @@ const { LLMError, LLMAuthError, LLMModelNotFoundError, LLMRateLimitError, LLMQuo
 import type { llmProviderModelMeasurement } from '../llm-provider/index.js';
 type InputBudgetEvidence = llmProviderModelMeasurement.InputBudgetEvidence;
 import { llmProviderAbort } from '../llm-provider/index.js';
+import { getErrorCode } from '../node-utils/index.js';
 const { isAbortError } = llmProviderAbort;
 
 type OrchestratorErrorCode = 'LLM_ALL_PROVIDERS_FAILED' | 'LLM_CIRCUIT_BREAKER_OPEN';
@@ -115,7 +116,7 @@ function errorCodeOf(error: Error): string | undefined {
   if (error instanceof LLMError || error instanceof LLMAllProvidersFailedError || error instanceof LLMCircuitBreakerOpenError) {
     return error.code;
   }
-  const code = (error as NodeJS.ErrnoException).code;
+  const code = getErrorCode(error);
   return typeof code === 'string' ? code : undefined;
 }
 

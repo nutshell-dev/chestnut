@@ -13,7 +13,7 @@
  *      exact frozen generation through the same stepwise stop/retire actions.
  */
 import { getCurrentProcessId } from '../process-exec/index.js';
-import { formatErr, newUuid } from '../node-utils/index.js';
+import { formatErr, newUuid, getErrorCode } from '../node-utils/index.js';
 import { BOOT_DEADLINE_MS } from './constants.js';
 import { awaitReadyConvergence } from './ready-convergence.js';
 import { PROCESS_MANAGER_AUDIT_EVENTS } from './audit-events.js';
@@ -354,7 +354,7 @@ export async function spawnProcess(
       `generation=${generationId}`,
       `command=${options.command}`,
       `reason=${formatErr(error)}`,
-      `code=${(error as NodeJS.ErrnoException).code ?? 'unknown'}`,
+      `code=${getErrorCode(error) ?? 'unknown'}`,
       `duration_ms=${Date.now() - startMs}`,
     );
     throw error;

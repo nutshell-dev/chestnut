@@ -27,12 +27,9 @@
  * （依赖 AuditLog 的其他 L2 模块不得效仿）。
  */
 
-import {
- systemClock, type TimerHandle } from '../clock/index.js';
-import { newShortUuid } from  '../node-utils/index.js';
-import { getCurrentProcessId, subscribeHostProcessExit,
-  writeHostStderr,
-} from '../process-exec/index.js';
+import { systemClock, type TimerHandle } from '../clock/index.js';
+import { newShortUuid, getErrorCode } from '../node-utils/index.js';
+import { getCurrentProcessId, subscribeHostProcessExit, writeHostStderr } from '../process-exec/index.js';
 import { formatErr } from "../node-utils/index.js";
 import type {
   AuditDisposeOutcome,
@@ -107,7 +104,7 @@ function retryRetainedDump(): FallbackDumpResult | null {
   try {
     fsyncHostTempFileSync(retainedDump.path);
   } catch (retryErr) {
-    const code = (retryErr as NodeJS.ErrnoException)?.code;
+    const code = getErrorCode(retryErr);
     if (retryErr instanceof FileNotFoundError || code === 'ENOENT') {
       // 原 dump 文件被外部删除 → 该文件不可能再被 reconcile 回放，entries 回 buffer
       // 走正常 dump 重写（非重复 dump）
@@ -578,7 +575,7 @@ export class AuditWriter implements AuditLog {
       // FileNotFoundError（首次写入文件不存在 from statSync）或 raw NodeJS ENOENT
       // （TOCTOU race-loser from moveSync 当文件已被外部 rotate / cleanup）静默跳过；
       // 其他 errno 仍 warn
-      const code = (err as NodeJS.ErrnoException)?.code;
+      const code = getErrorCode(err);
       if (!(err instanceof FileNotFoundError) && code !== 'ENOENT') {
         const reason = formatErr(err);
         writeHostStderr(`[AUDIT CRITICAL] rotation check failed: path=${this.filePath} reason=${reason}\n`);
@@ -615,7 +612,7 @@ export class AuditWriter implements AuditLog {
       this.fs.moveSync(this.filePath, archivePath);
     } catch (err) {
       // 归档/prune 失败不阻塞写（与 rotateIfNeeded 同边界）
-      const code = (err as NodeJS.ErrnoException)?.code;
+      const code = getErrorCode(err);
       if (!(err instanceof FileNotFoundError) && code !== 'ENOENT') {
         const reason = formatErr(err);
         writeHostStderr(`[AUDIT CRITICAL] daily rotation check failed: path=${this.filePath} reason=${reason}\n`);
@@ -646,7 +643,7 @@ export class AuditWriter implements AuditLog {
       const m = firstLine.match(/^(\d{4}-\d{2}-\d{2})/);
       return { kind: 'found', value: m ? m[1] : null };
     } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
+      const code = getErrorCode(err);
       if (err instanceof FileNotFoundError || code === 'ENOENT') return { kind: 'absent' };
       return { kind: 'failed', stage: 'read_first_line', path: filePath, error: formatErr(err) };
     }
@@ -669,7 +666,7 @@ export class AuditWriter implements AuditLog {
     } catch (err) {
       // phase 1801: ENOENT（目录缺席=无归档可 prune）静默；其余 I/O 错误保留证据、
       // 本轮 prune 跳过但不折叠为正常空状态（原裸 catch return 会把 EACCES 压成「无归档」）。
-      const code = (err as NodeJS.ErrnoException)?.code;
+      const code = getErrorCode(err);
       if (err instanceof FileNotFoundError || code === 'ENOENT') return;
       this.reportRotationProbeFailure({ kind: 'failed', stage: 'list_archives', path: dir, error: formatErr(err) });
       failures.push({ stage: 'archive_list', path: dir, error: err });

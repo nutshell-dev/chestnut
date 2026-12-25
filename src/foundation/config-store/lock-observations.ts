@@ -4,7 +4,7 @@ import type {
   ProcessRefDecode,
   ProcessRefObservation,
 } from '../process-exec/index.js';
-import { newShortUuid } from '../node-utils/index.js';
+import { newShortUuid, getErrorCode } from '../node-utils/index.js';
 import { ConfigStoreError } from './errors.js';
 
 type AtomicWriteResult = ReturnType<FileSystem['writeAtomicSync']>;
@@ -51,7 +51,7 @@ const MAX_DIRECTORY_CLAIMS = 3;
 
 function isEexist(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error
-    && (error as NodeJS.ErrnoException).code === 'EEXIST';
+    && getErrorCode(error) === 'EEXIST';
 }
 
 /**
