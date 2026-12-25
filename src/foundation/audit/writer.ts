@@ -40,10 +40,16 @@ import type {
 } from './types.js';
 import type { AuditArtifactRef, AuditLossRecord } from './types.js';
 import { encodeAuditArtifact, encodeAuditLoss } from './artifact.js';
-import * as nodeFs from 'node:fs';
-import * as nodeFsPromises from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { FileNotFoundError } from '../fs/index.js';
+import {
+  deleteHostTempFileSync,
+  FileNotFoundError,
+  fsyncHostTempFileSync,
+  getHostTempDirectory,
+  listHostTempEntriesSync,
+  readHostTempFileSync,
+  replaceHostTempFile,
+  writeHostTempFileSync,
+} from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { esc, clipPreview, clipMessage, clipSummary } from './_helpers.js';
 
@@ -55,7 +61,6 @@ export const FALLBACK_BUFFER_CAP = 1000;
 export const TICK_RETENTION_DAYS = 30;
 
 const FALLBACK_FRONTMATTER_PREFIX = '# drop_count_since_last_dump=';
-function getFallbackDir(): string { return tmpdir(); }
 interface FallbackEntry {
   origin: string;
   line: string;
@@ -95,15 +100,6 @@ interface RetainedFallbackDump {
 let retainedDump: RetainedFallbackDump | null = null;
 const FALLBACK_FSYNC_MAX_ATTEMPTS = 3;
 
-function fsyncFileSync(filePath: string): void {
-  const fd = nodeFs.openSync(filePath, 'r+');
-  try {
-    nodeFs.fsyncSync(fd);
-  } finally {
-    nodeFs.closeSync(fd);
-  }
-}
-
 /**
  * phase 1785: retention slot 重试。
  * 返回 null = slot 已清空（无 retained / 追认耐久 / 文件消失已回 buffer），可继续正常 dump；
@@ -112,7 +108,7 @@ function fsyncFileSync(filePath: string): void {
 function retryRetainedDump(): FallbackDumpResult | null {
   if (!retainedDump) return null;
   try {
-    fsyncFileSync(retainedDump.path);
+    fsyncHostTempFileSync(retainedDump.path);
   } catch (retryErr) {
     const code = (retryErr as NodeJS.ErrnoException)?.code;
     if (retryErr instanceof FileNotFoundError || code === 'ENOENT') {
@@ -202,13 +198,14 @@ function dumpFallback(): FallbackDumpResult | null {
     ? `${FALLBACK_FRONTMATTER_PREFIX}${dropCountSinceLastDump} drop_count_total=${dropCountTotal} first_drop_ts=${firstDropTs} last_drop_ts=${lastDropTs}\n`
     : '';
   const dropsRecorded = dropCountSinceLastDump;
-  const fallbackPath = `${getFallbackDir()}/chestnut-audit-fallback-${process.pid}-${Date.now()}.tsv`;
+  const fileName = `chestnut-audit-fallback-${process.pid}-${Date.now()}.tsv`;
   // origin 作 synthetic col 0 prepend / esc(origin) 防 tab 污染
   const body = batch
     .map(e => `${esc(e.origin)}\t${e.line}`)
     .join('');
+  let fallbackPath = '';
   try {
-    nodeFs.writeFileSync(fallbackPath, dropFrontmatter + body);
+    fallbackPath = writeHostTempFileSync(fileName, dropFrontmatter + body);
   } catch (err) {
     // write 失败：恢复 entries 到 buffer（best-effort、顺序非关键）
     pendingFallback.unshift(...batch);
@@ -222,7 +219,7 @@ function dumpFallback(): FallbackDumpResult | null {
     return { kind: 'failed_retained', error: err, entries: batch.length };
   }
   try {
-    fsyncFileSync(fallbackPath);
+    fsyncHostTempFileSync(fallbackPath);
   } catch (syncErr) {
     // phase 1785: fsync 失败不再「warning 后清空」——batch 内存副本 + path + 原始 error
     // 保留进 retention slot（pending_retry），drop counters 不 reset（metadata 耐久未确认）；
@@ -352,13 +349,13 @@ export async function reconcileFallbackDumps(
 ): Promise<FallbackReconcileResult> {
   const result = { scanned: 0, retained: 0, malformed: [] as ReconcileMalformedLine[] };
   const dumps: FallbackDumpReconcileOutcome[] = [];
-  const tmp = getFallbackDir();
+  const tmp = getHostTempDirectory();
   const pattern = /^chestnut-audit-fallback-\d+-\d+\.tsv$/;
-  // phase 1115 Step A: tmpdir 操作走 raw node:fs（与 dumpFallback 写路径同 boundary、phase 1214 ratify）——
-  // 注入 fs 是 clawDir-scoped、path guard 必拒 tmpdir；origin 回放（clawDir 内）仍走注入 fs。
-  let names: string[];
+  // host tmpdir 操作走 L1 host-temp 原语（注入 fs 是 clawDir-scoped、path guard 必拒 tmpdir）；
+  // origin 回放（clawDir 内）仍走注入 fs。
+  let names: readonly string[];
   try {
-    names = nodeFs.readdirSync(tmp);
+    names = listHostTempEntriesSync();
   } catch (listErr) {
     console.error(`[AUDIT WARNING] reconcile fallback list failed: tmp=${tmp} reason=${formatErr(listErr)}`);
     return { ok: false, dumps, ...result };
@@ -366,9 +363,9 @@ export async function reconcileFallbackDumps(
   for (const name of names) {
     if (!pattern.test(name)) continue;
     result.scanned += 1;
-    const dumpPath = `${tmp}/${name}`;
+    const dumpPath = path.join(tmp, name);
     try {
-      const content = nodeFs.readFileSync(dumpPath, 'utf8');
+      const content = readHostTempFileSync(name);
       const allLines = content.split('\n');
       let dropMeta: { since: number; total: number; first: number; last: number } | null = null;
       let frontmatterRaw: string | null = null;
@@ -454,7 +451,7 @@ export async function reconcileFallbackDumps(
       // phase 1786: 存在 malformed 行同样不得删 dump（否则会丢唯一证据）——
       // raw 原文回写 quarantine，证据进 result.malformed + console.error。
       if (failedOrigins.size === 0 && malformedLines.length === 0) {
-        nodeFs.unlinkSync(dumpPath);
+        deleteHostTempFileSync(name);
         dumps.push({ path: dumpPath, deleted: true, origins: originResults });
       } else {
         result.retained += 1;
@@ -469,13 +466,7 @@ export async function reconcileFallbackDumps(
             .map(([origin, lines]) => lines.map(line => `${esc(origin)}\t${line}\n`).join(''))
             .join('')
             + malformedLines.map(m => `${m.raw}\n`).join('');
-          const next = `${dumpPath}.next`;
-          await nodeFsPromises.writeFile(next, (frontmatterRaw ?? '') + body);
-          try {
-            const fd = nodeFs.openSync(next, 'r+');
-            try { nodeFs.fsyncSync(fd); } finally { nodeFs.closeSync(fd); }
-          } catch { /* silent: fsync best-effort（与 dumpFallback 同边界） */ }
-          nodeFs.renameSync(next, dumpPath);
+          await replaceHostTempFile(name, (frontmatterRaw ?? '') + body);
         } catch (rewriteErr) {
           console.error(`[AUDIT WARNING] reconcile fallback dump rewrite failed: dumpPath=${dumpPath} reason=${formatErr(rewriteErr)}`);
           // 重写失败 → 原 dump 保留全量、下轮重试（best-effort 边界）

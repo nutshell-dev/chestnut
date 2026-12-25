@@ -209,6 +209,7 @@ const VI_MOCK_FILES = [
   'tests/foundation/fs.test.ts',
   'tests/foundation/command-tool/exec-byte-threshold.test.ts',
   'tests/foundation/fs/host-home.test.ts',  // phase 2073 Step B: vi.mock node:os
+  'tests/foundation/fs/host-temp.test.ts',  // phase 2402 Step B: vi.mock node:os tmpdir
   // phase 1756: 补登记（phase 1753 新增 vi.mock('fs') 故障注入、phase 316 invariant 抓漂移）
   'tests/foundation/fs/atomic-write-result.test.ts',
   // phase 1028: llm-orchestrator 6 文件移出 ISOLATED — adapter 改 DI 注入；Phase 1925 Step D 删除下两项（vi.mock @anthropic-ai/sdk 消亡；llm.test.ts 重构为 orchestrator-only、不再 mock）。

@@ -1,6 +1,6 @@
 import type { RootConfigAdmin } from '../../assembly/index.js';
 import { getChestnutRoot } from '../../foundation/claw-identity/index.js';
-import { isFileNotFound } from '../../foundation/fs/index.js';
+import { isFileNotFound, restrictToOwnerSync } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import {
@@ -71,7 +71,7 @@ async function readSession(deps: LauncherSetupDeps): Promise<Session | undefined
 async function writeSession(deps: LauncherSetupDeps, session: Session): Promise<void> {
   const fs = deps.fsFactory(getChestnutRoot());
   await fs.writeAtomic(SESSION_PATH, `${JSON.stringify(session)}\n`);
-  fs.chmodSync(SESSION_PATH, 0o600);
+  restrictToOwnerSync(fs, SESSION_PATH, 'file');
 }
 
 async function clearSession(deps: LauncherSetupDeps): Promise<void> {

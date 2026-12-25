@@ -23,7 +23,7 @@ describe('depcruise-config-allowlist-invariant', () => {
  *   3. .dependency-cruiser.cjs 配置
  */
 describe('dependency-cruiser config: allowlist sync (phase 1298 / phase 572 extended)', () => {
-  it('fs-only-via-foundation-filesystem allowlist matches 4 design intent file', () => {
+  it('fs-only-via-foundation-filesystem allowlist matches 2 design intent file', () => {
     const rule = config.forbidden.find(
       (r: { name: string }) => r.name === 'fs-only-via-foundation-filesystem',
     );
@@ -31,10 +31,21 @@ describe('dependency-cruiser config: allowlist sync (phase 1298 / phase 572 exte
     expect(rule.severity).toBe('error');
     expect(rule.from.pathNot).toEqual([
       '^src/foundation/fs/',
-      '^src/foundation/audit/writer\\.ts$',
-      '^src/foundation/audit/reader\\.ts$',
       '^src/foundation/process-exec/spawn-detached\\.ts$',
     ]);
+  });
+
+  it('os-only-from-foundation allowlist matches fs and process-exec dirs', () => {
+    const rule = config.forbidden.find(
+      (r: { name: string }) => r.name === 'os-only-from-foundation',
+    );
+    expect(rule).toBeDefined();
+    expect(rule.severity).toBe('error');
+    expect(rule.from.pathNot).toEqual([
+      '^src/foundation/fs/',
+      '^src/foundation/process-exec/',
+    ]);
+    expect(rule.to.path).toBe('^(os|node:os)$');
   });
 
   it('nodefilesystem-only-from-bootstrap allowlist matches 6 bootstrap site + fs impl', () => {
