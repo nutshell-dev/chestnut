@@ -11,6 +11,7 @@ export const L1_MODULE_PREFIXES = [
   'src/foundation/llm-provider/',
   'src/foundation/version-engine/',
   'src/foundation/transport/',
+  'src/foundation/clock/',
 ];
 
 export const EXTERNAL_MODULE_OWNER_RULES = [
