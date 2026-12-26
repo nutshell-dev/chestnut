@@ -12,18 +12,18 @@
 import {
   isInitialized,
   loadGlobalConfig,
-  readRawRootLLM,
   loadClawConfig,
   saveGlobalConfigExclusive,
-  migrateRootLLMConfigLocked,
-  migrateClawLegacyApiKeys,
   saveClawConfig,
   saveClawConfigExclusive,
+} from './config-load.js';
+import { readRawRootLLM, migrateRootLLMConfigLocked, migrateClawLegacyApiKeys } from './root-llm-migration.js';
+import {
   getInitializationState,
   inspectInitialization,
   completeInitialization,
-} from './config-load.js';
-import type { InitializationInspection, InitializationState, WorkspaceInitializationDeps, WorkspaceWatchdogBootstrap } from './config-load.js';
+} from './workspace-init.js';
+import type { InitializationInspection, InitializationState, WorkspaceInitializationDeps, WorkspaceWatchdogBootstrap } from './workspace-init.js';
 import type {
   ClawGlobalConfig,
   ClawGlobalConfigInput,

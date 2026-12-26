@@ -3,10 +3,10 @@ import * as path from 'node:path';
 import { onTestFailed, onTestFinished, vi } from 'vitest';
 import { assemble, type Instances } from '../../src/assembly/index.js';
 import {
-  completeInitialization,
   loadGlobalConfig,
   saveGlobalConfigExclusive,
 } from '../../src/assembly/config/config-load.js';
+import { completeInitialization } from '../../src/assembly/config/workspace-init.js';
 import type { AsyncTaskSystem } from '../../src/core/async-task-system/index.js';
 import { EXECUTION_LINK_FILE } from '../../src/core/async-task-system/execution-consumer.js';
 import type { ContractSystem } from '../../src/core/contract/index.js';
