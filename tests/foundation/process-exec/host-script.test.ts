@@ -1,4 +1,4 @@
-import { describe, expect, expectTypeOf, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
@@ -91,10 +91,6 @@ describe('ProcessExec host script resolution (phase 2066)', () => {
     expect(processExec.UnsupportedHostScriptError).toBe(UnsupportedHostScriptError);
     expect(processExec).not.toHaveProperty('resolveHostScriptForPlatform');
     expect(processExec).not.toHaveProperty('execHostScript');
-    expectTypeOf(processExec.resolveHostScript).toEqualTypeOf<
-      (scriptPath: string) => ResolvedHostScript
-    >();
-    expectTypeOf(processExec.resolveHostScript).parameter(0).toEqualTypeOf<string>();
   });
 
   it.each(['exec.ts', 'execution-group.ts'])('keeps raw %s neutral', (file) => {

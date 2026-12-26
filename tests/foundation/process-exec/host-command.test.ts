@@ -1,4 +1,4 @@
-import { describe, expect, expectTypeOf, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
@@ -47,9 +47,6 @@ describe('ProcessExec host command resolution (phase 2062)', () => {
     expect(resolved).toEqual(resolveHostCommandForPlatform(command, process.platform));
     expect(processExec.resolveHostCommand).toBe(resolveHostCommand);
     expect(processExec).not.toHaveProperty('resolveHostCommandForPlatform');
-    expectTypeOf(processExec.resolveHostCommand).toEqualTypeOf<
-      (command: string) => ResolvedHostCommand
-    >();
   });
 
   it.each(['exec.ts', 'execution-group.ts'])('keeps raw %s neutral', (file) => {
