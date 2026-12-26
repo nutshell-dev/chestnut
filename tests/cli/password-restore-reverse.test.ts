@@ -8,11 +8,12 @@ import { randomUUID } from 'crypto';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createRootConfig } from '../../src/assembly/index.js';
 import { createLLMConfiguration } from '../../src/core/llm-configuration/index.js';
+import { watchdogBootstrap } from '../helpers/watchdog-bootstrap.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 const commandDeps = {
   fsFactory,
-  rootConfig: createRootConfig({ fsFactory }),
+  rootConfig: createRootConfig({ fsFactory, watchdogBootstrap }),
   llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
 };
 

@@ -29,7 +29,7 @@ vi.mock('../../../src/cli/instance-root.js', async (importOriginal) => {
     getCliClawConfigPath: vi.fn(),
   };
 });
-function makeAudit(): AuditLog & { events: [string, ...(string | number)[]][]; dispose: ReturnType<typeof vi.fn> } {
+function makeAudit(): AuditLog & { events: [string, ...(string | number)[]][] } {
   const events: [string, ...(string | number)[]][] = [];
   return {
     __brand: 'AuditLog',
@@ -45,13 +45,30 @@ function makeAudit(): AuditLog & { events: [string, ...(string | number)[]][]; d
     summary(s: string) {
       return s;
     },
-    // phase 1879 Step B: action context dispose 对称断言面（原 dispose() {} 空实现）
-    dispose: vi.fn(),
     events,
-  } as unknown as AuditLog & { events: [string, ...(string | number)[]][]; dispose: ReturnType<typeof vi.fn> };
+  } as unknown as AuditLog & { events: [string, ...(string | number)[]][] };
 }
 
 let currentAudit: ReturnType<typeof makeAudit>;
+let lastActionDispose: ReturnType<typeof vi.fn>;
+
+vi.mock('../../../src/assembly/index.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../src/assembly/index.js')>();
+  const wrapDispose = <T extends { dispose: () => void }>(ctx: T): T => {
+    const originalDispose = ctx.dispose;
+    lastActionDispose = vi.fn(() => originalDispose());
+    return { ...ctx, dispose: lastActionDispose };
+  };
+  return {
+    ...actual,
+    createContractActionContext: vi.fn(async (...args: Parameters<typeof actual.createContractActionContext>) =>
+      wrapDispose(await actual.createContractActionContext(...args)),
+    ),
+    createMotionContractActionContext: vi.fn(async (...args: Parameters<typeof actual.createMotionContractActionContext>) =>
+      wrapDispose(await actual.createMotionContractActionContext(...args)),
+    ),
+  };
+});
 
 vi.mock('../../../src/foundation/audit/index.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../src/foundation/audit/index.js')>();
@@ -186,12 +203,12 @@ describe('claw-status (phase 1472 Step C)', () => {
     );
     expect(runningErrors.length).toBe(1);
     expect(runningErrors[0][1]).toMatch(/^error=/);
-    // phase 1879 Step B: 错误审计写路径同样终态 dispose（资源对称）
-    expect(currentAudit.dispose).toHaveBeenCalledTimes(1);
+    // phase 1879 Step B / phase 2421 Step C: 错误审计写路径同样终态调用 action.dispose()（资源对称）
+    expect(lastActionDispose).toHaveBeenCalledTimes(1);
   });
 
-  it('phase 1879 Step B: 成功路径 dispose action audit 恰好一次', async () => {
+  it('phase 1879 Step B: 成功路径终态调用 action.dispose 恰好一次', async () => {
     await clawStatusCommand(commandDeps, 'foo', {});
-    expect(currentAudit.dispose).toHaveBeenCalledTimes(1);
+    expect(lastActionDispose).toHaveBeenCalledTimes(1);
   });
 });
