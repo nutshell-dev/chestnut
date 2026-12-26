@@ -21,7 +21,7 @@ describe('L1 FileSystem leaf dependency and single-source boundary (FS-OWNER)', 
     expect(files.length).toBeGreaterThan(0);
     for (const name of files) {
       const content = readFileSync(join(fsDir, name), 'utf8');
-      const imports = [...content.matchAll(/from\s+['"]([^'"]+)['"]/g)];
+      const imports = [...content.matchAll(/\b(?:from\s+|import\s*\(\s*|import\s+)['"]([^'"]+)['"]/g)];
       for (const match of imports) {
         const spec = match[1] ?? '';
         const allowed = spec.startsWith('./') || ALLOWED_EXTERNAL.has(spec);
