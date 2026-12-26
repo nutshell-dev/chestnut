@@ -1,8 +1,8 @@
 /**
- * @module L6.Assembly.ClawCreation
+ * @module L6.CLI.Claw.Creation
  *
  * Phase 1911 Step H（RACE-CLAW-CREATE-PREMATERIALIZE）：claw 创建的稳定
- * claim/intent 与恢复 capability —— 由 claw 资源 owner（Assembly）持有。
+ * claim/intent 与恢复 capability —— CLI claw-create 专属创建状态机。
  *
  * 协议（先取创建权、后物化、最后发布）：
  * 1. `claimClawCreation`：clawDir 内 `.create-claim` O_EXCL 独占写即创建权裁决。
@@ -17,10 +17,10 @@
  *    不变）——读取方 ready 判据不变；audit 只在发布成功后发出。
  * 4. `completeClawCreation`：config 确认发布后 best-effort 清理 claim/staging。
  */
-import { CLAW_SPEC_FILE } from '../foundation/claw-identity/index.js';
-import { sha256Hex, formatErr } from '../foundation/node-utils/index.js';
-import type { FileSystem } from '../foundation/fs/index.js';
-import { initializeClawLayout } from './claw-subdirs.js';
+import { CLAW_SPEC_FILE } from '../../foundation/claw-identity/index.js';
+import { sha256Hex, formatErr } from '../../foundation/node-utils/index.js';
+import type { FileSystem } from '../../foundation/fs/index.js';
+import { initializeClawLayout } from '../../assembly/index.js';
 
 /** claw 创建 claim 文件名（clawDir 内 dot-file，业务读取方不可见）。 */
 export const CLAW_CREATE_CLAIM_FILE = '.create-claim' as const;

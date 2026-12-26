@@ -2,22 +2,23 @@
  * @module L6.CLI.Task
  * Phase 2296 Step K: `chestnut task status|deliveries` read-only commands.
  *
- * The command only calls the Assembly query over ATS owner facts. It never
- * parses queue/packet schema, never dispatches, migrates or sends, and never
- * maps command exitCode/is_error onto the task queue state.
+ * The command only queries ATS owner facts directly. It never parses
+ * queue/packet schema, never dispatches, migrates or sends, and never maps
+ * command exitCode/is_error onto the task queue state.
  */
 
 import { Command } from 'commander';
-import { createTaskCompletionQuery } from '../../assembly/index.js';
 import {
   getTaskCommandSpec,
   shapeCommand,
   type CommandShapeSpec,
 } from '../../cli-protocol/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
-import type {
-  TaskCompletionList,
-  TaskCompletionView,
+import {
+  listTaskCompletions,
+  queryTaskCompletion,
+  type TaskCompletionList,
+  type TaskCompletionView,
 } from '../../core/async-task-system/index.js';
 import { CliError } from '../errors.js';
 import { cliAction, type SupervisionPolicy } from '../supervision-policy.js';
@@ -196,7 +197,7 @@ export async function taskStatusCommand(
   if (!deps.fsFactory(clawDir).existsSync('.')) {
     throw new CliError(`Claw "${options.claw}" does not exist`);
   }
-  const view = await createTaskCompletionQuery(deps).status(clawDir, id);
+  const view = await queryTaskCompletion(deps.fsFactory(clawDir), id);
   if (options.json) {
     console.log(JSON.stringify(statusJson(view), null, 2));
   } else if (view.found) {
@@ -214,7 +215,7 @@ export async function taskDeliveriesCommand(
   if (!deps.fsFactory(clawDir).existsSync('.')) {
     throw new CliError(`Claw "${options.claw}" does not exist`);
   }
-  const list = await createTaskCompletionQuery(deps).list(clawDir);
+  const list = await listTaskCompletions(deps.fsFactory(clawDir));
   if (options.json) {
     console.log(JSON.stringify(deliveriesJson(options.claw, list), null, 2));
   } else {

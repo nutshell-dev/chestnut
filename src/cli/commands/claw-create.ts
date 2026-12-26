@@ -7,13 +7,13 @@ import { getCliClawConfigPath } from '../instance-root.js';
 
 import { MOTION_CLAW_ID } from '../../core/claw-topology/index.js';
 import { resolveClawTarget } from './claw-target.js';
+import { ClawConfigAlreadyExistsError } from '../../assembly/index.js';
 import {
-  ClawConfigAlreadyExistsError,
   makeClawCreationIntent,
   claimClawCreation,
   materializeClawCreation,
   completeClawCreation,
-} from '../../assembly/index.js';
+} from './claw-creation.js';
 import { CliError } from '../errors.js';
 import { buildAgentsMdTemplate } from '../../templates/prompts/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';

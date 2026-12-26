@@ -21,12 +21,12 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import * as yaml from 'js-yaml';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
+import { createRootConfig } from '../../src/assembly/index.js';
 import {
-  createRootConfig,
   CLAW_CREATE_CLAIM_FILE,
   makeClawCreationIntent,
   serializeClawCreationClaim,
-} from '../../src/assembly/index.js';
+} from '../../src/cli/commands/claw-creation.js';
 import { CLAW_SPEC_FILE } from '../../src/foundation/claw-identity/index.js';
 import { buildAgentsMdTemplate } from '../../src/templates/prompts/index.js';
 

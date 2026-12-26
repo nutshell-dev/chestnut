@@ -48,16 +48,6 @@ export type { RootConfigReader, RootConfigAdmin, RootConfigDeps } from './config
 export { GlobalConfigAlreadyExistsError, ClawConfigAlreadyExistsError } from './config/config-load.js';
 export type { InitializationInspection, InitializationState } from './config/config-load.js';
 export { initializeClawLayout } from './claw-subdirs.js';
-// Phase 1911 Step H：claw 创建 claim/intent/物化 capability（owner 归 Assembly）。
-export {
-  CLAW_CREATE_CLAIM_FILE,
-  makeClawCreationIntent,
-  serializeClawCreationClaim,
-  claimClawCreation,
-  materializeClawCreation,
-  completeClawCreation,
-} from './claw-creation.js';
-export type { ClawCreationIntent, ClawCreationClaimOutcome } from './claw-creation.js';
 export { ASSEMBLY_STREAM_EVENTS } from './stream-events.js';
 export type { ClawGlobalConfig } from './config/compose-config.js';
 export { wireClawTopology } from './wire-claw-topology.js';
@@ -66,9 +56,6 @@ export { createContractActionContext, createMotionContractActionContext, createC
 export type { ContractActionContext, ClawActionAudit, ContractActionFsDeps } from './contract-action.js';
 // phase 1879 Step C: subagent 结果目录跨 owner 组合解析（async→sync→legacy 顺序归 Assembly）
 export { resolveSubagentResultDir } from './subagent-result-query.js';
-// Phase 2296 Step K: read-only task execution/result-delivery composition for CLI.
-export { createTaskCompletionQuery } from './task-completion-query.js';
-export type { TaskCompletionQuery, TaskCompletionQueryDeps } from './task-completion-query.js';
 export { createCrossTargetAccess } from './cross-target-access.js';
 // Read-only effective-access description; does not assemble runtime services.
 export { describeAgentExecutionAccess } from './agent-access.js';
