@@ -26,7 +26,6 @@ import {
   type ConfigStoreError,
 } from '../../foundation/config-store/index.js';
 import { getGlobalConfigPath } from './global-config-path.js';
-import { getAssemblyChestnutRoot } from './instance-root.js';
 import {
   createLLMConfiguration,
   getLLMConfigurationPath,
@@ -52,8 +51,8 @@ import { readRawRootLLM, migrateRootLLM } from './root-llm-migration.js';
  * permissions/io_error 等 CredentialsError loud 向上传播（ConfigStore 只包装
  * env 缺席为 missing_env，其余错误不吞）。非法 ref 不降级到另一套读取。
  */
-export function makeEnvVarResolver(deps: { fsFactory: (baseDir: string) => FileSystem }): (name: string) => string | undefined {
-  const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory, chestnutRoot: getAssemblyChestnutRoot(), env: process.env });
+export function makeEnvVarResolver(deps: { fsFactory: (baseDir: string) => FileSystem; readonly chestnutRoot: string; readonly env: Readonly<Record<string, string | undefined>> }): (name: string) => string | undefined {
+  const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory, chestnutRoot: deps.chestnutRoot, env: deps.env });
   return (name) => authentication.resolveSync(name)?.accessToken;
 }
 
@@ -128,29 +127,29 @@ function withLLMView(
   return result as ClawGlobalConfig;
 }
 
-export function loadGlobalConfig(deps: { fsFactory: (baseDir: string) => FileSystem }): ClawGlobalConfig {
-  const configPath = getGlobalConfigPath();
+export function loadGlobalConfig(deps: { fsFactory: (baseDir: string) => FileSystem; readonly chestnutRoot: string; readonly env: Readonly<Record<string, string | undefined>> }): ClawGlobalConfig {
+  const configPath = getGlobalConfigPath(deps.chestnutRoot);
   try {
     const stored = loadYamlConfig<Omit<ClawGlobalConfig, 'llm'> & { llm?: unknown }>(
       { fsFactory: deps.fsFactory, resolveEnvVar: makeEnvVarResolver(deps) },
       configPath,
       createStoredGlobalConfigSchema(),
     );
-    if (configExists(deps, getLLMConfigurationPath(getAssemblyChestnutRoot()))) {
+    if (configExists(deps, getLLMConfigurationPath(deps.chestnutRoot))) {
       const legacy = readRawRootLLM(deps);
       if (legacy !== undefined) migrateRootLLM(deps, legacy);
-      return withLLMView(stored, createLLMConfiguration({ ...deps, chestnutRoot: getAssemblyChestnutRoot(), env: process.env }).loadGlobal());
+      return withLLMView(stored, createLLMConfiguration({ fsFactory: deps.fsFactory, chestnutRoot: deps.chestnutRoot, env: deps.env }).loadGlobal());
     }
     const legacy = readRawRootLLM(deps);
     if (legacy === undefined) {
       // 另一并发读取可能已在两次磁盘观察之间完成迁移并清源。
-      if (configExists(deps, getLLMConfigurationPath(getAssemblyChestnutRoot()))) {
-        return withLLMView(stored, createLLMConfiguration({ ...deps, chestnutRoot: getAssemblyChestnutRoot(), env: process.env }).loadGlobal());
+      if (configExists(deps, getLLMConfigurationPath(deps.chestnutRoot))) {
+        return withLLMView(stored, createLLMConfiguration({ fsFactory: deps.fsFactory, chestnutRoot: deps.chestnutRoot, env: deps.env }).loadGlobal());
       }
       throw new Error('Invalid global config: missing llm section');
     }
     migrateRootLLM(deps, legacy);
-    return withLLMView(stored, createLLMConfiguration({ ...deps, chestnutRoot: getAssemblyChestnutRoot(), env: process.env }).loadGlobal());
+    return withLLMView(stored, createLLMConfiguration({ fsFactory: deps.fsFactory, chestnutRoot: deps.chestnutRoot, env: deps.env }).loadGlobal());
   } catch (err) {
     if (isConfigStoreError(err)) {
       throw mapConfigStoreError(err, 'global');
@@ -159,8 +158,8 @@ export function loadGlobalConfig(deps: { fsFactory: (baseDir: string) => FileSys
   }
 }
 
-export function isInitialized(deps: { fsFactory: (baseDir: string) => FileSystem }): boolean {
-  const configPath = getGlobalConfigPath();
+export function isInitialized(deps: { fsFactory: (baseDir: string) => FileSystem; readonly chestnutRoot: string }): boolean {
+  const configPath = getGlobalConfigPath(deps.chestnutRoot);
   const dir = path.dirname(configPath);
   const fs = deps.fsFactory(dir);
   return fs.existsSync(path.basename(configPath));
@@ -179,10 +178,10 @@ export class GlobalConfigAlreadyExistsError extends Error {
 }
 
 export function saveGlobalConfigExclusive(
-  deps: { fsFactory: (baseDir: string) => FileSystem },
+  deps: { fsFactory: (baseDir: string) => FileSystem; readonly chestnutRoot: string },
   config: Omit<ClawGlobalConfigInput, 'llm'> & { llm?: ClawGlobalConfigInput['llm'] },
 ): void {
-  const configPath = getGlobalConfigPath();
+  const configPath = getGlobalConfigPath(deps.chestnutRoot);
   try {
     writeYamlConfigExclusive(
       { fsFactory: deps.fsFactory },
@@ -197,7 +196,7 @@ export function saveGlobalConfigExclusive(
   }
 }
 
-export function loadClawConfig(deps: { fsFactory: (baseDir: string) => FileSystem }, configPath: string): ClawConfig | undefined {
+export function loadClawConfig(deps: { fsFactory: (baseDir: string) => FileSystem; readonly chestnutRoot: string; readonly env: Readonly<Record<string, string | undefined>> }, configPath: string): ClawConfig | undefined {
   if (!configExists({ fsFactory: deps.fsFactory }, configPath)) {
     return undefined;
   }
@@ -206,7 +205,7 @@ export function loadClawConfig(deps: { fsFactory: (baseDir: string) => FileSyste
     const credentialSources: Record<string, CredentialSource> = {};
     const credentialFacts: Record<string, CredentialFact> = {};
     const credentialHits = new Map<string, ResolvedAuthenticationSetupCredential | undefined>();
-    const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory, chestnutRoot: getAssemblyChestnutRoot(), env: process.env });
+    const authentication = createAuthenticationSetup({ fsFactory: deps.fsFactory, chestnutRoot: deps.chestnutRoot, env: deps.env });
     const resolved = loadYamlConfig<ClawConfig>(
       {
         fsFactory: deps.fsFactory,

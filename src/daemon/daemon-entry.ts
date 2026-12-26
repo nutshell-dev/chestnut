@@ -6,6 +6,7 @@ import { assemble, createRootConfig } from '../assembly/index.js';
 import { ASSEMBLY_AUDIT_EVENTS } from '../assembly/index.js';
 import { DAEMON_FILE_ROUTING, DAEMON_INBOX_MESSAGE_TYPES, DAEMON_AUDIT_EVENTS } from './index.js';
 import type { AssembleConfig, Instances } from '../assembly/index.js';
+import { getDaemonChestnutRoot } from './instance-root.js';
 
 // shim 早期注册（在 daemon command 调用之前；ESM imports hoist 与代码执行解耦）
 const shimAudit = constructShimAudit(process.argv[2]);
@@ -27,7 +28,7 @@ async function assembleWithDaemonContributions(config: AssembleConfig): Promise<
 
 const daemonCommand = createDaemonCommand({
   fsFactory,
-  rootConfig: createRootConfig({ fsFactory }),
+  rootConfig: createRootConfig({ fsFactory, chestnutRoot: getDaemonChestnutRoot(), env: process.env }),
   assemble: assembleWithDaemonContributions,
   // Phase 2280 E05: the real daemon entry always publishes its immutable
   // arrival through PM before any business assembly.

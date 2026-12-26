@@ -7,7 +7,7 @@
  * - 事后 pre-check 路径（已初始化直接返回）不回归。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { getChestnutRoot } from '../helpers/instance-root.js';
+import { getChestnutRoot, withTestRootConfigHost } from '../helpers/instance-root.js';
 
 import * as fs from 'fs';
 import * as path from 'path';
@@ -20,11 +20,11 @@ import { watchdogBootstrap } from '../helpers/watchdog-bootstrap.js';
 import { createLLMConfiguration } from '../../src/core/llm-configuration/index.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
-const commandDeps = {
+const commandDeps = withTestRootConfigHost({
   fsFactory,
-  rootConfig: createRootConfig({ fsFactory, watchdogBootstrap }),
+  rootConfig: createRootConfig(withTestRootConfigHost({ fsFactory, watchdogBootstrap })),
   llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
-};
+});
 
 // ── readline mock ──────────────────────────────────────────────────────────────
 const { rlAnswers } = vi.hoisted(() => ({ rlAnswers: { queue: [] as string[] } }));
@@ -136,7 +136,7 @@ describe('initCommand — 并发初始化（Phase 1910 Step D / 1976）', () => 
     releaseFirst({ ok: true, model: 'claude-3-7-sonnet-20250219' });
     await first;
 
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(config.llm.primary.provider_id).toBe('openai');
     expect(config.llm.primary.preset).toBeUndefined();
 
@@ -152,14 +152,14 @@ describe('initCommand — 并发初始化（Phase 1910 Step D / 1976）', () => 
     connMock.probeLLMConnection.mockResolvedValue({ ok: true, model: 'model-winner' });
     rlAnswers.queue = ['7', '', 'model-winner', 'y'];
     await initCommand(commandDeps, true, { audit: mockAudit });
-    expect(loadGlobalConfig({ fsFactory }).llm.primary.model).toBe('model-winner');
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.primary.model).toBe('model-winner');
 
     // 第二次 init：pre-check 命中，不进入交互、不改配置
     mockRl.question.mockClear();
     rlAnswers.queue = [];
     await initCommand(commandDeps, true, { audit: mockAudit });
     expect(mockRl.question).not.toHaveBeenCalled();
-    expect(loadGlobalConfig({ fsFactory }).llm.primary.model).toBe('model-winner');
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.primary.model).toBe('model-winner');
   });
 });
 
@@ -174,7 +174,7 @@ describe('initCommand — root-only intent 恢复', () => {
 
     expect(commandDeps.rootConfig.getInitializationState()).toBe('ready');
     expect(fs.readFileSync(configPath(), 'utf8')).not.toMatch(/^llm:/m);
-    const llm = loadGlobalConfig({ fsFactory }).llm;
+    const llm = loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm;
     expect(llm.primary.provider_id).toBe('custom:anthropic');
     expect(llm.primary.model).toBe('claude-resumed');
     expect(connMock.probeLLMConnection).toHaveBeenCalledOnce();
@@ -212,7 +212,7 @@ describe('initCommand — 完整 bootstrap 发布（Phase 1911 Step D）', () =>
     expect(fs.existsSync(path.join(root, 'audit', 'config.yaml'))).toBe(true);
     expect(fs.existsSync(path.join(root, 'watchdog', 'config.yaml'))).toBe(true);
     expect(fs.existsSync(path.join(root, 'logs'))).toBe(true);
-    expect(loadGlobalConfig({ fsFactory }).llm.primary.model).toBe('claude');
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.primary.model).toBe('claude');
     // resume 不伪装成完整 fresh init（无 INIT_DONE / 无 probe）
     expect(auditCalls.entries.filter(e => e[0] === 'cli_init_done')).toHaveLength(0);
     expect(connMock.probeLLMConnection).not.toHaveBeenCalled();

@@ -1,4 +1,4 @@
-import { getClawConfigPath } from '../../helpers/instance-root.js';
+import { getClawConfigPath, withTestRootConfigHost } from '../../helpers/instance-root.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -36,7 +36,7 @@ describe('assembly/config-load: loadGlobalConfig', () => {
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
     fs.writeFileSync(configPath, '{ invalid yaml: [ }');
 
-    expect(() => loadGlobalConfig({ fsFactory })).toThrow('Invalid YAML in config');
+    expect(() => loadGlobalConfig(withTestRootConfigHost({ fsFactory }))).toThrow('Invalid YAML in config');
   });
 
   it('throws on missing env var reference', () => {
@@ -50,7 +50,7 @@ llm:
     api_key: \${NONEXISTENT_VAR}
 `);
 
-    expect(() => loadGlobalConfig({ fsFactory })).toThrow('Invalid global config (env var)');
+    expect(() => loadGlobalConfig(withTestRootConfigHost({ fsFactory }))).toThrow('Invalid global config (env var)');
   });
 
   it('throws on read failure (permission)', () => {
@@ -60,7 +60,7 @@ llm:
     fs.chmodSync(configPath, 0o000);
 
     try {
-      expect(() => loadGlobalConfig({ fsFactory })).toThrow('Failed to read config');
+      expect(() => loadGlobalConfig(withTestRootConfigHost({ fsFactory }))).toThrow('Failed to read config');
     } finally {
       fs.chmodSync(configPath, 0o644);
     }
@@ -88,7 +88,7 @@ llm:
     base_url: https://api.anthropic.com
 `);
 
-    const config = loadClawConfig({ fsFactory }, getClawConfigPath('testclaw'));
+    const config = loadClawConfig(withTestRootConfigHost({ fsFactory }), getClawConfigPath('testclaw'));
     expect(config.llm?.primary?.api_key).toBe('sk-claw-123');
   });
 
@@ -97,7 +97,7 @@ llm:
     fs.mkdirSync(clawDir, { recursive: true });
     fs.writeFileSync(path.join(clawDir, 'config.yaml'), '{ bad');
 
-    expect(() => loadClawConfig({ fsFactory }, getClawConfigPath('badclaw'))).toThrow('Invalid YAML in config');
+    expect(() => loadClawConfig(withTestRootConfigHost({ fsFactory }), getClawConfigPath('badclaw'))).toThrow('Invalid YAML in config');
   });
 });
 
@@ -125,7 +125,7 @@ ${extraLlmYaml}
 
   it('缺段 circuit_breaker 时 load + build 均不物化配置', () => {
     writeMinimalConfig();
-    const globalConfig = loadGlobalConfig({ fsFactory });
+    const globalConfig = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(globalConfig.llm.circuit_breaker).toBeUndefined();
 
     const llmConfig = resolveLLMConfig(globalConfig);
@@ -134,7 +134,7 @@ ${extraLlmYaml}
 
   it('显式 circuit_breaker 值在读写后保持不被覆盖', () => {
     writeMinimalConfig(`  circuit_breaker:\n    failure_threshold: 5\n    reset_timeout_ms: 120000\n`);
-    const globalConfig = loadGlobalConfig({ fsFactory });
+    const globalConfig = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(globalConfig.llm.circuit_breaker).toEqual({
       failure_threshold: 5,
       reset_timeout_ms: 120_000,
@@ -149,7 +149,7 @@ ${extraLlmYaml}
 
   it('缺段 + primary+2 fallbacks 时不物化 breaker 配置', () => {
     writeMinimalConfig(`  fallbacks:\n    - provider_id: custom:openai\n      api_format: openai\n      auth_profile: api_key\n      label: fallback-openai\n      api_key: \${CRUD_TEST_API_KEY}\n      model: gpt-test\n      base_url: https://api.openai.com/v1\n    - provider_id: custom:moonshot\n      api_format: openai\n      auth_profile: api_key\n      label: fallback-moonshot\n      api_key: \${CRUD_TEST_API_KEY}\n      model: kimi-test\n      base_url: https://api.moonshot.cn/v1\n`);
-    const globalConfig = loadGlobalConfig({ fsFactory });
+    const globalConfig = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     const llmConfig = resolveLLMConfig(globalConfig);
     expect(llmConfig.fallbacks).toHaveLength(2);
     expect(llmConfig.legacyCircuitBreaker).toBeUndefined();

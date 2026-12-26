@@ -1,4 +1,4 @@
-import { getClawConfigPath, getChestnutRoot } from '../helpers/instance-root.js';
+import { getClawConfigPath, getChestnutRoot, withTestRootConfigHost } from '../helpers/instance-root.js';
 /**
  * Phase 2321 Step H09: real Assembly injection of the L1 response audit sink.
  *
@@ -99,7 +99,7 @@ async function makeFixture(): Promise<Fixture> {
   const authentication = createAuthenticationSetup({ fsFactory, env: {}, get chestnutRoot(): string { return getChestnutRoot(); } });
   await authentication.set(CREDENTIAL_REF, 'FAKE-KEY');
 
-  const rootConfig = createRootConfig({ fsFactory });
+  const rootConfig = createRootConfig(withTestRootConfigHost({ fsFactory }));
   rootConfig.saveGlobalExclusive({ version: '1', llm: sharedSource() });
   const globalConfig = rootConfig.loadGlobal();
   const store = createLLMConfigurationDocumentStore({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } });
@@ -109,7 +109,7 @@ async function makeFixture(): Promise<Fixture> {
   const clawDir = path.dirname(clawPath);
   const persisted = saveClawConfig({ fsFactory }, clawPath, clawSource());
   expect(persisted.kind).toBe('durable');
-  const clawConfig = loadClawConfig({ fsFactory }, clawPath);
+  const clawConfig = loadClawConfig(withTestRootConfigHost({ fsFactory }), clawPath);
   if (!clawConfig) throw new Error('fixture claw config was not persisted');
 
   const instances = await assemble({

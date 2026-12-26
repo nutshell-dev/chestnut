@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getChestnutRoot } from '../helpers/instance-root.js';
+import { withTestRootConfigHost } from '../helpers/instance-root.js';
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -22,7 +22,7 @@ import {
 } from '../utils/temp.js';
 
 const fsFactory = (baseDir: string) => new NodeFileSystem({ baseDir });
-const deps = { fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } };
+const deps = withTestRootConfigHost({ fsFactory });
 
 let projectDir: string;
 
@@ -255,7 +255,7 @@ describe('legacy root LLM migration', () => {
   it('目标耐久性未确认时保留 root.llm，不清理源', () => {
     const legacy = makeLegacyLLM();
     writeLegacyRoot(legacy);
-    const uncertainDeps = {
+    const uncertainDeps = withTestRootConfigHost({
       fsFactory: (baseDir: string) => new (class extends NodeFileSystem {
         override writeAtomicSync(relativePath: string, content: string): AtomicWriteResult {
           if (this.resolve(relativePath).endsWith('.target')) {
@@ -267,7 +267,7 @@ describe('legacy root LLM migration', () => {
           return super.writeAtomicSync(relativePath, content);
         }
       })({ baseDir }),
-    };
+    });
 
     expect(() => loadGlobalConfig(uncertainDeps)).toThrow(
       'LLM migration target write was not confirmed durable; source preserved',
@@ -279,14 +279,14 @@ describe('legacy root LLM migration', () => {
   it('清源失败保留磁盘事实并持久化 cleanup_error', () => {
     const legacy = makeLegacyLLM();
     writeLegacyRoot(legacy);
-    const failingDeps = {
+    const failingDeps = withTestRootConfigHost({
       fsFactory: (baseDir: string) => new (class extends NodeFileSystem {
         override writeAtomicSync(relativePath: string, content: string): AtomicWriteResult {
           if (this.resolve(relativePath) === rootConfigPath()) throw new Error('injected root cleanup failure');
           return super.writeAtomicSync(relativePath, content);
         }
-      })({ baseDir }), get chestnutRoot(): string { return getChestnutRoot(); },
-    };
+      })({ baseDir }),
+    });
 
     expect(() => loadGlobalConfig(failingDeps)).toThrow('injected root cleanup failure');
     expect(readYaml(rootConfigPath()).llm).toEqual(legacy);

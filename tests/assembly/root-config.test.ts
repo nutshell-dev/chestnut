@@ -1,4 +1,4 @@
-import { getClawConfigPath, getChestnutRoot } from '../helpers/instance-root.js';
+import { getClawConfigPath, getChestnutRoot, withTestRootConfigHost } from '../helpers/instance-root.js';
 /**
  * Phase 1300 Step B: Assembly RootConfig capability owner 行为测试。
  *
@@ -81,14 +81,14 @@ function atomicWriteResults(): AtomicWriteResult[] {
 }
 
 function controlledWriteDeps(write: () => AtomicWriteResult) {
-  return {
+  return withTestRootConfigHost({
     fsFactory: (baseDir: string) => new (class extends NodeFileSystem {
       override writeAtomicSync(path: string, content: string): AtomicWriteResult {
         if (path.endsWith('config.yaml')) return write();
         return super.writeAtomicSync(path, content);
       }
     })({ baseDir }),
-  };
+  });
 }
 
 function expectThrowIdentity(fn: () => unknown, expected: unknown): void {
@@ -106,7 +106,7 @@ beforeEach(() => {
   fs.mkdirSync(tempDir, { recursive: true });
   vi.stubEnv('CHESTNUT_ROOT', tempDir);
   vi.stubEnv('ROOT_CONFIG_TEST_API_KEY', 'sk-test');
-  admin = createRootConfig({ fsFactory, watchdogBootstrap });
+  admin = createRootConfig(withTestRootConfigHost({ fsFactory, watchdogBootstrap }));
   llmAdmin = createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } });
 });
 

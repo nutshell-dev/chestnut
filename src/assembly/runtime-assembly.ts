@@ -210,10 +210,10 @@ export async function createRuntimeAssembly(
       const chestnutRoot = resolveChestnutRoot(clawDir, isMotion);
       let freshClawCfg = isMotion
         ? undefined
-        : loadClawConfig({ fsFactory }, resolveClawConfigPath(chestnutRoot, clawId));
+        : loadClawConfig({ fsFactory, chestnutRoot, env: process.env }, resolveClawConfigPath(chestnutRoot, clawId));
       if (freshClawCfg?.llm?.primary !== undefined) {
         await ensureClawPrimaryEntryId({ fsFactory }, resolveClawConfigPath(chestnutRoot, clawId));
-        freshClawCfg = loadClawConfig({ fsFactory }, resolveClawConfigPath(chestnutRoot, clawId));
+        freshClawCfg = loadClawConfig({ fsFactory, chestnutRoot, env: process.env }, resolveClawConfigPath(chestnutRoot, clawId));
       }
       const snapshot = snapshotLLMDurableConfig(fresh, freshClawCfg, {
         clawId,

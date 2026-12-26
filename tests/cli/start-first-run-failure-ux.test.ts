@@ -12,7 +12,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { getChestnutRoot } from '../helpers/instance-root.js';
+import { getChestnutRoot, withTestRootConfigHost } from '../helpers/instance-root.js';
 
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -158,11 +158,11 @@ function resetRun() {
 }
 
 function makeDeps() {
-  return {
+  return withTestRootConfigHost({
     fsFactory,
-    rootConfig: createRootConfig({ fsFactory, watchdogBootstrap }),
+    rootConfig: createRootConfig(withTestRootConfigHost({ fsFactory, watchdogBootstrap })),
     llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
-  };
+  });
 }
 
 function configPath(): string {
@@ -221,7 +221,7 @@ describe('first-run wizard — 展示与提交', () => {
     expect(llmYaml).toContain('provider_id: custom:anthropic');
     expect(llmYaml).not.toContain('preset:');
 
-    const diskSnapshot = snapshotLLMConfig(loadGlobalConfig({ fsFactory }));
+    const diskSnapshot = snapshotLLMConfig(loadGlobalConfig(withTestRootConfigHost({ fsFactory })));
     if (outcome.kind === 'verified') {
       expect(outcome.verified.snapshot.identity).toBe(diskSnapshot.identity);
     }
@@ -247,7 +247,7 @@ describe('first-run wizard — 展示与提交', () => {
     expect(yaml).toContain('thinking_mode: adaptive');
     expect(yaml).toContain('thinking_effort: max');
     expect(yaml).toContain('drop_thinking_blocks: true');
-    expect(loadGlobalConfig({ fsFactory }).llm.primary.model).toBe('MiniMax-M3.1-Flash');
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.primary.model).toBe('MiniMax-M3.1-Flash');
   });
 
   it('固定服务自定义 model：无 preview/确认，直接 probe 提交（Phase 1983 Step B）', async () => {
@@ -260,7 +260,7 @@ describe('first-run wizard — 展示与提交', () => {
     expect(output.join('\n')).not.toContain('Configuration preview');
     // 普通服务不出现参数确认提示
     expect(mockRl.question.mock.calls.map(c => String(c[0])).some(p => p.includes('Continue with this configuration?'))).toBe(false);
-    expect(loadGlobalConfig({ fsFactory }).llm.primary.model).toBe('custom-model');
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.primary.model).toBe('custom-model');
     expect(conn.probeCalls).toBe(1);
   });
 
@@ -338,7 +338,7 @@ describe('first-run wizard — 失败矩阵与恢复动作', () => {
     const rawYaml = fs.readFileSync(path.join(tmpDir, '.chestnut', 'llm', 'config.yaml'), 'utf8');
     expect(rawYaml).toContain('${ANTHROPIC_API_KEY}');
     expect(rawYaml).not.toContain('sk-good-key');
-    expect(loadGlobalConfig({ fsFactory }).llm.primary.api_key).toBe('sk-good-key');
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.primary.api_key).toBe('sk-good-key');
     expect(output.join('\n')).not.toContain('sk-bad-key');
     expect(output.join('\n')).not.toContain('sk-good-key');
     expect(auditEvents.entries.map(e => e[0])).toContain('cli_init_probe_reconfigured');
@@ -355,7 +355,7 @@ describe('first-run wizard — 失败矩阵与恢复动作', () => {
     const outcome = await runFirstRunSetup(makeDeps(), { audit: mockAudit });
 
     expect(outcome.kind).toBe('verified');
-    expect(loadGlobalConfig({ fsFactory }).llm.primary.model).toBe('fixed-model');
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.primary.model).toBe('fixed-model');
     expect(conn.probeCalls).toBe(2);
   });
 
@@ -370,8 +370,8 @@ describe('first-run wizard — 失败矩阵与恢复动作', () => {
     const outcome = await runFirstRunSetup(makeDeps(), { audit: mockAudit });
 
     expect(outcome.kind).toBe('verified');
-    expect(loadGlobalConfig({ fsFactory }).llm.primary.provider_id).toBe('openai');
-    expect(loadGlobalConfig({ fsFactory }).llm.primary.preset).toBeUndefined();
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.primary.provider_id).toBe('openai');
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.primary.preset).toBeUndefined();
     expect(conn.probeCalls).toBe(2);
   });
 
@@ -418,18 +418,18 @@ describe('first-run wizard — 失败矩阵与恢复动作', () => {
         return super.writeAtomicSync(relativePath, content);
       }
     })({ baseDir });
-    const deps = {
+    const deps = withTestRootConfigHost({
       fsFactory: uncertainFsFactory,
-      rootConfig: createRootConfig({ fsFactory: uncertainFsFactory, watchdogBootstrap }),
+      rootConfig: createRootConfig(withTestRootConfigHost({ fsFactory: uncertainFsFactory, watchdogBootstrap })),
       llmConfiguration: createLLMConfiguration({ fsFactory: uncertainFsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
-    };
+    });
 
     await expect(runFirstRunSetup(deps, { audit: mockAudit }))
       .rejects.toThrow('durable initialization was not confirmed');
 
     expect(createAuthenticationSetup({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }).resolveSync('ANTHROPIC_API_KEY')?.accessToken)
       .toBe('sk-degraded-bound');
-    expect(loadGlobalConfig({ fsFactory }).llm.primary.model).toBe('claude-3-7-sonnet-20250219');
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.primary.model).toBe('claude-3-7-sonnet-20250219');
     expect(fs.existsSync(readyPath())).toBe(false);
   });
 

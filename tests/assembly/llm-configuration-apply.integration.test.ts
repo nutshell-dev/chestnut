@@ -1,4 +1,4 @@
-import { getClawConfigPath, getChestnutRoot } from '../helpers/instance-root.js';
+import { getClawConfigPath, getChestnutRoot, withTestRootConfigHost } from '../helpers/instance-root.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -316,7 +316,7 @@ async function makeFixture(options: {
   const authentication = createAuthenticationSetup({ fsFactory, env: {}, get chestnutRoot(): string { return getChestnutRoot(); } });
   await authentication.set(CREDENTIAL_REF, INITIAL_SECRET);
 
-  const rootConfig = createRootConfig({ fsFactory });
+  const rootConfig = createRootConfig(withTestRootConfigHost({ fsFactory }));
   rootConfig.saveGlobalExclusive({
     version: '1',
     llm: options.initialShared ?? sharedSource(options.dualFallback ?? false),
@@ -333,7 +333,7 @@ async function makeFixture(options: {
     clawSource(options.clawOverride ?? true),
   );
   expect(persisted.kind).toBe('durable');
-  const clawConfig = loadClawConfig({ fsFactory }, clawPath);
+  const clawConfig = loadClawConfig(withTestRootConfigHost({ fsFactory }), clawPath);
   if (!clawConfig) throw new Error('fixture claw config was not persisted');
 
   const instances = await assemble({
@@ -412,7 +412,7 @@ afterEach(async () => {
 });
 
 function readClaw(fixture: Fixture): ClawConfig {
-  const claw = loadClawConfig({ fsFactory }, fixture.clawPath);
+  const claw = loadClawConfig(withTestRootConfigHost({ fsFactory }), fixture.clawPath);
   if (!claw) throw new Error('claw config disappeared');
   return claw;
 }

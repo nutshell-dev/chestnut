@@ -19,12 +19,13 @@ import { randomUUID } from 'crypto';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createRootConfig } from '../../src/assembly/index.js';
 import { watchdogBootstrap } from '../helpers/watchdog-bootstrap.js';
+import { withTestRootConfigHost } from '../helpers/instance-root.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
-const snapshotDeps = {
+const snapshotDeps = withTestRootConfigHost({
   fsFactory,
-  rootConfig: createRootConfig({ fsFactory, watchdogBootstrap }),
-};
+  rootConfig: createRootConfig(withTestRootConfigHost({ fsFactory, watchdogBootstrap })),
+});
 
 const { getInitializationSnapshot, getOnboardingStatus } =
   await import('../../src/cli/commands/start.js');
@@ -52,7 +53,7 @@ function writeConfig(tempDir: string): void {
  */
 function makeReady(tempDir: string): void {
   writeConfig(tempDir);
-  createRootConfig({ fsFactory, watchdogBootstrap }).completeInitialization();
+  createRootConfig(withTestRootConfigHost({ fsFactory, watchdogBootstrap })).completeInitialization();
 }
 
 function writeContract(
@@ -150,7 +151,7 @@ describe('getInitializationSnapshot', () => {
     expect(before.isInitialized).toBe(false);
     expect(before.initialization).toBe('in_progress');
 
-    createRootConfig({ fsFactory, watchdogBootstrap }).completeInitialization();
+    createRootConfig(withTestRootConfigHost({ fsFactory, watchdogBootstrap })).completeInitialization();
     const after = getInitializationSnapshot(snapshotDeps, tmpDir);
     expect(after.isInitialized).toBe(true);
     expect(after.initialization).toBe('ready');

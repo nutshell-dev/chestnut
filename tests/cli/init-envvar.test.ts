@@ -3,7 +3,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { getChestnutRoot } from '../helpers/instance-root.js';
+import { getChestnutRoot, withTestRootConfigHost } from '../helpers/instance-root.js';
 
 import * as fs from 'fs';
 import * as path from 'path';
@@ -16,11 +16,11 @@ import { createLLMConfiguration } from '../../src/core/llm-configuration/index.j
 import { clearCliCredentialEnv } from '../helpers/cli-credential-env.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
-const commandDeps = {
+const commandDeps = withTestRootConfigHost({
   fsFactory,
-  rootConfig: createRootConfig({ fsFactory, watchdogBootstrap }),
+  rootConfig: createRootConfig(withTestRootConfigHost({ fsFactory, watchdogBootstrap })),
   llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
-};
+});
 
 const { rlAnswers } = vi.hoisted(() => ({ rlAnswers: { queue: [] as string[] } }));
 
@@ -134,7 +134,7 @@ describe('initCommand — 默认配置', () => {
   it('生成配置包含默认 circuit_breaker 段', async () => {
     resetAnswers(['1', 'sk-deepseek', '', 'y']);
     await initCommand(commandDeps, true);
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(config.llm.circuit_breaker).toEqual({ failure_threshold: 3, reset_timeout_ms: 60_000 });
   });
 
@@ -155,7 +155,7 @@ describe('initCommand — 服务目录与凭据', () => {
     // service=8 (Anthropic), key Enter, model Enter, save y
     resetAnswers(['7', '', '', 'y']);
     await initCommand(commandDeps, true);
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(config.llm.primary.provider_id).toBe('custom:anthropic');
     expect(config.llm.primary.preset).toBeUndefined();
     expect(config.llm.primary.api_key).toBe('sk-ant-env-test');
@@ -165,7 +165,7 @@ describe('initCommand — 服务目录与凭据', () => {
     // service=8, key=sk-ant-manual, model Enter, save y
     resetAnswers(['7', 'sk-ant-manual', '', 'y']);
     await initCommand(commandDeps, true);
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(config.llm.primary.api_key).toBe('sk-ant-manual');
     expect(config.llm.primary.provider_id).toBe('custom:anthropic');
     expect(config.llm.primary.preset).toBeUndefined();
@@ -179,7 +179,7 @@ describe('initCommand — 服务目录与凭据', () => {
       '10', '2', 'https://api.openai.com/v1', 'sk-manual', 'gpt-4o', 'y',
     ]);
     await initCommand(commandDeps, true);
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(config.llm.primary.provider_id).toBe('custom:openai');
     expect(config.llm.primary.preset).toBeUndefined();
     expect(config.llm.primary.api_key).toBe('sk-manual');

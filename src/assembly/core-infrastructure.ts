@@ -248,7 +248,7 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
       const freshGlobal = configuration.loadSnapshot();
       const freshClaw = isMotion
         ? undefined
-        : loadClawConfig({ fsFactory }, resolveClawConfigPath(resolveChestnutRoot(clawDir, isMotion), clawId));
+        : loadClawConfig({ fsFactory, chestnutRoot: resolveChestnutRoot(clawDir, isMotion), env: process.env }, resolveClawConfigPath(resolveChestnutRoot(clawDir, isMotion), clawId));
       const snapshot = snapshotLLMDurableConfig(
         freshGlobal,
         freshClaw,

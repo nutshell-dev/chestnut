@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { getChestnutRoot } from '../helpers/instance-root.js';
+import { getChestnutRoot, withTestRootConfigHost } from '../helpers/instance-root.js';
 
 import * as fs from 'fs';
 import * as path from 'path';
@@ -19,11 +19,11 @@ import { createAuthenticationSetup } from '../../src/core/llm-configuration/setu
 import { createLLMConfiguration } from '../../src/core/llm-configuration/index.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
-const commandDeps = {
+const commandDeps = withTestRootConfigHost({
   fsFactory,
-  rootConfig: createRootConfig({ fsFactory, watchdogBootstrap }),
+  rootConfig: createRootConfig(withTestRootConfigHost({ fsFactory, watchdogBootstrap })),
   llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
-};
+});
 
 // ── readline mock ──────────────────────────────────────────────────────────────
 const { rlAnswers } = vi.hoisted(() => ({ rlAnswers: { queue: [] as string[] } }));
@@ -152,7 +152,7 @@ describe('initCommand — probe success path', () => {
 
     await initCommand(commandDeps, true, { audit: mockAudit });
 
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(config.llm.primary.provider_id).toBe('custom:anthropic');
     expect(config.llm.primary.preset).toBeUndefined();
 
@@ -193,7 +193,7 @@ describe('initCommand — 失败后留在向导内修复', () => {
     const rawYaml = fs.readFileSync(path.join(tempDir, '.chestnut', 'llm', 'config.yaml'), 'utf8');
     expect(rawYaml).toContain('${ANTHROPIC_API_KEY}');
     expect(rawYaml).not.toContain('sk-ant-good');
-    expect(loadGlobalConfig({ fsFactory }).llm.primary.api_key).toBe('sk-ant-good');
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.primary.api_key).toBe('sk-ant-good');
   });
 
   it('auth 失败 → 用户取消 → 不发布 config/ready，清理本次新建凭据', async () => {
@@ -224,8 +224,8 @@ describe('initCommand — 失败后留在向导内修复', () => {
     await initCommand(commandDeps, true, { audit: mockAudit });
 
     expect(connMock.probeLLMConnection).toHaveBeenCalledTimes(2);
-    expect(loadGlobalConfig({ fsFactory }).llm.primary.provider_id).toBe('custom:anthropic');
-    expect(loadGlobalConfig({ fsFactory }).llm.primary.preset).toBeUndefined();
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.primary.provider_id).toBe('custom:anthropic');
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.primary.preset).toBeUndefined();
     const eventTypes = auditCalls.entries.map(e => e[0]);
     expect(eventTypes).toContain('cli_init_probe_succeeded');
     expect(eventTypes).toContain('cli_init_done');
@@ -271,7 +271,7 @@ describe('initCommand — API Key 输入矩阵（Phase 1984 Step C）', () => {
     expect(rawYaml).not.toContain('${ANTHROPIC_API_KEY}');
     expect(rawYaml).not.toContain('typed-key');
     // 加载后 key = 用户输入值（env 不遮蔽派生 ref）
-    expect(loadGlobalConfig({ fsFactory }).llm.primary.api_key).toBe('typed-key');
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.primary.api_key).toBe('typed-key');
     // 凭据文件保存输入值（断言 ref/值，不打印 secret）
     const authentication = createAuthenticationSetup({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } });
     expect(authentication.resolveSync('CHESTNUT_ANTHROPIC_API_KEY')?.accessToken).toBe('typed-key');
@@ -292,7 +292,7 @@ describe('initCommand — API Key 输入矩阵（Phase 1984 Step C）', () => {
 
     const rawYaml = fs.readFileSync(path.join(tempDir, '.chestnut', 'llm', 'config.yaml'), 'utf8');
     expect(rawYaml).toContain('${ANTHROPIC_API_KEY}');
-    expect(loadGlobalConfig({ fsFactory }).llm.primary.api_key).toBe('env-key');
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.primary.api_key).toBe('env-key');
     // 空输入不写凭据文件
     expect(fs.existsSync(path.join(tempDir, '.chestnut', 'llm', 'credentials.yaml'))).toBe(false);
     // 提示同样说明两种行为
@@ -311,7 +311,7 @@ describe('initCommand — API Key 输入矩阵（Phase 1984 Step C）', () => {
 
     const rawYaml = fs.readFileSync(path.join(tempDir, '.chestnut', 'llm', 'config.yaml'), 'utf8');
     expect(rawYaml).toContain('${ANTHROPIC_API_KEY}');
-    expect(loadGlobalConfig({ fsFactory }).llm.primary.api_key).toBe('typed-key');
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.primary.api_key).toBe('typed-key');
     // env 不可用时不显示 env 说明
     expect(questionPrompts().some((p) => p.includes('Enter = use ANTHROPIC_API_KEY'))).toBe(false);
     expect(questionPrompts()).toContain('API Key: ');
@@ -373,7 +373,7 @@ describe('initCommand — 多端点候选 probe（Phase 1973 / 1976）', () => {
       expect(call[0].config.primary.input.model).toBe('k3-256k');
     }
 
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(config.llm.primary.provider_id).toBe('kimi');
     expect(config.llm.primary.preset).toBeUndefined();
     expect(config.llm.primary.base_url).toBe('https://api.kimi.ai/coding');
@@ -406,7 +406,7 @@ describe('initCommand — 多端点候选 probe（Phase 1973 / 1976）', () => {
 
     expect(connMock.checkLLMConnectionFor).not.toHaveBeenCalled();
     expect(connMock.probeLLMConnection).toHaveBeenCalledOnce();
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(config.llm.primary.provider_id).toBe('custom:anthropic');
     expect(config.llm.primary.preset).toBeUndefined();
     expect(config.llm.primary.base_url).toBe('https://api.anthropic.com');

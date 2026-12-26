@@ -9,7 +9,6 @@ import {
   configExists,
 } from '../../foundation/config-store/index.js';
 import { getGlobalConfigPath } from './global-config-path.js';
-import { getAssemblyChestnutRoot } from './instance-root.js';
 import {
   createLLMConfigurationDocumentStore,
   llmConfigurationSourceDigest,
@@ -25,18 +24,18 @@ function rootMigrationId(source: SharedLLMInput): string {
   return `root-${llmConfigurationSourceDigest(source).slice(0, 24)}`;
 }
 
-export function readRawRootLLM(deps: { fsFactory: (baseDir: string) => FileSystem }): SharedLLMInput | undefined {
-  const raw = readYamlDocument(deps, getGlobalConfigPath());
+export function readRawRootLLM(deps: { fsFactory: (baseDir: string) => FileSystem; readonly chestnutRoot: string }): SharedLLMInput | undefined {
+  const raw = readYamlDocument(deps, getGlobalConfigPath(deps.chestnutRoot));
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
   return (raw as Record<string, unknown>).llm as SharedLLMInput | undefined;
 }
 
 /** 目标确认后才按 sourceDigest 清源；目标损坏/冲突时绝不回退旧段。 */
 export function migrateRootLLM(
-  deps: { fsFactory: (baseDir: string) => FileSystem },
+  deps: { fsFactory: (baseDir: string) => FileSystem; readonly chestnutRoot: string; readonly env: Readonly<Record<string, string | undefined>> },
   source: SharedLLMInput,
 ): void {
-  const store = createLLMConfigurationDocumentStore({ ...deps, chestnutRoot: getAssemblyChestnutRoot(), env: process.env });
+  const store = createLLMConfigurationDocumentStore({ fsFactory: deps.fsFactory, chestnutRoot: deps.chestnutRoot, env: deps.env });
   const migrationId = rootMigrationId(source);
   const result = store.createFromSource(source, migrationId);
   if (result.kind !== 'durable') {
@@ -47,7 +46,7 @@ export function migrateRootLLM(
   }
   const sourceDigest = llmConfigurationSourceDigest(source);
   try {
-    const cleanup = patchYamlConfig(deps, getGlobalConfigPath(), (root) => {
+    const cleanup = patchYamlConfig(deps, getGlobalConfigPath(deps.chestnutRoot), (root) => {
       if (root.llm === undefined) return;
       if (llmConfigurationSourceDigest(root.llm as SharedLLMInput) !== sourceDigest) {
         throw new LLMConfigurationMigrationError(
@@ -57,10 +56,10 @@ export function migrateRootLLM(
       }
       delete root.llm;
     });
-    recordLLMMigrationSourceCleanup({ ...deps, chestnutRoot: getAssemblyChestnutRoot() }, migrationId, cleanup);
+    recordLLMMigrationSourceCleanup({ fsFactory: deps.fsFactory, chestnutRoot: deps.chestnutRoot }, migrationId, cleanup);
   } catch (error) {
     try {
-      recordLLMMigrationSourceCleanupFailure({ ...deps, chestnutRoot: getAssemblyChestnutRoot() }, migrationId, error);
+      recordLLMMigrationSourceCleanupFailure({ fsFactory: deps.fsFactory, chestnutRoot: deps.chestnutRoot }, migrationId, error);
     } catch {
       // silent: 原始清源错误优先；目标与源均保留，下次恢复仍会重试。
     }
@@ -71,21 +70,23 @@ export function migrateRootLLM(
 /** 管理命令的迁移入口：root 锁内复核 sourceDigest，目标确认后才清源。 */
 export async function migrateRootLLMConfigLocked(deps: {
   fsFactory: (baseDir: string) => FileSystem;
+  readonly chestnutRoot: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
 }): Promise<void> {
   // Root relocation and in-place shared-document migration are separate locks.
   // Shared must become explicit first: createFromSource validates the existing
   // target with the strict schema and cannot consume a legacy shared document.
-  await createLLMConfigurationDocumentStore({ ...deps, chestnutRoot: getAssemblyChestnutRoot(), env: process.env }).migrateLegacyDocument();
-  await withYamlConfigLock(deps, getGlobalConfigPath(), () => {
+  await createLLMConfigurationDocumentStore({ fsFactory: deps.fsFactory, chestnutRoot: deps.chestnutRoot, env: deps.env }).migrateLegacyDocument();
+  await withYamlConfigLock(deps, getGlobalConfigPath(deps.chestnutRoot), () => {
     const legacy = readRawRootLLM(deps);
     if (legacy !== undefined) migrateRootLLM(deps, legacy);
   });
 }
 
 export async function migrateClawLegacyApiKeys(
-  deps: { fsFactory: (baseDir: string) => FileSystem },
+  deps: { fsFactory: (baseDir: string) => FileSystem; readonly chestnutRoot: string; readonly env: Readonly<Record<string, string | undefined>> },
   configPath: string,
 ): Promise<void> {
   if (!configExists(deps, configPath)) return;
-  await migrateLegacyApiKeysAtPath({ ...deps, chestnutRoot: getAssemblyChestnutRoot(), env: process.env }, configPath);
+  await migrateLegacyApiKeysAtPath({ fsFactory: deps.fsFactory, chestnutRoot: deps.chestnutRoot, env: deps.env }, configPath);
 }

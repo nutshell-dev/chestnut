@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { getChestnutRoot } from '../helpers/instance-root.js';
+import { getChestnutRoot, withTestRootConfigHost } from '../helpers/instance-root.js';
 
 import * as fs from 'fs';
 import * as path from 'path';
@@ -18,11 +18,11 @@ import { createLLMConfiguration } from '../../src/core/llm-configuration/index.j
 import { emitLLMSetupWorkflowAudit } from '../../src/cli/setup-provider-probe.js';
 
 const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
-const configDeps = {
+const configDeps = withTestRootConfigHost({
   fsFactory,
-  rootConfig: createRootConfig({ fsFactory }),
+  rootConfig: createRootConfig(withTestRootConfigHost({ fsFactory })),
   llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
-};
+});
 
 // config provider commands use action('required') → ensureWatchdog at CLI boundary;
 // these tests focus on audit emit, so stub watchdog to avoid spawning real processes.

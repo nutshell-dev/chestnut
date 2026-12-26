@@ -89,6 +89,8 @@ const fsFactory = (baseDir: string): FileSystem => new NodeFileSystem({ baseDir 
 // phase 1301 Step A：composition root 唯一构造点（无 IO）；后续 command 族迁移沿用同一实例。
 const rootConfig = createRootConfig({
   fsFactory,
+  chestnutRoot: getCliChestnutRoot(),
+  env: process.env,
   watchdogBootstrap: {
     load: loadWorkspaceWatchdogConfig,
     init: initWorkspaceWatchdogConfig,

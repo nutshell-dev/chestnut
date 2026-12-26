@@ -10,7 +10,6 @@ import {
   readYamlDocument,
 } from '../../foundation/config-store/index.js';
 import { getGlobalConfigPath } from './global-config-path.js';
-import { getAssemblyChestnutRoot } from './instance-root.js';
 import { isInitialized, makeEnvVarResolver } from './config-load.js';
 import { readRawRootLLM, migrateRootLLM } from './root-llm-migration.js';
 import {
@@ -63,6 +62,8 @@ export interface WorkspaceWatchdogBootstrap {
 
 export interface WorkspaceInitializationDeps {
   readonly fsFactory: (baseDir: string) => FileSystem;
+  readonly chestnutRoot: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
   readonly watchdogBootstrap: WorkspaceWatchdogBootstrap;
 }
 
@@ -70,7 +71,7 @@ type BootstrapCheck = 'complete' | 'incomplete' | 'broken';
 
 /** 必需布局核验：audit/watchdog config（owner typed load）+ logs 目录。 */
 function checkWorkspaceBootstrap(deps: WorkspaceInitializationDeps): BootstrapCheck {
-  const chestnutRootFs = deps.fsFactory(getAssemblyChestnutRoot());
+  const chestnutRootFs = deps.fsFactory(deps.chestnutRoot);
   const audit = loadWorkspaceAuditConfig(chestnutRootFs);
   const watchdog = deps.watchdogBootstrap.load(chestnutRootFs);
   if (audit.kind === 'invalid' || watchdog.kind === 'invalid') return 'broken';
@@ -83,17 +84,17 @@ export function inspectInitialization(deps: WorkspaceInitializationDeps): Initia
   if (!isInitialized(deps)) return { state: 'absent' };
   let hasLLMConfiguration = false;
   try {
-    const raw = readYamlDocument(deps, getGlobalConfigPath());
+    const raw = readYamlDocument(deps, getGlobalConfigPath(deps.chestnutRoot));
     const root = typeof raw === 'object' && raw !== null && !Array.isArray(raw)
       ? raw as Record<string, unknown>
       : {};
     const legacy = root.llm as SharedLLMInput | undefined;
-    hasLLMConfiguration = configExists(deps, getLLMConfigurationPath(getAssemblyChestnutRoot())) || legacy !== undefined;
+    hasLLMConfiguration = configExists(deps, getLLMConfigurationPath(deps.chestnutRoot)) || legacy !== undefined;
     if (legacy === undefined) {
       // No legacy LLM section remains, so expansion can only affect root-owned fields.
       loadYamlConfig(
         { fsFactory: deps.fsFactory, resolveEnvVar: makeEnvVarResolver(deps) },
-        getGlobalConfigPath(),
+        getGlobalConfigPath(deps.chestnutRoot),
         createStoredGlobalConfigSchema(),
       );
     } else {
@@ -106,16 +107,16 @@ export function inspectInitialization(deps: WorkspaceInitializationDeps): Initia
     }
     return { state: 'invalid', reason: 'root_config', cause: error };
   }
-  if (configExists(deps, getLLMConfigurationPath(getAssemblyChestnutRoot()))) {
+  if (configExists(deps, getLLMConfigurationPath(deps.chestnutRoot))) {
     try {
-      createLLMConfigurationDocumentStore({ ...deps, chestnutRoot: getAssemblyChestnutRoot(), env: process.env }).read();
+      createLLMConfigurationDocumentStore({ fsFactory: deps.fsFactory, chestnutRoot: deps.chestnutRoot, env: deps.env }).read();
     } catch (error) {
       if (isConfigStoreError(error) && !['invalid_yaml', 'invalid_schema'].includes(error.code)) throw error;
       return { state: 'invalid', reason: 'llm_document', cause: error };
     }
   }
 
-  const chestnutRootFs = deps.fsFactory(getAssemblyChestnutRoot());
+  const chestnutRootFs = deps.fsFactory(deps.chestnutRoot);
   const markerPresent = chestnutRootFs.existsSync(INITIALIZATION_MARKER);
   const audit = loadWorkspaceAuditConfig(chestnutRootFs);
   if (audit.kind === 'invalid') {
@@ -152,15 +153,15 @@ export function completeInitialization(deps: WorkspaceInitializationDeps): void 
     throw new Error(`Workspace initialization structure is invalid (${inspection.reason})`, { cause: inspection.cause });
   }
   if (inspection.state === 'absent') throw new Error('Workspace initialization is absent');
-  if (configExists(deps, getLLMConfigurationPath(getAssemblyChestnutRoot()))) {
-    createLLMConfigurationDocumentStore({ ...deps, chestnutRoot: getAssemblyChestnutRoot(), env: process.env }).read();
+  if (configExists(deps, getLLMConfigurationPath(deps.chestnutRoot))) {
+    createLLMConfigurationDocumentStore({ fsFactory: deps.fsFactory, chestnutRoot: deps.chestnutRoot, env: deps.env }).read();
   } else {
     const legacy = readRawRootLLM(deps);
     if (legacy === undefined) throw new Error('Workspace LLM configuration is not initialized');
     migrateRootLLM(deps, legacy);
-    createLLMConfigurationDocumentStore({ ...deps, chestnutRoot: getAssemblyChestnutRoot(), env: process.env }).read();
+    createLLMConfigurationDocumentStore({ fsFactory: deps.fsFactory, chestnutRoot: deps.chestnutRoot, env: deps.env }).read();
   }
-  const chestnutRootFs = deps.fsFactory(getAssemblyChestnutRoot());
+  const chestnutRootFs = deps.fsFactory(deps.chestnutRoot);
   initWorkspaceAuditConfig(chestnutRootFs);
   publishAuditLayout(chestnutRootFs);
   deps.watchdogBootstrap.init(chestnutRootFs);

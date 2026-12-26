@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { getChestnutRoot } from '../helpers/instance-root.js';
+import { getChestnutRoot, withTestRootConfigHost } from '../helpers/instance-root.js';
 
 import * as fs from 'fs';
 import * as path from 'path';
@@ -11,11 +11,11 @@ import { createLLMConfiguration } from '../../src/core/llm-configuration/index.j
 import { watchdogBootstrap } from '../helpers/watchdog-bootstrap.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
-const commandDeps = {
+const commandDeps = withTestRootConfigHost({
   fsFactory,
-  rootConfig: createRootConfig({ fsFactory, watchdogBootstrap }),
+  rootConfig: createRootConfig(withTestRootConfigHost({ fsFactory, watchdogBootstrap })),
   llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
-};
+});
 
 // 反向 1：验证 passwordQuestion restore 行为
 const { rlAnswers } = vi.hoisted(() => ({ rlAnswers: { queue: [] as string[] } }));

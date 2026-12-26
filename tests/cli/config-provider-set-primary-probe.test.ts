@@ -3,7 +3,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { getChestnutRoot } from '../helpers/instance-root.js';
+import { getChestnutRoot, withTestRootConfigHost } from '../helpers/instance-root.js';
 
 import * as fs from 'fs';
 import * as path from 'path';
@@ -14,11 +14,11 @@ import { createRootConfig } from '../../src/assembly/index.js';
 import { createLLMConfiguration } from '../../src/core/llm-configuration/index.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
-const configDeps = {
+const configDeps = withTestRootConfigHost({
   fsFactory,
-  rootConfig: createRootConfig({ fsFactory }),
+  rootConfig: createRootConfig(withTestRootConfigHost({ fsFactory })),
   llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
-};
+});
 
 // ── readline mock ──────────────────────────────────────────────────────────────
 const { rlAnswers } = vi.hoisted(() => ({ rlAnswers: { queue: [] as string[] } }));
@@ -149,7 +149,7 @@ describe('config provider set-primary — probe', () => {
 
     expect(connMock.checkLLMConnectionFor).toHaveBeenCalledOnce();
 
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(config.llm.primary.provider_id).toBe('openai');
     expect(config.llm.primary.api_format).toBe('openai-responses');
     expect(config.llm.primary).not.toHaveProperty('preset');

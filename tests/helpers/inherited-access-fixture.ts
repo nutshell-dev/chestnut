@@ -31,6 +31,7 @@ import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 import { beginRetentionScope, type RetentionScope } from '../utils/resource-retention.js';
 import { getRunRoot } from '../utils/run-root.js';
 import { TEST_CLI_PROCESS_TIMEOUT_MS } from './test-timeouts.js';
+import { withTestRootConfigHost } from './instance-root.js';
 
 const CLI_ENTRY = path.resolve('dist/cli.js');
 const FIXED_LLM_URL = 'https://phase2284-fixed.invalid';
@@ -340,7 +341,7 @@ export class InheritedAccessFixture {
       chestnutRoot: this.chestnutRoot, fixedSupplier: FIXED_LLM_URL,
     }, null, 2));
     const fsFactory = (baseDir: string) => new NodeFileSystem({ baseDir });
-    saveGlobalConfigExclusive({ fsFactory }, {
+    saveGlobalConfigExclusive(withTestRootConfigHost({ fsFactory }), {
       version: '1',
       default_max_steps: 12,
       tool_timeout_ms: 5_000,
@@ -361,12 +362,12 @@ export class InheritedAccessFixture {
       motion: { heartbeat_interval_ms: 0, max_concurrent_tasks: 1 },
       cron: { enabled: false },
     });
-    completeInitialization({ fsFactory, watchdogBootstrap: {
+    completeInitialization(withTestRootConfigHost({ fsFactory, watchdogBootstrap: {
       load: loadWorkspaceWatchdogConfig,
       init: initWorkspaceWatchdogConfig,
       publish: publishWatchdogLayout,
-    } });
-    const globalConfig = loadGlobalConfig({ fsFactory });
+    } }));
+    const globalConfig = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     globalConfig.default_max_steps = 12;
     globalConfig.tool_timeout_ms = 5_000;
     globalConfig.motion.max_concurrent_tasks = 1;

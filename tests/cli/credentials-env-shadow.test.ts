@@ -10,7 +10,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { getChestnutRoot } from '../helpers/instance-root.js';
+import { getChestnutRoot, withTestRootConfigHost } from '../helpers/instance-root.js';
 
 import * as fs from 'fs';
 import * as path from 'path';
@@ -178,10 +178,10 @@ describe('promptReconfigure — reconfigure key 路径（Phase 1984 Step C）', 
   });
 
   async function deps() {
-    const root = createRootConfig({ fsFactory });
+    const root = createRootConfig(withTestRootConfigHost({ fsFactory }));
     await root.migrateLLMConfiguration();
     await root.migrateLegacyApiKeys();
-    return { fsFactory, llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }) };
+    return withTestRootConfigHost({ fsFactory, llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }) });
   }
 
   it('env 已设置 + typed key → 派生 ref，patchPrimary 收到 ${CHESTNUT_<seed>_API_KEY}', async () => {
@@ -197,7 +197,7 @@ describe('promptReconfigure — reconfigure key 路径（Phase 1984 Step C）', 
     const ref = createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }).store.read().primary.api_key;
     expect(ref).toMatch(/^\$\{CHESTNUT_PROVIDER_REPAIR_[A-Z0-9_]+_API_KEY\}$/);
     expect(rawYaml).not.toContain('typed-key');
-    expect(loadGlobalConfig({ fsFactory }).llm.primary.api_key).toBe('typed-key');
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.primary.api_key).toBe('typed-key');
     const authentication = createAuthenticationSetup({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } });
     expect(authentication.resolveSync(ref.slice(2, -1))?.accessToken).toBe('typed-key');
   });
@@ -214,7 +214,7 @@ describe('promptReconfigure — reconfigure key 路径（Phase 1984 Step C）', 
     const rawYaml = fs.readFileSync(path.join(tempDir, '.chestnut', 'llm', 'config.yaml'), 'utf8');
     expect(createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }).store.read().primary.api_key)
       .toMatch(/^\$\{CHESTNUT_PROVIDER_REPAIR_[A-Z0-9_]+_API_KEY\}$/);
-    expect(loadGlobalConfig({ fsFactory }).llm.primary.api_key).toBe('typed-key');
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.primary.api_key).toBe('typed-key');
   });
 
   it('旧 env ref 不覆盖新 repair seed，输入值写入独立 ref', async () => {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getChestnutRoot } from '../helpers/instance-root.js';
+import { getChestnutRoot, withTestRootConfigHost } from '../helpers/instance-root.js';
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -11,11 +11,11 @@ import { CLI_AUDIT_EVENTS } from '../../src/cli/audit-events.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../utils/temp.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
-const configDeps = {
+const configDeps = withTestRootConfigHost({
   fsFactory,
-  rootConfig: createRootConfig({ fsFactory }),
+  rootConfig: createRootConfig(withTestRootConfigHost({ fsFactory })),
   llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
-};
+});
 
 const { rlAnswers, connMock } = vi.hoisted(() => ({
   rlAnswers: { queue: [] as string[] },

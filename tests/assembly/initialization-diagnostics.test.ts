@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getChestnutRoot } from '../helpers/instance-root.js';
+import { withTestRootConfigHost } from '../helpers/instance-root.js';
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -13,7 +13,7 @@ import { cleanupTempDirSync, createTrackedTempDirSync } from '../utils/temp.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 import { watchdogBootstrap } from '../helpers/watchdog-bootstrap.js';
-const deps = { fsFactory, watchdogBootstrap, get chestnutRoot(): string { return getChestnutRoot(); } };
+const deps = withTestRootConfigHost({ fsFactory, watchdogBootstrap });
 let tempDir: string;
 
 beforeEach(() => {

@@ -3,7 +3,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { getChestnutRoot } from '../helpers/instance-root.js';
+import { getChestnutRoot, withTestRootConfigHost } from '../helpers/instance-root.js';
 
 import * as fs from 'fs';
 import * as path from 'path';
@@ -15,11 +15,11 @@ import { createLLMConfiguration } from '../../src/core/llm-configuration/index.j
 import { clearCliCredentialEnv } from '../helpers/cli-credential-env.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
-const configDeps = {
+const configDeps = withTestRootConfigHost({
   fsFactory,
-  rootConfig: createRootConfig({ fsFactory }),
+  rootConfig: createRootConfig(withTestRootConfigHost({ fsFactory })),
   llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
-};
+});
 
 // ── readline mock ──────────────────────────────────────────────────────────────
 const { rlAnswers } = vi.hoisted(() => ({ rlAnswers: { queue: [] as string[] } }));
@@ -172,7 +172,7 @@ describe('config provider add — primary probe', () => {
     expect(out).toContain('Add Anthropic (claude-3-7-sonnet-20250219) as primary?');
     expect(out).toContain('will become fallback #1.');
 
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(config.llm.primary.api_key).toBe('sk-ant-new');
 
     // phase 1452 Step B: saveGlobal 成功侧 emit cli_config_saved
@@ -195,7 +195,7 @@ describe('config provider add — primary probe', () => {
     // Phase 1980 Step C：单 endpoint 失败保持一次结构化错误/hint
     expect(connMock.formatLLMError).toHaveBeenCalledTimes(1);
     expect(connMock.promptReconfigure).not.toHaveBeenCalled();
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(config.llm.primary.api_key).toBe('sk-ant-old');
   });
 
@@ -214,7 +214,7 @@ describe('config provider add — primary probe', () => {
     expect(out).toContain('Connecting to Anthropic (claude-custom)...');
 
     expect(connMock.checkLLMConnectionFor).toHaveBeenCalledOnce();
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect((config.llm.fallbacks ?? []).some((f) => f.label === 'custom-anthropic')).toBe(true);
   });
 
@@ -232,7 +232,7 @@ describe('config provider add — primary probe', () => {
     expect(connMock.checkLLMConnectionFor.mock.calls[0][0]).toEqual(
       connMock.checkLLMConnectionFor.mock.calls[1][0],
     );
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(config.llm.fallbacks?.[0]).toMatchObject({
       label: 'retry-anthropic',
       model: 'claude-3-7-sonnet-20250219',
@@ -256,7 +256,7 @@ describe('config provider add — primary probe', () => {
       kind: 'api_key',
       value: 'sk-ant-edit-model',
     });
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(config.llm.fallbacks?.[0]).toMatchObject({
       label: 'edited-model',
       model: 'claude-fixed',
@@ -295,7 +295,7 @@ describe('config provider add — primary probe', () => {
       errorSpy.mockRestore();
     }
 
-    expect(loadGlobalConfig({ fsFactory }).llm.fallbacks?.some(f => f.label === 'post-write-add')).toBe(true);
+    expect(loadGlobalConfig(withTestRootConfigHost({ fsFactory })).llm.fallbacks?.some(f => f.label === 'post-write-add')).toBe(true);
     expect(fs.readFileSync(path.join(tempDir, '.chestnut', 'llm', 'credentials.yaml'), 'utf8'))
       .toContain('sk-post-write-add');
   });
@@ -312,7 +312,7 @@ describe('config provider add — primary probe', () => {
     const cmd = createConfigCommand(configDeps);
     await cmd.parseAsync(['node', 'test', 'provider', 'add']);
 
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(config.llm.primary.api_key).toBe('sk-ant-old');
     expect(config.llm.fallbacks ?? []).toHaveLength(0);
     const credentials = fs.readFileSync(path.join(tempDir, '.chestnut', 'llm', 'credentials.yaml'), 'utf8');
@@ -337,7 +337,7 @@ describe('config provider add — primary probe', () => {
     }
 
     expect(connMock.checkLLMConnectionFor).not.toHaveBeenCalled();
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(config.llm.fallbacks ?? []).toHaveLength(0);
     expect(fs.readFileSync(path.join(tempDir, '.chestnut', 'llm', 'credentials.yaml'), 'utf8'))
       .not.toContain('sk-sentinel-secret');
@@ -351,7 +351,7 @@ describe('config provider add — primary probe', () => {
     const cmd = createConfigCommand(configDeps);
     await cmd.parseAsync(['node', 'test', 'provider', 'add']);
 
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(config.llm.primary.provider_id).toBe('custom:anthropic');
     expect(config.llm.primary.preset).toBeUndefined();
     expect(config.llm.primary.label).toBe('main');
@@ -379,7 +379,7 @@ describe('config provider add — primary probe', () => {
     expect(out).toContain('Endpoint: https://example.com/v1');
 
     expect(connMock.checkLLMConnectionFor).toHaveBeenCalledOnce();
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect((config.llm.fallbacks ?? []).some((f) => f.label === 'other-test')).toBe(true);
   });
 
@@ -395,7 +395,7 @@ describe('config provider add — primary probe', () => {
     expect(out).toContain('Cancelled');
     expect(out).not.toContain('Connecting to');
     expect(connMock.checkLLMConnectionFor).not.toHaveBeenCalled();
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect((config.llm.fallbacks ?? []).some((f) => f.label === 'other-test')).toBe(false);
   });
 
@@ -432,7 +432,7 @@ describe('config provider add — API Key 输入矩阵（Phase 1984 Step C）', 
     expect(rawYaml).toMatch(/\$\{CHESTNUT_PROVIDER_ADD_[A-Z0-9_]+\}/);
     expect(rawYaml).not.toContain('${KIMI_API_KEY}');
     expect(rawYaml).not.toContain('${CHESTNUT_KIMI_API_KEY}');
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     const added = (config.llm.fallbacks ?? []).find(f => f.label === 'kimi-typed');
     expect(added?.api_key).toBe('typed-key');
     // 提示同时说明两种行为
@@ -454,7 +454,7 @@ describe('config provider add — API Key 输入矩阵（Phase 1984 Step C）', 
 
     const rawYaml = fs.readFileSync(path.join(tempDir, '.chestnut', 'llm', 'config.yaml'), 'utf8');
     expect(rawYaml).toContain('${ANTHROPIC_API_KEY}');
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     const added = (config.llm.fallbacks ?? []).find(f => f.label === 'env-anthropic');
     expect(added?.api_key).toBe('env-key');
     const credentials = fs.readFileSync(path.join(tempDir, '.chestnut', 'llm', 'credentials.yaml'), 'utf8');
@@ -495,7 +495,7 @@ describe('config provider add — fallback probe', () => {
     expect(connMock.promptReconfigure).not.toHaveBeenCalled();
 
     // Phase 1972: unverified fallback is not persisted.
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect(config.llm.fallbacks ?? []).toHaveLength(0);
   });
 });
@@ -544,7 +544,7 @@ describe('config provider add — 多端点候选 probe（Phase 1973）', () => 
     // winner URL 直接显示在 Selected 行（不使用 CN/Intl 标签）
     expect(consoleLines.some((l) => l.includes('Selected: https://api.moonshot.cn/anthropic'))).toBe(true);
     // winner baseUrl + preset 落盘（不只看 mock 调用次数）
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     const added = (config.llm.fallbacks ?? []).find(f => f.label === 'kimi-test');
     expect(added).toBeDefined();
     expect(added?.provider_id).toBe('kimi');
@@ -572,7 +572,7 @@ describe('config provider add — 多端点候选 probe（Phase 1973）', () => 
     expect(out).toContain('  Hint: Update API key.');
     expect(out.split('Hint:').length - 1).toBe(1);
     expect(out).not.toContain('not saved because the connection check failed');
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect((config.llm.fallbacks ?? []).some(f => f.label === 'kimi-test')).toBe(false);
     expect(connMock.promptReconfigure).not.toHaveBeenCalled();
   });
@@ -590,7 +590,7 @@ describe('config provider add — 多端点候选 probe（Phase 1973）', () => 
 
     expect(connMock.checkLLMConnectionFor).toHaveBeenCalledTimes(3);
     expect(consoleLines.some((l) => l.includes('Selected: https://dashscope-intl.aliyuncs.com/apps/anthropic'))).toBe(true);
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     const added = (config.llm.fallbacks ?? []).find(f => f.label === 'qwen-test');
     expect(added?.provider_id).toBe('qwen');
     expect(added?.preset).toBeUndefined();
@@ -616,7 +616,7 @@ describe('config provider add — 多端点候选 probe（Phase 1973）', () => 
     expect(out).toContain('Model not found or unavailable:');
     expect(out).toContain('  Hint: Check model name.');
     expect(out.split('Hint:').length - 1).toBe(1);
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     expect((config.llm.fallbacks ?? []).some(f => f.label === 'qwen-test')).toBe(false);
   });
 
@@ -668,7 +668,7 @@ describe('config provider add — 多端点候选 probe（Phase 1973）', () => 
 
     expect(connMock.checkLLMConnectionFor).toHaveBeenCalledOnce();
     // 非五家不写显式 base_url（走 preset 默认）
-    const config = loadGlobalConfig({ fsFactory });
+    const config = loadGlobalConfig(withTestRootConfigHost({ fsFactory }));
     const added = (config.llm.fallbacks ?? []).find(f => f.label === 'new-anthropic');
     expect(added?.provider_id).toBe('custom:anthropic');
     expect(added?.preset).toBeUndefined();

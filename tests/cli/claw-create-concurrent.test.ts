@@ -29,6 +29,7 @@ import {
 } from '../../src/cli/commands/claw-creation.js';
 import { CLAW_SPEC_FILE } from '../../src/foundation/claw-identity/index.js';
 import { buildAgentsMdTemplate } from '../../src/templates/prompts/index.js';
+import { withTestRootConfigHost } from '../helpers/instance-root.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
@@ -37,7 +38,7 @@ const { createCommand } = await import('../../src/cli/commands/claw-create.js');
 let tempDir: string;
 
 function makeDeps() {
-  return { fsFactory, rootConfig: createRootConfig({ fsFactory }) };
+  return withTestRootConfigHost({ fsFactory, rootConfig: createRootConfig(withTestRootConfigHost({ fsFactory })) });
 }
 
 function clawRoot(name: string): string {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getChestnutRoot } from '../helpers/instance-root.js';
+import { getChestnutRoot, withTestRootConfigHost } from '../helpers/instance-root.js';
 
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -38,11 +38,11 @@ let deps: ReturnType<typeof makeDeps>;
 let requestCounter = 0;
 
 function makeDeps() {
-  return {
+  return withTestRootConfigHost({
     fsFactory,
-    rootConfig: createRootConfig({ fsFactory, watchdogBootstrap }),
+    rootConfig: createRootConfig(withTestRootConfigHost({ fsFactory, watchdogBootstrap })),
     llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
-  };
+  });
 }
 function request(action: 'status' | 'select_provider' | 'submit' | 'retry' | 'cancel', payload?: Record<string, unknown>) {
   return {

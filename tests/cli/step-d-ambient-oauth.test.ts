@@ -10,7 +10,7 @@
  * - init 向导：ambient preset 跳过 key 步骤；OAuth preset 引导登录（缝 mock）。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { getChestnutRoot } from '../helpers/instance-root.js';
+import { getChestnutRoot, withTestRootConfigHost } from '../helpers/instance-root.js';
 
 import { llmProviderCall } from '../../src/foundation/llm-provider/index.js';
 import * as fs from 'fs';
@@ -22,11 +22,11 @@ import { createRootConfig } from '../../src/assembly/index.js';
 import { createLLMConfiguration } from '../../src/core/llm-configuration/index.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
-const commandDeps = {
+const commandDeps = withTestRootConfigHost({
   fsFactory,
-  rootConfig: createRootConfig({ fsFactory }),
+  rootConfig: createRootConfig(withTestRootConfigHost({ fsFactory })),
   llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
-};
+});
 
 // ── readline mock ──────────────────────────────────────────────────────────────
 const { rlAnswers } = vi.hoisted(() => ({ rlAnswers: { queue: [] as string[] } }));
