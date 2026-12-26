@@ -6,14 +6,6 @@ import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { FileNotFoundError, PathGuardError } from '../../../src/foundation/fs/types.js';
 
 describe('fs/types.ts: sync/async parity', () => {
-  it('interface contains removeDirSync, moveDirSync, realpathSync, isDirectorySync', () => {
-    const src = fs.readFileSync('src/foundation/fs/types.ts', 'utf-8');
-    expect(src).toMatch(/removeDirSync\(/);
-    expect(src).toMatch(/moveDirSync\(/);
-    expect(src).toMatch(/realpathSync\(/);
-    expect(src).toMatch(/isDirectorySync\(/);
-  });
-
   it('NodeFileSystem implements removeDirSync correctly', async () => {
     const tmpDir = fs.realpathSync(await createTrackedTempDir('fs-parity-test-'));
     const nodeFs = new NodeFileSystem({ baseDir: tmpDir });
@@ -141,6 +133,38 @@ describe('fs/types.ts: sync/async parity', () => {
       fs.symlinkSync(path.dirname(root), path.join(root, 'outside'));
       await expect(api.stat('outside', { followSymlinks: false })).rejects.toBeInstanceOf(PathGuardError);
       expect(() => api.statSync('outside', { followSymlinks: false })).toThrow(PathGuardError);
+    } finally {
+      await cleanupTempDir(root);
+    }
+  });
+
+  it('stat async/sync preserve non-ENOENT I/O errors such as ENOTDIR', async () => {
+    const root = fs.realpathSync(await createTrackedTempDir('stat-enotdir-'));
+    const api = new NodeFileSystem({ baseDir: root });
+    try {
+      fs.writeFileSync(path.join(root, 'not-a-directory'), 'file');
+      const asyncDefault = await api.stat('not-a-directory/child').then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      const asyncNoFollow = await api.stat('not-a-directory/child', { followSymlinks: false }).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      for (const error of [asyncDefault, asyncNoFollow]) {
+        expect(error).toBeDefined();
+        expect(error).not.toBeInstanceOf(FileNotFoundError);
+        expect(error).toMatchObject({ code: 'ENOTDIR' });
+      }
+      for (const options of [undefined, { followSymlinks: false }] as const) {
+        try {
+          api.statSync('not-a-directory/child', options);
+          expect.unreachable('statSync should reject with ENOTDIR');
+        } catch (error) {
+          expect(error).not.toBeInstanceOf(FileNotFoundError);
+          expect(error).toMatchObject({ code: 'ENOTDIR' });
+        }
+      }
     } finally {
       await cleanupTempDir(root);
     }
