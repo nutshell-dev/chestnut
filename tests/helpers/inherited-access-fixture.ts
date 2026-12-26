@@ -12,6 +12,7 @@ import { EXECUTION_LINK_FILE } from '../../src/core/async-task-system/execution-
 import type { ContractSystem } from '../../src/core/contract/index.js';
 import type { Message } from '../../src/foundation/dialog-store/index.js';
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { loadWorkspaceWatchdogConfig, initWorkspaceWatchdogConfig, publishWatchdogLayout } from '../../src/watchdog/index.js';
 import {
   AGENT_INVOCATION_ENV,
   CALLER_AGENT_ID_ENV,
@@ -360,7 +361,11 @@ export class InheritedAccessFixture {
       motion: { heartbeat_interval_ms: 0, max_concurrent_tasks: 1 },
       cron: { enabled: false },
     });
-    completeInitialization({ fsFactory });
+    completeInitialization({ fsFactory, watchdogBootstrap: {
+      load: loadWorkspaceWatchdogConfig,
+      init: initWorkspaceWatchdogConfig,
+      publish: publishWatchdogLayout,
+    } });
     const globalConfig = loadGlobalConfig({ fsFactory });
     globalConfig.default_max_steps = 12;
     globalConfig.tool_timeout_ms = 5_000;

@@ -44,11 +44,12 @@ describe('phase 1301: CLI composition root 唯一构造', () => {
     const text = read(INDEX_TS);
     expect(importSpecifiers(text).filter((s) => s.includes('assembly/config/'))).toEqual([]);
     expect(text).toMatch(/import \{[^}]*createRootConfig[^}]*\} from '\.\.\/assembly\/index\.js'/);
-    expect(text.match(/createRootConfig\(\{ fsFactory \}\)/g)).toHaveLength(1);
+    expect(text.match(/createRootConfig\(\{/g)).toHaveLength(1);
+    expect(text).toMatch(/createRootConfig\(\{[\s\S]*?watchdogBootstrap/);
   });
 
   it('反向 fixture：第二次构造 / config internal import 必须被检出', () => {
-    expect('createRootConfig({ fsFactory });\ncreateRootConfig({ fsFactory });'.match(/createRootConfig\(\{ fsFactory \}\)/g)).toHaveLength(2);
+    expect('createRootConfig({ fsFactory });\ncreateRootConfig({ fsFactory });'.match(/createRootConfig\(\{/g)).toHaveLength(2);
     const bad = importSpecifiers(`import { x } from '../assembly/config/config-load.js';`);
     expect(bad.some((s) => s.includes('assembly/config/'))).toBe(true);
     // multiline 与 dynamic import 同被 scanner 覆盖

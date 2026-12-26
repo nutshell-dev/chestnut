@@ -42,6 +42,7 @@ const EXPECTED_SURFACE = [
   'RootConfigAdmin',
   'RootConfigDeps',
   'RootConfigReader',
+  'RootConfigRuntime',
   'createRootConfig',
 ];
 
@@ -73,6 +74,7 @@ describe('phase 1300: Assembly barrel RootConfig 精确新增表面', () => {
     const exports = parseBarrelExports(text);
     expect(rootConfigSurface(exports)).toEqual(EXPECTED_SURFACE);
     expect(exports.filter((n) => FORBIDDEN.includes(n))).toEqual([]);
+    expect(exports).toEqual(expect.arrayContaining(['WorkspaceRootConfigDeps', 'WorkspaceWatchdogBootstrap']));
   });
 
   it('反向 fixture：barrel 加入 clawExists / 缺 createRootConfig 必须被拒', () => {

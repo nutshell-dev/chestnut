@@ -20,6 +20,7 @@ import * as path from 'node:path';
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createRootConfig } from '../../src/assembly/index.js';
+import { watchdogBootstrap } from '../helpers/watchdog-bootstrap.js';
 import {
   createLLMConfiguration,
   snapshotLLMConfig,
@@ -159,7 +160,7 @@ function resetRun() {
 function makeDeps() {
   return {
     fsFactory,
-    rootConfig: createRootConfig({ fsFactory }),
+    rootConfig: createRootConfig({ fsFactory, watchdogBootstrap }),
     llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
   };
 }
@@ -419,7 +420,7 @@ describe('first-run wizard — 失败矩阵与恢复动作', () => {
     })({ baseDir });
     const deps = {
       fsFactory: uncertainFsFactory,
-      rootConfig: createRootConfig({ fsFactory: uncertainFsFactory }),
+      rootConfig: createRootConfig({ fsFactory: uncertainFsFactory, watchdogBootstrap }),
       llmConfiguration: createLLMConfiguration({ fsFactory: uncertainFsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
     };
 

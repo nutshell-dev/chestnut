@@ -18,11 +18,12 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createRootConfig } from '../../src/assembly/index.js';
+import { watchdogBootstrap } from '../helpers/watchdog-bootstrap.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 const snapshotDeps = {
   fsFactory,
-  rootConfig: createRootConfig({ fsFactory }),
+  rootConfig: createRootConfig({ fsFactory, watchdogBootstrap }),
 };
 
 const { getInitializationSnapshot, getOnboardingStatus } =
@@ -51,7 +52,7 @@ function writeConfig(tempDir: string): void {
  */
 function makeReady(tempDir: string): void {
   writeConfig(tempDir);
-  createRootConfig({ fsFactory }).completeInitialization();
+  createRootConfig({ fsFactory, watchdogBootstrap }).completeInitialization();
 }
 
 function writeContract(
@@ -149,7 +150,7 @@ describe('getInitializationSnapshot', () => {
     expect(before.isInitialized).toBe(false);
     expect(before.initialization).toBe('in_progress');
 
-    createRootConfig({ fsFactory }).completeInitialization();
+    createRootConfig({ fsFactory, watchdogBootstrap }).completeInitialization();
     const after = getInitializationSnapshot(snapshotDeps, tmpDir);
     expect(after.isInitialized).toBe(true);
     expect(after.initialization).toBe('ready');

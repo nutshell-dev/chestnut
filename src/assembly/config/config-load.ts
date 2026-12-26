@@ -53,11 +53,6 @@ import {
   initWorkspaceAuditConfig,
   publishAuditLayout,
 } from '../../foundation/audit/index.js';
-import {
-  loadWorkspaceWatchdogConfig,
-  initWorkspaceWatchdogConfig,
-  publishWatchdogLayout,
-} from '../../watchdog/index.js';
 import type { AtomicWriteResult, FileSystem } from '../../foundation/fs/index.js';
 import { newUuid, sha256Hex } from '../../foundation/node-utils/index.js';
 
@@ -268,20 +263,36 @@ export type InitializationInspection =
     readonly cause: unknown;
   };
 
+export type WorkspaceWatchdogConfigProbeResult =
+  | { readonly kind: 'ok' }
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'invalid'; readonly message: string };
+
+export interface WorkspaceWatchdogBootstrap {
+  load(chestnutRootFs: FileSystem): WorkspaceWatchdogConfigProbeResult;
+  init(chestnutRootFs: FileSystem): 'created' | 'already';
+  publish(chestnutRootFs: FileSystem): void;
+}
+
+export interface WorkspaceInitializationDeps {
+  readonly fsFactory: (baseDir: string) => FileSystem;
+  readonly watchdogBootstrap: WorkspaceWatchdogBootstrap;
+}
+
 type BootstrapCheck = 'complete' | 'incomplete' | 'broken';
 
 /** 必需布局核验：audit/watchdog config（owner typed load）+ logs 目录。 */
-function checkWorkspaceBootstrap(deps: { fsFactory: (baseDir: string) => FileSystem }): BootstrapCheck {
+function checkWorkspaceBootstrap(deps: WorkspaceInitializationDeps): BootstrapCheck {
   const chestnutRootFs = deps.fsFactory(getAssemblyChestnutRoot());
   const audit = loadWorkspaceAuditConfig(chestnutRootFs);
-  const watchdog = loadWorkspaceWatchdogConfig(chestnutRootFs);
+  const watchdog = deps.watchdogBootstrap.load(chestnutRootFs);
   if (audit.kind === 'invalid' || watchdog.kind === 'invalid') return 'broken';
   if (audit.kind !== 'ok' || watchdog.kind !== 'ok') return 'incomplete';
   return chestnutRootFs.existsSync('logs') ? 'complete' : 'incomplete';
 }
 
 /** Structural initialization inspection; LLM credentials are deliberately not resolved. */
-export function inspectInitialization(deps: { fsFactory: (baseDir: string) => FileSystem }): InitializationInspection {
+export function inspectInitialization(deps: WorkspaceInitializationDeps): InitializationInspection {
   if (!isInitialized(deps)) return { state: 'absent' };
   let hasLLMConfiguration = false;
   try {
@@ -323,7 +334,7 @@ export function inspectInitialization(deps: { fsFactory: (baseDir: string) => Fi
   if (audit.kind === 'invalid') {
     return { state: 'invalid', reason: 'audit_config', cause: audit };
   }
-  const watchdog = loadWorkspaceWatchdogConfig(chestnutRootFs);
+  const watchdog = deps.watchdogBootstrap.load(chestnutRootFs);
   if (watchdog.kind === 'invalid') {
     return { state: 'invalid', reason: 'watchdog_config', cause: watchdog };
   }
@@ -338,7 +349,7 @@ export function inspectInitialization(deps: { fsFactory: (baseDir: string) => Fi
 }
 
 /** Compatibility projection for callers that only need the historical four-state layout. */
-export function getInitializationState(deps: { fsFactory: (baseDir: string) => FileSystem }): InitializationState {
+export function getInitializationState(deps: WorkspaceInitializationDeps): InitializationState {
   return inspectInitialization(deps).state;
 }
 
@@ -347,7 +358,7 @@ export function getInitializationState(deps: { fsFactory: (baseDir: string) => F
  * invalid → owner throw fail-loud），核验后最后发布 ready marker。
  * 覆盖三条路径：fresh init winner、并发 loser 协助收敛、崩溃/legacy 恢复。
  */
-export function completeInitialization(deps: { fsFactory: (baseDir: string) => FileSystem }): void {
+export function completeInitialization(deps: WorkspaceInitializationDeps): void {
   // Structural completion never requires every LLM credential to be available.
   const inspection = inspectInitialization(deps);
   if (inspection.state === 'invalid') {
@@ -365,8 +376,8 @@ export function completeInitialization(deps: { fsFactory: (baseDir: string) => F
   const chestnutRootFs = deps.fsFactory(getAssemblyChestnutRoot());
   initWorkspaceAuditConfig(chestnutRootFs);
   publishAuditLayout(chestnutRootFs);
-  initWorkspaceWatchdogConfig(chestnutRootFs);
-  publishWatchdogLayout(chestnutRootFs);
+  deps.watchdogBootstrap.init(chestnutRootFs);
+  deps.watchdogBootstrap.publish(chestnutRootFs);
   chestnutRootFs.ensureDirSync('logs');
   if (checkWorkspaceBootstrap(deps) !== 'complete') {
     throw new Error(

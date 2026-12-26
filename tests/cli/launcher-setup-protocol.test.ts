@@ -6,6 +6,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createRootConfig } from '../../src/assembly/index.js';
+import { watchdogBootstrap } from '../helpers/watchdog-bootstrap.js';
 import { createLLMConfiguration } from '../../src/core/llm-configuration/index.js';
 import { LAUNCHER_SETUP_PROTOCOL, parseLauncherSetupRequest } from '../../src/cli-protocol/launcher-setup.js';
 
@@ -39,7 +40,7 @@ let requestCounter = 0;
 function makeDeps() {
   return {
     fsFactory,
-    rootConfig: createRootConfig({ fsFactory }),
+    rootConfig: createRootConfig({ fsFactory, watchdogBootstrap }),
     llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
   };
 }

@@ -21,6 +21,7 @@ import {
   createRootConfig,
   type RootConfigAdmin,
 } from '../../src/assembly/index.js';
+import { watchdogBootstrap } from '../helpers/watchdog-bootstrap.js';
 import {
   ensureClawPrimaryEntryId,
   saveClawConfig,
@@ -105,7 +106,7 @@ beforeEach(() => {
   fs.mkdirSync(tempDir, { recursive: true });
   vi.stubEnv('CHESTNUT_ROOT', tempDir);
   vi.stubEnv('ROOT_CONFIG_TEST_API_KEY', 'sk-test');
-  admin = createRootConfig({ fsFactory });
+  admin = createRootConfig({ fsFactory, watchdogBootstrap });
   llmAdmin = createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } });
 });
 

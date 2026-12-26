@@ -44,7 +44,8 @@ export { SNAPSHOT_IGNORE_PATTERNS } from './config/snapshot-patterns.js';
 // phase 1893：legacy migration 原语已随迁移协议退役（phase 1890）删除，
 // 原过渡兼容备注失效移除。
 export { createRootConfig } from './config/root-config.js';
-export type { RootConfigReader, RootConfigAdmin, RootConfigDeps } from './config/root-config.js';
+export type { RootConfigReader, RootConfigAdmin, RootConfigDeps, RootConfigRuntime, WorkspaceRootConfigDeps } from './config/root-config.js';
+export type { WorkspaceWatchdogBootstrap, WorkspaceWatchdogConfigProbeResult } from './config/config-load.js';
 export { GlobalConfigAlreadyExistsError, ClawConfigAlreadyExistsError } from './config/config-load.js';
 export type { InitializationInspection, InitializationState } from './config/config-load.js';
 export { initializeClawLayout } from './claw-subdirs.js';

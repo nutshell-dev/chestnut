@@ -12,7 +12,8 @@ import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../utils/temp.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
-const deps = { fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } };
+import { watchdogBootstrap } from '../helpers/watchdog-bootstrap.js';
+const deps = { fsFactory, watchdogBootstrap, get chestnutRoot(): string { return getChestnutRoot(); } };
 let tempDir: string;
 
 beforeEach(() => {

@@ -23,7 +23,7 @@ import {
   inspectInitialization,
   completeInitialization,
 } from './config-load.js';
-import type { InitializationInspection, InitializationState } from './config-load.js';
+import type { InitializationInspection, InitializationState, WorkspaceInitializationDeps, WorkspaceWatchdogBootstrap } from './config-load.js';
 import type {
   ClawGlobalConfig,
   ClawGlobalConfigInput,
@@ -81,16 +81,29 @@ export interface RootConfigAdmin extends RootConfigReader {
   completeInitialization(): void;
 }
 
+export type RootConfigRuntime = Omit<
+  RootConfigAdmin,
+  'getInitializationState' | 'inspectInitialization' | 'completeInitialization'
+>;
+
 export interface RootConfigDeps {
   fsFactory(baseDir: string): FileSystem;
+}
+
+export interface WorkspaceRootConfigDeps extends RootConfigDeps {
+  readonly watchdogBootstrap: WorkspaceWatchdogBootstrap;
 }
 
 /**
  * 建立 RootConfig capability。闭包只持有 deps，每次调用仍从磁盘读取；
  * 不缓存配置、不保存配置结果。
  */
-export function createRootConfig(deps: RootConfigDeps): RootConfigAdmin {
-  return {
+export function createRootConfig(deps: WorkspaceRootConfigDeps): RootConfigAdmin;
+export function createRootConfig(deps: RootConfigDeps): RootConfigRuntime;
+export function createRootConfig(
+  deps: RootConfigDeps | WorkspaceRootConfigDeps,
+): RootConfigRuntime | RootConfigAdmin {
+  const base: RootConfigRuntime = {
     isInitialized: () => isInitialized(deps),
     loadGlobal: () => loadGlobalConfig(deps),
     loadRawLLM: () => readRawRootLLM(deps),
@@ -101,8 +114,15 @@ export function createRootConfig(deps: RootConfigDeps): RootConfigAdmin {
     migrateLegacyApiKeys: async () => { await createLLMConfiguration({ ...deps, chestnutRoot: getAssemblyChestnutRoot(), env: process.env }).migrateLegacyApiKeys(); },
     saveClaw: (configPath, config) => saveClawConfig(deps, configPath, config),
     saveClawExclusive: (configPath, config) => saveClawConfigExclusive(deps, configPath, config),
-    getInitializationState: () => getInitializationState(deps),
-    inspectInitialization: () => inspectInitialization(deps),
-    completeInitialization: () => completeInitialization(deps),
   };
+  if ('watchdogBootstrap' in deps && deps.watchdogBootstrap !== undefined) {
+    const initDeps: WorkspaceInitializationDeps = deps;
+    return {
+      ...base,
+      getInitializationState: () => getInitializationState(initDeps),
+      inspectInitialization: () => inspectInitialization(initDeps),
+      completeInitialization: () => completeInitialization(initDeps),
+    };
+  }
+  return base;
 }

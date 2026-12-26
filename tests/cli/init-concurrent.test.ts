@@ -16,12 +16,13 @@ import { randomUUID } from 'crypto';
 import * as yaml from 'js-yaml';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createRootConfig } from '../../src/assembly/index.js';
+import { watchdogBootstrap } from '../helpers/watchdog-bootstrap.js';
 import { createLLMConfiguration } from '../../src/core/llm-configuration/index.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 const commandDeps = {
   fsFactory,
-  rootConfig: createRootConfig({ fsFactory }),
+  rootConfig: createRootConfig({ fsFactory, watchdogBootstrap }),
   llmConfiguration: createLLMConfiguration({ fsFactory, get chestnutRoot(): string { return getChestnutRoot(); } }),
 };
 

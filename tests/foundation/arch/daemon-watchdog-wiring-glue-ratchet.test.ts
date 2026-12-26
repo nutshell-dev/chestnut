@@ -44,10 +44,10 @@ describe('daemon-watchdog cross-module baseline ratchet (phase 500)', () => {
     // phase 1890 Step J：迁移协议特许消费面（config-load legacy 段原语、CLI 同层编排
     // 两模块）随存量废弃删除——白名单回收。
     const expected = [
-      // Phase 1911 Step D：watchdog wiring 归位 assembly/config/config-load.ts，
-      // cli/commands/init.ts 不再 deep-import watchdog。
-      'assembly/config/config-load.ts',
+      // Phase 2420 Step C：config-load.ts 改经注入 bootstrap，不再 import watchdog。
       // Phase 1396 Step H: claw-watch command retired; motion-facing failure bindings removed.
+      // Phase 2420 Step C: cli composition root 显式注入 watchdogBootstrap。
+      'cli/index.ts',
       'cli/commands/status.ts',
       'cli/commands/stop.ts',
       'cli/commands/watchdog-cli.ts',

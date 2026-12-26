@@ -60,6 +60,11 @@ import { MOTION_CLAW_ID } from '../core/claw-topology/index.js';
 import { createRootConfig, createContractActionContext, describeAgentExecutionAccess } from '../assembly/index.js';
 import { createLLMConfiguration } from '../core/llm-configuration/index.js';
 import { AUDIT_FILE_STEM } from '../foundation/audit/index.js';
+import {
+  loadWorkspaceWatchdogConfig,
+  initWorkspaceWatchdogConfig,
+  publishWatchdogLayout,
+} from '../watchdog/index.js';
 // phase 1874 Step L: motion 族命令形状经 CLIProtocol catalog 投影（summary/options 单源）
 import { getMotionCommandSpec, getContractCommandSpec, getMiscCommandSpec, getRootCommandSpec, applyCommandOptions, type MotionCommandId, type ContractCommandId, type MiscCommandId, type CommandShapeRegistrar } from '../cli-protocol/index.js';
 // CLAWS_DIR removed: phase 263
@@ -82,7 +87,14 @@ function deferredRequiredAction<TArgs extends unknown[]>(
 
 const fsFactory = (baseDir: string): FileSystem => new NodeFileSystem({ baseDir });
 // phase 1301 Step A：composition root 唯一构造点（无 IO）；后续 command 族迁移沿用同一实例。
-const rootConfig = createRootConfig({ fsFactory });
+const rootConfig = createRootConfig({
+  fsFactory,
+  watchdogBootstrap: {
+    load: loadWorkspaceWatchdogConfig,
+    init: initWorkspaceWatchdogConfig,
+    publish: publishWatchdogLayout,
+  },
+});
 const llmConfiguration = createLLMConfiguration({ fsFactory, chestnutRoot: getCliChestnutRoot(), env: process.env });
 
 program
