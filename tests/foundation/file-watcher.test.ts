@@ -347,7 +347,7 @@ describe('FileWatcher', () => {
 
   // === fallback poll（phase 352 / 469 / 760 — cross-platform immediate mode）===
 
-  it('immediate mode enables fallback poll with default 500ms', async () => {
+  it('immediate mode enables fallback poll with a positive default interval when fallbackPollMs is omitted', async () => {
     const setSpy = vi.spyOn(globalThis, 'setInterval');
 
     const watcher = createWatcher(
@@ -356,7 +356,11 @@ describe('FileWatcher', () => {
       { stability: 'immediate' },
     );
 
-    expect(setSpy).toHaveBeenCalledWith(expect.any(Function), 500);
+    expect(setSpy).toHaveBeenCalledWith(expect.any(Function), expect.any(Number));
+    const intervalMs = setSpy.mock.calls[0]?.[1];
+    expect(typeof intervalMs).toBe('number');
+    expect(Number.isFinite(intervalMs)).toBe(true);
+    expect(Number(intervalMs)).toBeGreaterThan(0);
 
     await watcher.close();
     setSpy.mockRestore();

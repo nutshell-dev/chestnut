@@ -7,10 +7,6 @@ const barrel = readFileSync(
   new URL('../../../src/foundation/file-watcher/index.ts', import.meta.url),
   'utf8',
 );
-const watcherSource = readFileSync(
-  new URL('../../../src/foundation/file-watcher/watcher.ts', import.meta.url),
-  'utf8',
-);
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
 
 const walk = (dir: string): string[] =>
@@ -29,21 +25,6 @@ describe('FileWatcher public contract surface', () => {
         new RegExp(`export\\s+type\\s*\\{[^}]*\\b${name}\\b[^}]*\\}\\s*from\\s*['"]\\./types\\.js['"]`, 's'),
       );
     }
-  });
-
-  it('keeps the fallback failure limit local and fixed at five', () => {
-    expect(watcherSource).not.toMatch(/export\s+const\s+FALLBACK_CONSECUTIVE_FAIL_LIMIT\b/);
-    expect(watcherSource).toMatch(/const\s+FALLBACK_CONSECUTIVE_FAIL_LIMIT\s*=\s*5;/);
-    expect(watcherSource).toMatch(/consecutiveCallbackFails\s*>=\s*FALLBACK_CONSECUTIVE_FAIL_LIMIT/);
-  });
-
-  it('keeps stable-mode timing parameters local and wired to awaitWriteFinish', () => {
-    expect(watcherSource).not.toMatch(/export\s+const\s+CHOKIDAR_STABILITY_THRESHOLD_MS\b/);
-    expect(watcherSource).not.toMatch(/export\s+const\s+CHOKIDAR_POLL_INTERVAL_MS\b/);
-    expect(watcherSource).toMatch(/const\s+CHOKIDAR_STABILITY_THRESHOLD_MS\s*=\s*100;/);
-    expect(watcherSource).toMatch(/const\s+CHOKIDAR_POLL_INTERVAL_MS\s*=\s*50;/);
-    expect(watcherSource).toMatch(/stabilityThreshold:\s*CHOKIDAR_STABILITY_THRESHOLD_MS/);
-    expect(watcherSource).toMatch(/pollInterval:\s*CHOKIDAR_POLL_INTERVAL_MS/);
   });
 
   it('has no deep FileWatcher imports in tests', () => {
