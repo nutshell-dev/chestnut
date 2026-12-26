@@ -36,7 +36,7 @@ export interface ContractActionFsDeps {
 
 export interface ClawActionAudit {
   audit: AuditLog;
-  /** 幂等 best-effort：flush/释放本入口创建的 audit 句柄。 */
+  /** 幂等空操作入口：维持 CLI finally 终态资源收口契约（AuditLog 同步追加无缓冲）。 */
   dispose: () => void;
 }
 
@@ -48,7 +48,7 @@ export function createClawContractAudit(deps: ContractActionFsDeps, clawId: stri
   const clawDir = getAssemblyClawDir(clawId);
   const clawFs = deps.fsFactory(clawDir);
   const audit = createSystemAudit(clawFs, clawDir);
-  return { audit, dispose: makeDispose(audit) };
+  return { audit, dispose: makeDispose() };
 }
 
 export interface ContractActionContext extends ClawActionAudit {
@@ -188,16 +188,11 @@ async function buildContractActionContext(
     system.registerCreatePolicy('summon-verify', summonPolicy);
   }
 
-  return { system, audit, dispose: makeDispose(audit) };
+  return { system, audit, dispose: makeDispose() };
 }
 
-function makeDispose(audit: AuditLog): () => void {
-  let disposed = false;
-  return () => {
-    if (disposed) return;
-    disposed = true;
-    try {
-      audit.dispose?.();
-    } catch { /* silent: dispose best-effort——flush 失败不改变动作结果 */ }
-  };
+function makeDispose(): () => void {
+  // AuditLog 采用同步追加写、无待转存缓冲（AuditLog 不变量 6），自身无 dispose 方法；
+  // 保留幂等 dispose 入口维持 CLI action 终态资源收口契约。
+  return () => {};
 }

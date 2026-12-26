@@ -22,8 +22,6 @@ import {
   type RootConfigAdmin,
 } from '../../src/assembly/index.js';
 import {
-  mutateGlobalConfigLocked,
-  patchGlobalConfigPrimary,
   ensureClawPrimaryEntryId,
   saveClawConfig,
 } from '../../src/assembly/config/config-load.js';
@@ -225,22 +223,7 @@ describe('Assembly config write results (Phase 2154 Step B3)', () => {
     }
   });
 
-  it('mutateGlobalConfigLocked 与 patchGlobalConfigPrimary 原样返回三种 AtomicWriteResult', async () => {
-    writeGlobalConfig();
-    admin.loadGlobal();
-
-    for (const result of atomicWriteResults()) {
-      const mutated = await mutateGlobalConfigLocked(controlledWriteDeps(() => result), (config) => {
-        config.llm.primary.model = 'claude-mutated';
-      });
-      expect(mutated).toBe(result);
-
-      const patched = await patchGlobalConfigPrimary(controlledWriteDeps(() => result), { model: 'claude-patched' });
-      expect(patched).toBe(result);
-    }
-  });
-
-  it('普通配置写的 rename-before 异常保持 identity', async () => {
+  it('普通配置写的 rename-before 异常保持 identity', () => {
     const clawPath = getClawConfigPath('write-throw');
     const clawFailure = new Error('injected claw rename failure');
     expectThrowIdentity(
@@ -251,13 +234,6 @@ describe('Assembly config write results (Phase 2154 Step B3)', () => {
       () => createRootConfig(controlledWriteDeps(() => { throw clawFailure; })).saveClaw(clawPath, makeClawConfig()),
       clawFailure,
     );
-
-    writeGlobalConfig();
-    admin.loadGlobal();
-    const globalFailure = new Error('injected global rename failure');
-    const throwingDeps = () => controlledWriteDeps(() => { throw globalFailure; });
-    await expect(mutateGlobalConfigLocked(throwingDeps(), () => {})).rejects.toBe(globalFailure);
-    await expect(patchGlobalConfigPrimary(throwingDeps(), { model: 'claude-patched' })).rejects.toBe(globalFailure);
   });
 
   it('saveClawExclusive 首次创建仍返回 void，already_exists 保持 typed 异常且不覆盖', () => {

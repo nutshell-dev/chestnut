@@ -412,23 +412,6 @@ export function saveGlobalConfigExclusive(
   }
 }
 
-/**
- * Phase 1910 Step D（RACE-CONFIG-READ-MODIFY-WRITE）：global config 的
- * 串行化 read→modify→write。锁内重新读盘（不用调用方旧快照），mutator 抛出
- * 的业务错误原样传播且不提交。与 loadGlobal+saveGlobal 逐语义等价，仅增加
- * 跨进程序列化。
- */
-export async function mutateGlobalConfigLocked(
-  deps: { fsFactory: (baseDir: string) => FileSystem },
-  mutator: (config: ClawGlobalConfig) => void,
-): Promise<AtomicWriteResult> {
-  // 兼容旧 Assembly 调用方面；实际 LLM RMW 已归 L4，root 不再承载业务写。
-  loadGlobalConfig(deps);
-  return createLLMConfiguration({ ...deps, chestnutRoot: getAssemblyChestnutRoot(), env: process.env }).mutateGlobalLocked((fresh) => {
-    mutator({ llm: fresh.llm } as ClawGlobalConfig);
-  });
-}
-
 export function loadClawConfig(deps: { fsFactory: (baseDir: string) => FileSystem }, configPath: string): ClawConfig | undefined {
   if (!configExists({ fsFactory: deps.fsFactory }, configPath)) {
     return undefined;
@@ -482,15 +465,6 @@ export async function migrateClawLegacyApiKeys(
 ): Promise<void> {
   if (!configExists(deps, configPath)) return;
   await migrateLegacyApiKeysAtPath({ ...deps, chestnutRoot: getAssemblyChestnutRoot(), env: process.env }, configPath);
-}
-
-export async function patchGlobalConfigPrimary(deps: { fsFactory: (baseDir: string) => FileSystem }, patch: Record<string, unknown>): Promise<AtomicWriteResult> {
-  const raw = readYamlDocument(deps, getGlobalConfigPath());
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    throw new Error(`config parse failed: expected object, got ${Array.isArray(raw) ? 'array' : typeof raw}`);
-  }
-  loadGlobalConfig(deps);
-  return createLLMConfiguration({ ...deps, chestnutRoot: getAssemblyChestnutRoot(), env: process.env }).patchPrimary(patch);
 }
 
 function withClawPrimaryEntryId(config: ClawConfig): ClawConfig {

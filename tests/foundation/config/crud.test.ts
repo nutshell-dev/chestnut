@@ -7,7 +7,7 @@ import { randomUUID } from 'crypto';
 
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 
-const { loadGlobalConfig, loadClawConfig, patchGlobalConfigPrimary } = await import('../../../src/assembly/config/config-load.js');
+const { loadGlobalConfig, loadClawConfig } = await import('../../../src/assembly/config/config-load.js');
 const { resolveLLMConfig } = await import('../../../src/core/llm-configuration/index.js');
 
 const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
@@ -153,19 +153,5 @@ ${extraLlmYaml}
     const llmConfig = resolveLLMConfig(globalConfig);
     expect(llmConfig.fallbacks).toHaveLength(2);
     expect(llmConfig.legacyCircuitBreaker).toBeUndefined();
-  });
-});
-
-describe('assembly/config-load: patchGlobalConfig', () => {
-  beforeEach(setupTempDir);
-  afterEach(teardownTempDir);
-
-  it('throws on array root YAML', async () => {
-    const configPath = path.join(tempDir, '.chestnut', 'config.yaml');
-    fs.mkdirSync(path.dirname(configPath), { recursive: true });
-    fs.writeFileSync(configPath, '- item1\n- item2\n');
-
-    // phase 1910 Step D: patchGlobalConfigPrimary 变为锁内 async
-    await expect(patchGlobalConfigPrimary({ fsFactory }, { model: 'x' })).rejects.toThrow('config parse failed');
   });
 });
