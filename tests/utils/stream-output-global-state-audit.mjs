@@ -212,7 +212,7 @@ export function classifyAuditHits(hits, isolatedFiles) {
 }
 
 async function main() {
-  const repo = resolve(process.argv[2] ?? new URL('..', import.meta.url).pathname);
+  const repo = resolve(process.argv[2] ?? new URL('../..', import.meta.url).pathname);
   const [config, result] = await Promise.all([
     readFile(join(repo, '.config/vitest.config.ts'), 'utf8'),
     scanProcessOutputGlobalState(repo),

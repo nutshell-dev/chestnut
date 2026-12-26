@@ -30,11 +30,11 @@ import {
   detectProcessOutputReplacements,
   matchesTestPattern,
   scanProcessOutputGlobalState,
-} from '../../scripts/stream-output-global-state-audit.mjs';
+} from '../utils/stream-output-global-state-audit.mjs';
 import {
   detectMagicTestTimeBudgets,
   scanTestTimeBudgets,
-} from '../../scripts/test-time-budget-audit.mjs';
+} from '../utils/test-time-budget-audit.mjs';
 import { createTypeScriptSourceReader } from './source-reader.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../utils/temp.js';
 

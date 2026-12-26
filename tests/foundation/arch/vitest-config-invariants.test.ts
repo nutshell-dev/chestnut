@@ -17,7 +17,7 @@ import * as path from 'node:path';
 import {
   classifyAuditHits,
   matchesTestPattern,
-} from '../../../scripts/stream-output-global-state-audit.mjs';
+} from '../../utils/stream-output-global-state-audit.mjs';
 
 describe('vitest-cachedir-gitignore-pairing-invariant', () => {
   /**
