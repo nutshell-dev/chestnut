@@ -53,7 +53,6 @@ vi.mock('../../src/assembly/config/config-load.js', async () => ({
   saveGlobalConfig: vi.fn(),
   loadClawConfig: vi.fn(),
   saveClawConfig: vi.fn(),
-  clawExists: vi.fn(() => true),
 }));
 
 vi.mock('../../src/foundation/process-manager/factories.js', async (importOriginal) => {

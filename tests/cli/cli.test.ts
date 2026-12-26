@@ -7,7 +7,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import { createTempDir, cleanupTempDirSync } from '../utils/temp.js';
-import { loadGlobalConfig, saveGlobalConfigExclusive, isInitialized, clawExists } from '../../src/assembly/config/config-load.js';
+import { loadGlobalConfig, saveGlobalConfigExclusive, isInitialized } from '../../src/assembly/config/config-load.js';
 
 import { getGlobalConfigPath } from '../../src/assembly/config/global-config-path.js';
 import { toProviderConfig } from '../../src/foundation/llm-provider/config-adapter.js';
@@ -160,20 +160,6 @@ describe('CLI Config', () => {
       fs.writeFileSync(configPath, 'version: 1\n');
 
       expect(isInitialized({ fsFactory })).toBe(true);
-    });
-  });
-
-  describe('clawExists', () => {
-    it('should return false for non-existent claw', () => {
-      expect(clawExists({ fsFactory }, path.join(getClawDir('nonexistent'), 'config.yaml'))).toBe(false);
-    });
-
-    it('should return true for existing claw', () => {
-      const clawDir = getClawDir('test-claw');
-      fs.mkdirSync(clawDir, { recursive: true });
-      fs.writeFileSync(path.join(clawDir, 'config.yaml'), 'name: test-claw\n');
-
-      expect(clawExists({ fsFactory }, path.join(getClawDir('test-claw'), 'config.yaml'))).toBe(true);
     });
   });
 

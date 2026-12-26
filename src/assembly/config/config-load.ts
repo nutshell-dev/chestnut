@@ -544,8 +544,3 @@ export function saveClawConfigExclusive(deps: { fsFactory: (baseDir: string) => 
   }
 }
 
-export function clawExists(deps: { fsFactory: (baseDir: string) => FileSystem }, configPath: string): boolean {
-  const dir = path.dirname(configPath);
-  const fs = deps.fsFactory(dir);
-  return fs.existsSync(path.basename(configPath));
-}

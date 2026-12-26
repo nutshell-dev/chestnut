@@ -54,7 +54,6 @@ vi.mock('../../src/assembly/config/config-load.js', async () => ({
   saveGlobalConfig: vi.fn(),
   loadClawConfig: vi.fn(),
   saveClawConfig: vi.fn(),
-  clawExists: vi.fn(() => true),
 }));
 
 // Phase 1289 Step C: watchdog runtime 消费自家 workspace config store
