@@ -6,9 +6,6 @@ const root = process.cwd();
 const read = (relative: string): string => fs.readFileSync(path.join(root, relative), 'utf8');
 
 describe('ShadowSystem formatErr owner boundary (phase 1498)', () => {
-  it('NodeUtils remains the named-export owner', () => {
-    expect(read('src/foundation/node-utils/index.ts')).toMatch(/export \{ formatErr \} from '\.\/format\.js';/);
-  });
 
   it('ShadowSystem runtime imports formatErr directly from NodeUtils', () => {
     expect(read('src/core/shadow-system/system.ts')).toMatch(

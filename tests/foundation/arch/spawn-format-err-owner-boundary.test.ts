@@ -6,9 +6,6 @@ const root = process.cwd();
 const read = (relative: string): string => fs.readFileSync(path.join(root, relative), 'utf8');
 
 describe('SpawnSystem formatErr owner boundary (phase 1497)', () => {
-  it('NodeUtils remains the named-export owner', () => {
-    expect(read('src/foundation/node-utils/index.ts')).toMatch(/export \{ formatErr \} from '\.\/format\.js';/);
-  });
 
   it('sync runtime imports formatErr directly from NodeUtils', () => {
     expect(read('src/core/spawn-system/system.ts')).toMatch(

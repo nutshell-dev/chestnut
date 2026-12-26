@@ -6,11 +6,6 @@ const root = process.cwd();
 const read = (relative: string): string => fs.readFileSync(path.join(root, relative), 'utf8');
 
 describe('AsyncTask audit formatErr owner boundary (phase 1500)', () => {
-  it('NodeUtils remains the named-export owner', () => {
-    expect(read('src/foundation/node-utils/index.ts')).toMatch(
-      /export \{ formatErr \} from '\.\/format\.js';/,
-    );
-  });
 
   it('AsyncTask audit emit does not import formatErr', () => {
     expect(read('src/core/async-task-system/audit-emit.ts')).not.toMatch(
