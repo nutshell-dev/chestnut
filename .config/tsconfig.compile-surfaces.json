@@ -1,0 +1,20 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "..",
+    "declaration": false,
+    "declarationMap": false
+  },
+  "files": [
+    "../tests/foundation/arch/fixtures/process-manager-failure-protocol-surface.ts",
+    "../tests/foundation/arch/fixtures/process-spawn-conflict-reason-surface.ts",
+    "../tests/foundation/arch/fixtures/spawn-options-surface.ts",
+    "../tests/foundation/arch/fixtures/ensure-running-outcome-owner-only.ts",
+    "../tests/foundation/arch/fixtures/process-winner-convergence-reason-owner-only.ts",
+    "../tests/foundation/arch/fixtures/llm-complete-candidate-surface.ts",
+    "../tests/foundation/arch/fixtures/termination-step-boundary-surface.ts",
+    "../tests/foundation/arch/fixtures/version-engine-readonly-surface.ts"
+  ],
+  "include": []
+}
