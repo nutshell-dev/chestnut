@@ -1,11 +1,13 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { getHostTmpDir } from '../utils/run-root.js';
 import { join } from 'node:path';
-import { connect as netConnect, type Server, type Socket } from 'node:net';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { connect as netConnect, Server, Socket } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { existsSync, promises as fs } from 'node:fs';
 import { UnixDomainSocketTransport } from '../../src/foundation/transport/unix-socket.js';
-import type { Connection } from '../../src/foundation/transport/types.js';
+import type { Connection, TransportErrorEvent } from '../../src/foundation/transport/types.js';
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
 import { waitFor as waitForCondition } from '../helpers/wait-for.js';
 
@@ -115,15 +117,17 @@ describe('UnixDomainSocketTransport', () => {
   it('concurrent close calls share one successful release', async () => {
     const path = makeSocketPath();
     transport = makeTransport(path);
-    let finishServerClose!: (err?: Error) => void;
-    const closeSpy = vi.fn((callback?: (err?: Error) => void) => {
-      finishServerClose = callback ?? (() => undefined);
+    await transport.listen();
+    const origClose = Server.prototype.close;
+    let finishServerClose!: () => void;
+    const closeSpy = vi.spyOn(Server.prototype, 'close').mockImplementationOnce(function (
+      this: Server,
+      cb?: (err?: Error) => void,
+    ) {
+      finishServerClose = () => { origClose.call(this, cb); };
+      return this;
     });
-    const server = { close: closeSpy } as unknown as Server;
-    const internals = transport as unknown as { server: Server | null; socketPath: string | null };
-    internals.server = server;
-    internals.socketPath = path;
-    const deleteSpy = vi.spyOn(NodeFileSystem.prototype, 'delete').mockResolvedValueOnce(undefined);
+    const deleteSpy = vi.spyOn(NodeFileSystem.prototype, 'delete');
 
     const first = transport.close();
     const second = transport.close();
@@ -141,16 +145,18 @@ describe('UnixDomainSocketTransport', () => {
   it('concurrent close calls share one failed release result', async () => {
     const path = makeSocketPath();
     transport = makeTransport(path);
+    await transport.listen();
     const closeError = new Error('server close failed');
     const unlinkError = Object.assign(new Error('endpoint cleanup failed'), { code: 'EPERM' });
-    let finishServerClose!: (err?: Error) => void;
-    const closeSpy = vi.fn((callback?: (err?: Error) => void) => {
-      finishServerClose = callback ?? (() => undefined);
+    const origClose = Server.prototype.close;
+    let finishServerClose!: () => void;
+    const closeSpy = vi.spyOn(Server.prototype, 'close').mockImplementationOnce(function (
+      this: Server,
+      cb?: (err?: Error) => void,
+    ) {
+      finishServerClose = () => { origClose.call(this, () => cb?.(closeError)); };
+      return this;
     });
-    const server = { close: closeSpy } as unknown as Server;
-    const internals = transport as unknown as { server: Server | null; socketPath: string | null };
-    internals.server = server;
-    internals.socketPath = path;
     const deleteSpy = vi.spyOn(NodeFileSystem.prototype, 'delete').mockRejectedValueOnce(unlinkError);
 
     const first = transport.close();
@@ -159,7 +165,7 @@ describe('UnixDomainSocketTransport', () => {
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(deleteSpy).not.toHaveBeenCalled();
 
-    finishServerClose(closeError);
+    finishServerClose();
     const firstFailure = await first.catch((error: unknown) => error);
     const secondFailure = await second.catch((error: unknown) => error);
     expect(secondFailure).toBe(firstFailure);
@@ -206,19 +212,20 @@ describe('UnixDomainSocketTransport', () => {
   it('close preserves server and endpoint cleanup failures in an AggregateError', async () => {
     const path = makeSocketPath();
     transport = makeTransport(path);
+    await transport.listen();
     const closeError = new Error('server close failed');
     const unlinkError = Object.assign(new Error('endpoint cleanup failed'), { code: 'EPERM' });
-    const server = {
-      close(callback?: (err?: Error) => void) {
-        callback?.(closeError);
-      },
-    } as unknown as Server;
-    const internals = transport as unknown as { server: Server | null; socketPath: string | null };
-    internals.server = server;
-    internals.socketPath = path;
+    const origClose = Server.prototype.close;
+    const closeSpy = vi.spyOn(Server.prototype, 'close').mockImplementationOnce(function (
+      this: Server,
+      cb?: (err?: Error) => void,
+    ) {
+      return origClose.call(this, () => cb?.(closeError));
+    });
     vi.spyOn(NodeFileSystem.prototype, 'delete').mockRejectedValueOnce(unlinkError);
 
     const failure = await transport.close().catch((error: unknown) => error);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(failure).toBeInstanceOf(AggregateError);
     const aggregate = failure as AggregateError;
     expect(aggregate.errors).toEqual([closeError, unlinkError]);
@@ -359,21 +366,59 @@ describe('UnixDomainSocketTransport', () => {
     expect(transport.getConnections()).toHaveLength(4);
   });
 
-  it('cleans up stale socket file from dead process', async () => {
-    // phase 1492 真治：原 buggy test 在 Linux (EADDRINUSE → probeAndCleanStale →
-    // this.deps.fs.delete) 上撞 deps undefined TypeError → Promise 既不 resolve 也不
-    // reject → 15s timeout；macOS 上 libuv 自带 stale-socket auto-cleanup 故走运没暴露。
-    // 真正可跨平台断言：listen 不抛 + client 能连。socket file mode 检查在 macOS/Linux
-    // 行为差大（libuv 内部 unlink+rebind 时机不稳）、不做 stat type 断言。
+  it('recovers a stale UDS endpoint left by a killed process and accepts only new connections', async () => {
     const path = makeSocketPath();
-    await fs.writeFile(path, '');
-    transport = makeTransport(path);
-    // 关键：listen 必须 resolve 而非 hang/reject（修前 Linux hang 15s）
-    await transport.listen();
-    // client 能连 = transport 真起来
-    const c = await connectClient(path);
-    clients.push(c);
-    expect(transport.getConnections().length).toBeGreaterThanOrEqual(0);
+    const child = spawn(process.execPath, [
+      '-e',
+      'const net=require("node:net");const s=net.createServer().listen(process.argv[1],()=>process.stdout.write("READY\\n"));',
+      path,
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+    try {
+      const readyP = new Promise<void>((resolve, reject) => {
+        let stdout = '';
+        child.stdout!.on('data', (chunk: Buffer) => {
+          stdout += chunk.toString('utf8');
+          if (stdout.includes('READY\n')) resolve();
+        });
+        child.once('error', reject);
+        child.once('exit', (code, signal) => {
+          reject(new Error(`stale UDS child exited before ready: code=${code} signal=${signal}`));
+        });
+      });
+      await waitFor(readyP, 'stale UDS child ready');
+
+      const exitedP = once(child, 'exit');
+      child.kill('SIGKILL');
+      await waitFor(exitedP, 'stale UDS child exit');
+
+      const staleStat = await fs.lstat(path);
+      expect(staleStat.isSocket()).toBe(true);
+
+      transport = makeTransport(path);
+      const connectedP = new Promise<Connection>((resolve) => {
+        transport!.onConnect((conn) => resolve(conn));
+      });
+      await transport.listen();
+      const c = await connectClient(path);
+      clients.push(c);
+      const newConn = await waitFor(connectedP, 'new connection after stale UDS recovery');
+      expect(transport.getConnections()).toEqual([newConn]);
+      expect(transport.getConnections()).toHaveLength(1);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        const cleanupExitP = once(child, 'exit');
+        child.kill('SIGKILL');
+        await waitFor(cleanupExitP, 'stale UDS child cleanup').catch(() => undefined);
+      }
+    }
+  });
+
+  it('rejects an empty concrete UDS endpoint at construction', () => {
+    expect(() => new UnixDomainSocketTransport({
+      fs: new NodeFileSystem({ baseDir: getHostTmpDir() }),
+      socketPath: '',
+    })).toThrow('socketPath required');
   });
 
 
@@ -542,5 +587,140 @@ describe('UnixDomainSocketTransport', () => {
     await expect(t.listen()).rejects.toThrow(
       /already closed/,
     );
+  });
+
+  it('broadcast delivers to remaining clients and reports exact write_failed failures (TR-PARTIAL)', async () => {
+    const path = makeSocketPath();
+    transport = makeTransport(path);
+    const conns: Connection[] = [];
+    const twoConnectedP = new Promise<void>((resolve) => {
+      transport!.onConnect((conn) => {
+        conns.push(conn);
+        if (conns.length === 2) resolve();
+      });
+    });
+    await transport.listen();
+    const c1 = await connectClient(path);
+    const c2 = await connectClient(path);
+    clients.push(c1, c2);
+    await waitFor(twoConnectedP, 'two connections for partial broadcast');
+
+    const transportErrors: TransportErrorEvent[] = [];
+    transport.onTransportError((evt) => { transportErrors.push(evt); });
+    let markDelivered!: (line: string) => void;
+    const deliveredP = new Promise<string>((resolve) => { markDelivered = resolve; });
+    for (const client of [c1, c2]) {
+      client.on('data', (chunk: string) => markDelivered(chunk));
+    }
+
+    const writeErr = new Error('broken pipe');
+    const origWrite = Socket.prototype.write;
+    let failNextBroadcastWrite = true;
+    vi.spyOn(Socket.prototype, 'write').mockImplementation(function (
+      this: Socket,
+      chunk: unknown,
+      ...rest: unknown[]
+    ) {
+      if (chunk === 'partial-msg\n' && failNextBroadcastWrite) {
+        failNextBroadcastWrite = false;
+        throw writeErr;
+      }
+      return (origWrite as (...args: unknown[]) => boolean).apply(this, [chunk, ...rest]);
+    });
+
+    const { failed } = transport.broadcast('partial-msg');
+    expect(failed).toHaveLength(1);
+    expect(failed[0]?.error).toBe(writeErr);
+    expect(conns.some((conn) => conn.id === failed[0]?.connectionId)).toBe(true);
+    expect(transportErrors).toEqual([
+      expect.objectContaining({
+        kind: 'write_failed',
+        connectionId: failed[0]?.connectionId,
+        error: writeErr,
+      }),
+    ]);
+    await expect(waitFor(deliveredP, 'other client receives partial-msg')).resolves.toBe('partial-msg\n');
+  });
+
+  it('passes abrupt socket errors to onDisconnect without emitting server_error (TR-ERROR)', async () => {
+    const path = makeSocketPath();
+    transport = makeTransport(path);
+    const origSetEncoding = Socket.prototype.setEncoding;
+    let lastEncodedSocket: Socket | undefined;
+    vi.spyOn(Socket.prototype, 'setEncoding').mockImplementation(function (
+      this: Socket,
+      encoding: BufferEncoding,
+      cb?: () => void,
+    ) {
+      lastEncodedSocket = this;
+      return origSetEncoding.call(this, encoding, cb);
+    });
+
+    const transportErrors: TransportErrorEvent[] = [];
+    transport.onTransportError((evt) => { transportErrors.push(evt); });
+    let serverSock: Socket | undefined;
+    const connectedP = new Promise<Connection>((resolve) => {
+      transport!.onConnect((conn) => {
+        serverSock = lastEncodedSocket;
+        resolve(conn);
+      });
+    });
+    const disconnectedP = new Promise<{ conn: Connection; reason?: Error }>((resolve) => {
+      transport!.onDisconnect((conn, reason) => resolve({ conn, reason }));
+    });
+
+    await transport.listen();
+    const c = await connectClient(path);
+    clients.push(c);
+    const conn = await waitFor(connectedP, 'onConnect before abrupt destroy');
+    expect(serverSock).toBeDefined();
+
+    const abruptErr = new Error('abrupt server-side socket failure');
+    serverSock!.destroy(abruptErr);
+    const disconnected = await waitFor(disconnectedP, 'onDisconnect after abrupt destroy');
+    expect(disconnected.conn).toEqual(conn);
+    expect(disconnected.reason).toBe(abruptErr);
+    expect(transportErrors.filter((evt) => evt.kind === 'server_error')).toEqual([]);
+  });
+
+  it('isolates throwing onConnect and onDisconnect callbacks and reports callback_error (TR-CALLBACK-LIFE)', async () => {
+    const path = makeSocketPath();
+    transport = makeTransport(path);
+    const connectErr = new Error('onConnect callback boom');
+    const disconnectErr = new Error('onDisconnect callback boom');
+    const transportErrors: TransportErrorEvent[] = [];
+    transport.onTransportError((evt) => { transportErrors.push(evt); });
+
+    let secondConnectSeen = false;
+    let secondDisconnectSeen = false;
+    let markSecondConnect!: () => void;
+    let markSecondDisconnect!: () => void;
+    const secondConnectP = new Promise<void>((resolve) => { markSecondConnect = resolve; });
+    const secondDisconnectP = new Promise<void>((resolve) => { markSecondDisconnect = resolve; });
+
+    transport.onConnect(() => { throw connectErr; });
+    transport.onConnect(() => {
+      secondConnectSeen = true;
+      markSecondConnect();
+    });
+    transport.onDisconnect(() => { throw disconnectErr; });
+    transport.onDisconnect(() => {
+      secondDisconnectSeen = true;
+      markSecondDisconnect();
+    });
+
+    await transport.listen();
+    const c = await connectClient(path);
+    clients.push(c);
+    await waitFor(secondConnectP, 'second onConnect callback');
+    c.end();
+    await waitFor(secondDisconnectP, 'second onDisconnect callback');
+
+    expect(secondConnectSeen).toBe(true);
+    expect(secondDisconnectSeen).toBe(true);
+    expect(transportErrors).toEqual([
+      { kind: 'callback_error', callbackName: 'onConnect', error: connectErr },
+      { kind: 'callback_error', callbackName: 'onDisconnect', error: disconnectErr },
+    ]);
   });
 });
