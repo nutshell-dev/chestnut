@@ -50,6 +50,11 @@ describe('FileWatcher real OS integration (FW-OS)', () => {
 
     const listeners = new Set<(evt: WatchEvent) => void>();
     const received: WatchEvent[] = [];
+    let closed = false;
+    let notifyAfterCloseEvent!: (err: Error) => void;
+    const afterCloseEventP = new Promise<never>((_, reject) => {
+      notifyAfterCloseEvent = reject;
+    });
     let markReady!: () => void;
     const readyP = new Promise<void>((resolve) => { markReady = resolve; });
 
@@ -57,6 +62,7 @@ describe('FileWatcher real OS integration (FW-OS)', () => {
       targetFile,
       (evt) => {
         received.push(evt);
+        if (closed) notifyAfterCloseEvent(new Error('FileWatcher delivered event after close'));
         for (const fn of listeners) fn(evt);
       },
       {
@@ -86,10 +92,16 @@ describe('FileWatcher real OS integration (FW-OS)', () => {
     expect(watcher.isActive()).toBe(false);
     await expect(watcher.close()).resolves.toBeUndefined();
 
+    closed = true;
     const countAfterClose = received.length;
-    await fs.appendFile(targetFile, 'after-close\n', 'utf8');
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    expect(received.length).toBe(countAfterClose);
+    for (let i = 0; i < 10; i++) {
+      await fs.appendFile(targetFile, `after-close-${i}\n`, 'utf8');
+      await Promise.race([
+        afterCloseEventP,
+        new Promise<void>((resolve) => setTimeout(resolve, 50)),
+      ]);
+    }
+    expect(received).toHaveLength(countAfterClose);
   });
 
   it('delivers add event for a new file inside a watched directory in stable mode', async () => {
