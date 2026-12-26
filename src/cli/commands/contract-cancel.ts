@@ -11,6 +11,7 @@ import { createContractActionContext } from '../../assembly/index.js';
 import { CliError } from '../errors.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
+import { getCliChestnutRoot } from '../instance-root.js';
 import { makeContractId } from '../../core/contract/index.js';
 
 export async function contractCancelCommand(
@@ -23,7 +24,7 @@ export async function contractCancelCommand(
   const audit = extraDeps?.audit;
 
   // phase 1874 Step F: 装配归 Assembly 窄入口；dispose 覆盖含 manager.cancel 全路径
-  const action = await createContractActionContext(deps, clawId);
+  const action = await createContractActionContext({ fsFactory: deps.fsFactory, chestnutRoot: getCliChestnutRoot() }, clawId);
   const manager = action.system;
 
   try {

@@ -43,9 +43,9 @@ describe('phase 1879 Step B: contract action residual overassembly 收口', () =
     const src = readSrc('src/cli/start-bootstrap.ts');
     expect(src).not.toContain('createContractActionContext(deps, name');
     // phase 2016: 两处旧分支归一为共享 continuation，保留 policy-only 注册
-    const uses = src.match(/createMotionContractActionContext\(deps, \{\s*registerSummonVerifyPolicy: true,?\s*\}\)/g) ?? [];
+    const uses = src.match(/createMotionContractActionContext\(\s*\{\s*fsFactory:\s*deps\.fsFactory,\s*chestnutRoot:\s*getCliChestnutRoot\(\),?\s*\},\s*\{\s*registerSummonVerifyPolicy:\s*true,?\s*\},?\s*\)/g) ?? [];
     expect(uses.length).toBe(1);
-    expect(src).not.toMatch(/createMotionContractActionContext\(deps\)/);
+    expect(src).not.toMatch(/createMotionContractActionContext\([^,)]*\)/);
     const disposes = src.match(/action\.dispose\(\)/g) ?? [];
     expect(disposes.length).toBe(1);
   });

@@ -17,8 +17,7 @@ import type { FileSystem } from '../foundation/fs/index.js';
 import { createSystemAudit, type AuditLog } from '../foundation/audit/index.js';
 import { createToolRegistry } from '../foundation/tools/index.js';
 import { createFileTools } from '../foundation/file-tool/index.js';
-import { makeClawId, resolveChestnutRoot } from '../foundation/claw-identity/index.js';
-import { getAssemblyClawDir, getAssemblyNamedSubrootDir } from './config/instance-root.js';
+import { makeClawId, resolveClawDir, resolveNamedSubrootDir, type ChestnutRoot } from '../foundation/claw-identity/index.js';
 import { createClawNotifier } from '../foundation/messaging/index.js';
 import { makeClawNotifyTargetResolver, MOTION_CLAW_ID } from '../core/claw-topology/index.js';
 import { createContractSystem, type ContractSystem } from '../core/contract/index.js';
@@ -32,6 +31,7 @@ import { createClawPermissionChecker } from '../core/permissions/index.js';
 
 export interface ContractActionFsDeps {
   fsFactory: (baseDir: string) => FileSystem;
+  readonly chestnutRoot: ChestnutRoot;
 }
 
 export interface ClawActionAudit {
@@ -45,7 +45,7 @@ export interface ClawActionAudit {
  * 不构造 ContractSystem/ToolRegistry——按 action 最小依赖面（§7「按 action 拆分」）。
  */
 export function createClawContractAudit(deps: ContractActionFsDeps, clawId: string): ClawActionAudit {
-  const clawDir = getAssemblyClawDir(clawId);
+  const clawDir = resolveClawDir(deps.chestnutRoot, clawId);
   const clawFs = deps.fsFactory(clawDir);
   const audit = createSystemAudit(clawFs, clawDir);
   return { audit, dispose: makeDispose() };
@@ -86,7 +86,7 @@ export async function createContractActionContext(
 ): Promise<ContractActionContext> {
   return buildContractActionContext(
     deps,
-    { clawDir: getAssemblyClawDir(clawId), clawId, isMotion: false },
+    { clawDir: resolveClawDir(deps.chestnutRoot, clawId), clawId, isMotion: false },
     opts,
   );
 }
@@ -104,7 +104,7 @@ export async function createMotionContractActionContext(
 ): Promise<ContractActionContext> {
   return buildContractActionContext(
     deps,
-    { clawDir: getAssemblyNamedSubrootDir(MOTION_CLAW_ID), clawId: MOTION_CLAW_ID, isMotion: true },
+    { clawDir: resolveNamedSubrootDir(deps.chestnutRoot, MOTION_CLAW_ID), clawId: MOTION_CLAW_ID, isMotion: true },
     opts,
   );
 }
@@ -116,7 +116,7 @@ async function buildContractActionContext(
 ): Promise<ContractActionContext> {
   const { clawDir, clawId, isMotion } = target;
   const clawFs = deps.fsFactory(clawDir);
-  const chestnutRoot = resolveChestnutRoot(clawDir, isMotion);
+  const chestnutRoot = deps.chestnutRoot;
   const audit = createSystemAudit(clawFs, clawDir);
   const agentAccess = describeAgentExecutionAccess({
     chestnutRoot,

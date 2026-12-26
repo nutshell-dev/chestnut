@@ -188,7 +188,10 @@ export async function ensureOnboardingAndNotify(
     // The contract action verifies the canonical on-disk owner. Materialize the
     // Assembly-owned layout after Motion init and before constructing that action.
     initializeClawLayout(deps.fsFactory(motionDir));
-    const action = await createMotionContractActionContext(deps, { registerSummonVerifyPolicy: true });
+    const action = await createMotionContractActionContext(
+      { fsFactory: deps.fsFactory, chestnutRoot: getCliChestnutRoot() },
+      { registerSummonVerifyPolicy: true },
+    );
     try {
       result = await ensureOnboardingContract(deps, action, motionDir, {
         schema_version: 1,

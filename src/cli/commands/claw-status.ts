@@ -18,6 +18,7 @@
 
 import * as path from 'path';
 import { assertPublishedClaw } from './claw-target.js';
+import { getCliChestnutRoot } from '../instance-root.js';
 // CLAWS_DIR removed: phase 263
 // phase 1879 Step B: ContractSystem 装配归 Assembly 窄 action context（1874 Step F 形态）——
 // CLI 不再直构造 ContractSystem/ToolRegistry/AuditLog；audit 由 context own、动作终态 dispose。
@@ -52,9 +53,10 @@ export async function clawStatusCommand(
 
   // phase 1986 Step C：motion 与普通 claw 共用同一 finally dispose；
   // 仅 Assembly context 工厂按目标身份选择（motion 读 <root>/motion）。
+  const actionDeps = { fsFactory: deps.fsFactory, chestnutRoot: getCliChestnutRoot() };
   const action = target.isMotion
-    ? await createMotionContractActionContext(deps)
-    : await createContractActionContext(deps, target.clawId);
+    ? await createMotionContractActionContext(actionDeps)
+    : await createContractActionContext(actionDeps, target.clawId);
   try {
     const audit = action.audit;
 

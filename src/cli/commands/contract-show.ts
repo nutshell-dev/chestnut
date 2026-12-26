@@ -9,6 +9,7 @@ import { createContractActionContext } from '../../assembly/index.js';
 import { CliError } from '../errors.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { makeContractId } from '../../core/contract/index.js';
+import { getCliChestnutRoot } from '../instance-root.js';
 // CLAWS_DIR and path removed: phase 263
 
 /** contract-show evidence console.log 显示截断 cap（trigger=keep 同值、'…' Unicode append）*/
@@ -16,7 +17,7 @@ const EVIDENCE_PREVIEW_CHARS = 300;
 
 export async function contractShowCommand(deps: { fsFactory: (baseDir: string) => FileSystem }, clawId: string, contractId?: string): Promise<void> {
   // phase 1874 Step F: 装配归 Assembly 窄入口；show 结束时 dispose
-  const action = await createContractActionContext(deps, clawId);
+  const action = await createContractActionContext({ fsFactory: deps.fsFactory, chestnutRoot: getCliChestnutRoot() }, clawId);
   const manager = action.system;
   try {
 

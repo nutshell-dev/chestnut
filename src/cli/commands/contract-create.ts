@@ -3,7 +3,7 @@
  */
 
 import * as path from 'path';
-import { getCliClawDir } from '../instance-root.js';
+import { getCliClawDir, getCliChestnutRoot } from '../instance-root.js';
 
 import { resolveChestnutRoot } from '../../foundation/claw-identity/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
@@ -24,7 +24,7 @@ export async function contractCreateCommand(deps: { fsFactory: (baseDir: string)
   // phase 1874 Step F: 装配归 Assembly 窄入口（CLI 不再构造 AuditLog/ToolRegistry/ContractSystem）
   // phase 1901 Step B: 注册 summon-verify policy（policy-only，不附带 --dir 的 support tools）；
   // task identity 经 create options 传入 policy loop（与 --dir 路径同一来源）。
-  const action = await createContractActionContext(deps, clawId, {
+  const action = await createContractActionContext({ fsFactory: deps.fsFactory, chestnutRoot: getCliChestnutRoot() }, clawId, {
     registerSummonVerifyPolicy: true,
   });
   let contractId: string;

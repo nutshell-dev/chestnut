@@ -374,7 +374,7 @@ contractShape(contractCmd.command('create'), 'create')
       // phase 1874 Step F: contract action 装配归 Assembly 窄入口（CLI 不再构造全栈）；
       // dispose 由入口 own、动作终态统一释放。
       const contractAction = await createContractActionContext(
-        { fsFactory },
+        { fsFactory, chestnutRoot: getCliChestnutRoot() },
         opts.claw,
         { withSummonVerifyPolicy: true },
       );
