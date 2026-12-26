@@ -86,6 +86,27 @@ function barrelBoundaryRules() {
   });
 }
 
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function moduleCircularRule() {
+  const moduleRoots = discoverProductionModuleRoots();
+  const rootPattern = `^src/(?:${moduleRoots.map(escapeRegex).join('|')})$`;
+  return {
+    name: 'no-module-circular',
+    comment: [
+      'ML#5 模块依赖单向、禁止模块级双向/循环依赖（phase 2420 Step D）。',
+      '文件级 no-circular 无法捕获经 barrel 转发到不同子文件的跨模块环；',
+      '本规则通过 folder-scope 精确锁定全部生产模块根严格无环，不引入人工层规则。',
+    ].join(' '),
+    severity: 'error',
+    scope: 'folder',
+    from: { path: rootPattern },
+    to: { circular: true, path: rootPattern },
+  };
+}
+
 /** @type {import('dependency-cruiser').IConfiguration} */
 module.exports = {
   forbidden: [
@@ -384,6 +405,7 @@ module.exports = {
       from: {},
       to: { circular: true },
     },
+    moduleCircularRule(),
     ...barrelBoundaryRules(),
   ],
   options: {

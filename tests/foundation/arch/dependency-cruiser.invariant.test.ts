@@ -116,6 +116,27 @@ describe('dependency-cruiser: no-circular rule (phase 1316 终升 error / cleanu
     expect(rule.severity).toBe('error');
     expect(rule.to.circular).toBe(true);
   });
+
+  it('no-module-circular uses folder scope over all production module roots (phase 2420 Step D)', () => {
+    const rule = config.forbidden.find(
+      (r: { name: string }) => r.name === 'no-module-circular',
+    ) as { severity?: string; scope?: string; from?: { path?: string }; to?: { circular?: boolean; path?: string } } | undefined;
+    expect(rule).toBeDefined();
+    expect(rule?.severity).toBe('error');
+    expect(rule?.scope).toBe('folder');
+    expect(rule?.to?.circular).toBe(true);
+    const srcDir = path.resolve(__dirname, '../../../src');
+    const withIndex = (dir: string) => fs.readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && fs.existsSync(path.join(dir, e.name, 'index.ts')))
+      .map((e) => e.name);
+    const roots = [
+      ...['core', 'foundation'].flatMap((g) => withIndex(path.join(srcDir, g)).map((n) => `${g}/${n}`)),
+      ...withIndex(srcDir).filter((n) => n !== 'core' && n !== 'foundation'),
+    ].sort();
+    const escaped = roots.map((r) => r.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+    expect(rule?.from?.path).toBe(`^src/(?:${escaped})$`);
+    expect(rule?.to?.path).toBe(rule?.from?.path);
+  });
 });
 });
 
