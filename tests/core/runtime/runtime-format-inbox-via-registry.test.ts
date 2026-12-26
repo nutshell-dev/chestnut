@@ -12,12 +12,12 @@ import { Runtime } from '../../../src/core/runtime/runtime.js';
 import {
   createInboxMessageTypeRegistry,
   registerInboxMessageTypes,
+  LEGACY_WATCHDOG_INBOX_MESSAGE_TYPES,
 } from '../../../src/foundation/messaging/index.js';
 import type { InboxMessageTypeRegistry } from '../../../src/foundation/messaging/index.js';
 import type { GuidanceCompose } from '../../../src/core/runtime/index.js';
 import { MESSAGING_INBOX_MESSAGE_TYPES } from '../../../src/foundation/messaging/index.js';
 import { GATEWAY_INBOX_MESSAGE_TYPES } from '../../../src/core/gateway/index.js';
-import { WATCHDOG_INBOX_MESSAGE_TYPES } from '../../../src/watchdog/inbox-formatter.js';
 import { ASYNC_TASK_SYSTEM_INBOX_MESSAGE_TYPES } from '../../../src/core/async-task-system/inbox-formatter.js';
 import { createHeartbeatInboxFormatter } from '../../../src/core/heartbeat/index.js';
 import { RUNTIME_AUDIT_EVENTS } from '../../../src/core/runtime/runtime-audit-events.js';
@@ -120,7 +120,7 @@ describe('phase 1243 Runtime.formatInboxMessage via declaration registry', () =>
   it('claw_crashed → standard system rendering（Phase 1396 Step H: legacy historical message, no producer）', async () => {
     const audit = { write: vi.fn() , preview: vi.fn((s: string) => s), message: vi.fn((s: string) => s), summary: vi.fn((s: string) => s)};
     const registry = createInboxMessageTypeRegistry();
-    registerInboxMessageTypes(registry, WATCHDOG_INBOX_MESSAGE_TYPES);
+    registerInboxMessageTypes(registry, LEGACY_WATCHDOG_INBOX_MESSAGE_TYPES);
     const runtime = build({ audit, formatterRegistry: registry });
 
     const result = await runtime.testFormatInboxMessage('claw_crashed', 'claw-a', 'exit code 1');

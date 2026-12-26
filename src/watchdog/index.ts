@@ -27,7 +27,6 @@ export { stopWatchdog, type WatchdogStopOutcome } from './watchdog-control.js';
 export { sweepOrphanWatchdogs, inspectOrphanWatchdogs } from './orphan-sweep.js';
 export { WATCHDOG_AUDIT_EVENTS, WATCHDOG_FILE_ROUTING } from './audit-events.js';
 export { WATCHDOG_LOG_HINT } from './watchdog-log.js';
-export { WATCHDOG_INBOX_MESSAGE_TYPES } from './inbox-formatter.js';
 export type { WatchdogProcessDeps } from './types.js';
 export type {
   ClawsDirectoryObservation,

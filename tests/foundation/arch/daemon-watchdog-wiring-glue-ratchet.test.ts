@@ -37,17 +37,16 @@ describe('daemon-watchdog cross-module baseline ratchet (phase 500)', () => {
     ).sort();
 
     // baseline captured 2026-06-20 (main HEAD d3d8ff51 + phase 444 已合)
+    // phase 2420 Step B：business-systems 与 file-routing-aggregator 移除 watchdog import。
     // phase 552 update: 2 guidance composers (claw-inactivity / claw-crashed) 已迁 type import
     // 到 foundation/utils/claw-failure-classes、不再 import from watchdog/watchdog-utils。
     // phase 708 update: claw-failure-classes 迁 watchdog/、2 guidance composers 恢复 type-only import from watchdog。
     // phase 1890 Step J：迁移协议特许消费面（config-load legacy 段原语、CLI 同层编排
     // 两模块）随存量废弃删除——白名单回收。
     const expected = [
-      'assembly/business-systems.ts',
       // Phase 1911 Step D：watchdog wiring 归位 assembly/config/config-load.ts，
       // cli/commands/init.ts 不再 deep-import watchdog。
       'assembly/config/config-load.ts',
-      'assembly/file-routing-aggregator.ts',
       // Phase 1396 Step H: claw-watch command retired; motion-facing failure bindings removed.
       'cli/commands/status.ts',
       'cli/commands/stop.ts',

@@ -1,6 +1,7 @@
+import { VIEWPORT_AUDIT_FILE, VIEWPORT_SNAPSHOT_IGNORE } from '../cli-protocol/index.js';
+
 /** Viewport-owned snapshot exclusion and bounded persistence policy. */
-export const VIEWPORT_AUDIT_FILE = 'viewport.tsv';
-export const VIEWPORT_SNAPSHOT_IGNORE: readonly string[] = [VIEWPORT_AUDIT_FILE];
+export { VIEWPORT_AUDIT_FILE, VIEWPORT_SNAPSHOT_IGNORE };
 
 /** Bounded live file plus a small, expiring archive window for forensic reads. */
 export const VIEWPORT_AUDIT_MAX_SIZE_MB = 16;

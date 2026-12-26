@@ -7,6 +7,7 @@
  * phase 1279 Step A: Viewport routing 归位真实 CLI 进程（Chat Viewport owner 工厂
  * createViewportAudit 兑现），删除 Assembly→CLIProcess viewport 边；daemon/Assembly
  * 零 viewport producer，此处不再聚合。`AuditFileName` 仍保留 'viewport'（CLI 侧物理 file）。
+ * phase 2420 Step B: Watchdog 独立进程自传 WATCHDOG_FILE_ROUTING，此处不再聚合。
  * phase 1281 Step A: 删除全 'audit' 的 CLI_FILE_ROUTING 伪贡献（对落盘行为 no-op，
  * 默认文件已由 AuditLog DEFAULT_FILE 稳定表达），Assembly→CLIProcess 收敛为
  * compose-config → viewportConfigSchema 唯一边；phase 1283 Step A 该 schema 归位
@@ -34,7 +35,6 @@ import { SNAPSHOT_FILE_ROUTING } from '../foundation/snapshot/index.js';
 import { VERSION_STORE_FILE_ROUTING } from '../foundation/version-store/index.js';
 import { STREAM_FILE_ROUTING } from '../foundation/stream/index.js';
 import { TOOLS_FILE_ROUTING } from '../foundation/tools/index.js';
-import { WATCHDOG_FILE_ROUTING } from '../watchdog/index.js';
 
 type FileName = AuditFileName;
 
@@ -58,7 +58,6 @@ const INTERNAL_FILE_ROUTING: Readonly<Record<string, FileName>> = {
   ...VERSION_STORE_FILE_ROUTING,
   ...STREAM_FILE_ROUTING,
   ...TOOLS_FILE_ROUTING,
-  ...WATCHDOG_FILE_ROUTING,
 } as const;
 
 /**

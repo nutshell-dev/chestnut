@@ -25,7 +25,7 @@
  */
 import { STREAM_SNAPSHOT_IGNORE } from '../../foundation/stream/index.js';
 import { AUDIT_SNAPSHOT_IGNORE } from '../../foundation/audit/index.js';
-import { VIEWPORT_SNAPSHOT_IGNORE } from '../../viewport/index.js';
+import { VIEWPORT_SNAPSHOT_IGNORE } from '../../cli-protocol/index.js';
 import { TASK_SNAPSHOT_IGNORE } from '../../core/async-task-system/index.js';
 import { SUBAGENT_SNAPSHOT_IGNORE } from '../../core/subagent/index.js';
 import { TASKS_SYNC_DIR } from '../../foundation/claw-identity/index.js';

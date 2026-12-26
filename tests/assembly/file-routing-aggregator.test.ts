@@ -27,12 +27,12 @@ describe('file-routing-aggregator (phase 159 / 1243 / 1279 / 1281)', () => {
     expect(routing.get('daemon_liveness_heartbeat')).toBe('tick');
   });
 
-  it('phase 1318: watchdog heartbeat events route to tick.tsv', () => {
-    expect(AggregatedFileRouting.get('watchdog_check')).toBe('tick');
-    expect(AggregatedFileRouting.get('watchdog_claw_scan')).toBe('tick');
-    // 业务事件仍留 audit
-    expect(lookupFileForType('watchdog_start')).toBe('audit');
-    expect(lookupFileForType('watchdog_cleanup_failed')).toBe('audit');
+  it('phase 2420 reverse lock: watchdog routing 归 Watchdog 进程自传，外部 contribution 仍可合并', () => {
+    expect(lookupFileForType('watchdog_check')).toBe(DEFAULT_FILE);
+    expect(lookupFileForType('watchdog_claw_scan')).toBe(DEFAULT_FILE);
+    const routing = createAggregatedFileRouting([WATCHDOG_FILE_ROUTING]);
+    expect(lookupFileForType('watchdog_check', routing)).toBe('tick');
+    expect(lookupFileForType('watchdog_claw_scan', routing)).toBe('tick');
   });
 
   it('lookupFileForType returns correct file for known internal types', () => {

@@ -30,7 +30,7 @@ import { createToolRegistry } from '../../src/foundation/tools/index.js';
 // phase 1243: formatter registry + 业主自家 rendering declarations
 
 import { GATEWAY_INBOX_MESSAGE_TYPES } from '../../src/core/gateway/index.js';
-import { WATCHDOG_INBOX_MESSAGE_TYPES } from '../../src/watchdog/inbox-formatter.js';
+import { LEGACY_WATCHDOG_INBOX_MESSAGE_TYPES } from '../../src/foundation/messaging/index.js';
 import { createHeartbeatInboxFormatter } from '../../src/core/heartbeat/index.js';
 import { TEST_LLM_TIMEOUT_MS, SUBAGENT_DEFAULT_TIMEOUT_MS } from './test-timeouts.js';
 import { testProviderConnection, testProviderFactory, testProviderHandle } from './llm-provider.js';
@@ -134,7 +134,7 @@ export async function makeRuntimeDeps(input: MakeRuntimeDepsInput): Promise<Runt
   const formatterRegistry = createInboxMessageTypeRegistry();
   registerInboxMessageTypes(formatterRegistry, MESSAGING_INBOX_MESSAGE_TYPES);
   registerInboxMessageTypes(formatterRegistry, GATEWAY_INBOX_MESSAGE_TYPES);
-  registerInboxMessageTypes(formatterRegistry, WATCHDOG_INBOX_MESSAGE_TYPES);
+  registerInboxMessageTypes(formatterRegistry, LEGACY_WATCHDOG_INBOX_MESSAGE_TYPES);
   formatterRegistry.register({
     owner: 'motion-heartbeat-test',
     type: 'heartbeat',

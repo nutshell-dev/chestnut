@@ -34,6 +34,8 @@ export {
 export {
   viewportConfigSchema,
   VIEWPORT_USER_INPUT_INLINE_MAX_CHARS_DEFAULT,
+  VIEWPORT_AUDIT_FILE,
+  VIEWPORT_SNAPSHOT_IGNORE,
 } from './viewport-config.js';
 export {
   renderCliGuidanceAction,

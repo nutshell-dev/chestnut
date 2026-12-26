@@ -9,7 +9,7 @@
 export { OutboxWriter } from './outbox-writer.js';
 
 // phase 1243: Messaging 自家 inbox message type declarations
-export { MESSAGING_INBOX_MESSAGE_TYPES } from './inbox-formatters.js';
+export { MESSAGING_INBOX_MESSAGE_TYPES, LEGACY_WATCHDOG_INBOX_MESSAGE_TYPES } from './inbox-formatters.js';
 
 // phase 42: outbox 读侧（业主入口、用于聚合查询如 outbox-summary 未读计数）
 export { OutboxReader, createOutboxReader } from './outbox-reader.js';

@@ -27,3 +27,7 @@ export const viewportConfigSchema = z.object({
   user_input_inline_max_chars: z.number().int().positive()
     .default(VIEWPORT_USER_INPUT_INLINE_MAX_CHARS_DEFAULT),
 });
+
+/** Viewport-owned audit log filename and snapshot exclusion protocol constant. */
+export const VIEWPORT_AUDIT_FILE = 'viewport.tsv' as const;
+export const VIEWPORT_SNAPSHOT_IGNORE: readonly string[] = [VIEWPORT_AUDIT_FILE];

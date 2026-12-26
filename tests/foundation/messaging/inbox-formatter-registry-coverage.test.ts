@@ -19,7 +19,6 @@ const srcDir = path.resolve(__dirname, '../../../src');
 const DECLARATION_FILES = [
   'foundation/messaging/inbox-formatters.ts',
   'core/gateway/inbox-formatter.ts',
-  'watchdog/inbox-formatter.ts',
   'core/contract/inbox-formatters.ts',
   'daemon/inbox-formatter.ts',
   'core/memory/inbox-formatter.ts',
