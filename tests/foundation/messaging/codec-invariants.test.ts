@@ -110,36 +110,42 @@ const baseMsg = (overrides: Partial<InboxMessage> = {}): InboxMessage => ({
 });
 
 describe('codec-inbox roundtrip (phase 907 / audit-2026-05-16 #7)', () => {
+  // @verifies Messaging-FRAME
   it('roundtrip 含 double-quote in from', () => {
     const msg = baseMsg({ from: 'a"b' });
     const round = decodeInbox(encodeInbox(msg));
     expect(round.from).toBe('a"b');
   });
 
+  // @verifies Messaging-FRAME
   it('roundtrip 含 newline in metadata', () => {
     const msg = baseMsg({ metadata: { note: 'line1\nline2' } });
     const round = decodeInbox(encodeInbox(msg));
     expect(round.metadata?.note).toBe('line1\nline2');
   });
 
+  // @verifies Messaging-FRAME
   it('roundtrip 含 carriage-return in metadata', () => {
     const msg = baseMsg({ metadata: { note: 'a\rb' } });
     const round = decodeInbox(encodeInbox(msg));
     expect(round.metadata?.note).toBe('a\rb');
   });
 
+  // @verifies Messaging-FRAME
   it('roundtrip 含 literal backslash in from', () => {
     const msg = baseMsg({ from: 'a\\b' });
     const round = decodeInbox(encodeInbox(msg));
     expect(round.from).toBe('a\\b');
   });
 
+  // @verifies Messaging-FRAME
   it('roundtrip 含 combination (quote + newline)', () => {
     const msg = baseMsg({ from: 'a"b\nc' });
     const round = decodeInbox(encodeInbox(msg));
     expect(round.from).toBe('a"b\nc');
   });
 
+  // @verifies Messaging-FRAME
   it('roundtrip 含 literal backslash-n sequence (反向 marker collision 验)', () => {
     // 用户内容字面 `\n` 两字符（非 newline）应保留为字面
     const msg = baseMsg({ from: 'a\\nb' });   // 字面 2 char: backslash + n
@@ -150,6 +156,7 @@ describe('codec-inbox roundtrip (phase 907 / audit-2026-05-16 #7)', () => {
 });
 
 describe('codec-inbox roundtrip extraMeta/metadata preservation (phase 1372 sub-3)', () => {
+  // @verifies Messaging-EXT
   it('roundtrip preserves extraMeta non-__ prefix fields into metadata', () => {
     const msg = baseMsg({ extraMeta: { customField: 'customValue' } });
     const round = decodeInbox(encodeInbox(msg));
@@ -158,6 +165,7 @@ describe('codec-inbox roundtrip extraMeta/metadata preservation (phase 1372 sub-
     expect(round.metadata?.customField).toBe('customValue');
   });
 
+  // @verifies Messaging-IN-WIRE
   it('roundtrip preserves metadata fields', () => {
     const msg = baseMsg({ metadata: { project: 'alpha', tag: ' urgent' } });
     const round = decodeInbox(encodeInbox(msg));
@@ -165,12 +173,14 @@ describe('codec-inbox roundtrip extraMeta/metadata preservation (phase 1372 sub-
     expect(round.metadata?.tag).toBe(' urgent');
   });
 
+  // @verifies Messaging-IN-WIRE
   it('roundtrip preserves reply_to field', () => {
     const msg = baseMsg({ reply_to: 'reply-claw-1' });
     const round = decodeInbox(encodeInbox(msg));
     expect(round.reply_to).toBe('reply-claw-1');
   });
 
+  // @verifies Messaging-EXT
   it('roundtrip preserves extraFields via metadata', () => {
     const msg = baseMsg();
     const encoded = encodeInbox(msg, { extraField: 'extraValue' });
@@ -178,6 +188,7 @@ describe('codec-inbox roundtrip extraMeta/metadata preservation (phase 1372 sub-
     expect(round.metadata?.extraField).toBe('extraValue');
   });
 
+  // @verifies Messaging-EXT
   it('multi-roundtrip does not lose business metadata', () => {
     let msg = baseMsg({ metadata: { biz: 'data' } });
     for (let i = 0; i < 3; i++) {
@@ -188,6 +199,7 @@ describe('codec-inbox roundtrip extraMeta/metadata preservation (phase 1372 sub-
 });
 
 describe('phase 2188: codec business metadata / internal diagnostics split', () => {
+  // @verifies Messaging-EXT
   it('真实 wire decode 保留未知业务扩展，并隔离 __* diagnostics', () => {
     const wire = encodeInbox(
       baseMsg({ metadata: { 'summary-hash': 'abc123def456', shared: 'business' } }),
@@ -205,6 +217,7 @@ describe('phase 2188: codec business metadata / internal diagnostics split', () 
     expect(decoded.metadata?.__decode_note).toBeUndefined();
   });
 
+  // @verifies Messaging-EXT
   it('legacy priority 原值留在 internal，业务 metadata 不受污染', () => {
     const wire = encodeInbox(baseMsg({ metadata: { contract_id: 'c1' } }))
       .replace(/^priority:.*$/m, 'priority: urgent');
@@ -227,6 +240,7 @@ describe('codec-inbox round-trip symmetric invariant (audit-2026-05-16 §7 / pha
     timestamp: '2026-05-17T00:00:00Z',
   };
 
+  // @verifies Messaging-IN-WIRE
   it('round-trip ASCII value 0 changed (反向 1: regression base case)', () => {
     const encoded = encodeInbox(base);
     const decoded = decodeInbox(encoded);
@@ -235,6 +249,7 @@ describe('codec-inbox round-trip symmetric invariant (audit-2026-05-16 §7 / pha
     expect(decoded.content).toBe('body content');
   });
 
+  // @verifies Messaging-FRAME
   it('round-trip value with `\\n` `\\r` preserves real unicode chars (反向 2: asymmetric fix invariant)', () => {
     const msg: InboxMessage = { ...base, from: 'foo\nbar', metadata: { contract_id: 'line1\r\nline2' } };
     const encoded = encodeInbox(msg);
@@ -243,6 +258,7 @@ describe('codec-inbox round-trip symmetric invariant (audit-2026-05-16 §7 / pha
     expect(decoded.metadata?.contract_id).toBe('line1\r\nline2');
   });
 
+  // @verifies Messaging-FRAME
   it('round-trip value with `\\\\` + `"` + literal `\\n` text preserves verbatim (反向 3: NUL placeholder collision-safe)', () => {
     const msg: InboxMessage = {
       ...base,
@@ -269,6 +285,7 @@ describe('codec-inbox boundary safety (phase 910)', () => {
     timestamp: '2026-05-17T00:00:00Z',
   };
 
+  // @verifies Messaging-SAFE
   it('throws on unsafe metadata key', () => {
     const msg: InboxMessage = {
       ...base,
@@ -277,11 +294,13 @@ describe('codec-inbox boundary safety (phase 910)', () => {
     expect(() => encodeInbox(msg)).toThrow(/unsafe/i);
   });
 
+  // @verifies Messaging-SAFE
   it('throws on unsafe extraFields key', () => {
     const msg: InboxMessage = { ...base };
     expect(() => encodeInbox(msg, { 'key:value': 'x' })).toThrow(/unsafe/i);
   });
 
+  // @verifies Messaging-SAFE
   it('throws on unsafe extraMeta key', () => {
     const msg: InboxMessage = {
       ...base,
@@ -290,6 +309,7 @@ describe('codec-inbox boundary safety (phase 910)', () => {
     expect(() => encodeInbox(msg)).toThrow(/unsafe/i);
   });
 
+  // @verifies Messaging-FRAME
   it('round-trips body with leading spaces and trailing newlines', () => {
     const body = '  hello\n\n';
     const encoded = `---\nid: x\ntype: msg\nfrom: a\nto: b\npriority: normal\ntimestamp: 2024\n---\n${body}`;
@@ -301,11 +321,13 @@ describe('codec-inbox boundary safety (phase 910)', () => {
 describe('wire token encode safety', () => {
   const unsafeTokens = ['', ' leading', 'trailing ', 'bad\nid', 'bad\rid', 'bad\0id', 'bad---id', 'bad..id', 'bad/id'];
 
+  // @verifies Messaging-SAFE
   it.each(unsafeTokens)('rejects unsafe inbox id and type %j', (value) => {
     expect(() => encodeInbox(baseMsg({ id: value }))).toThrow(/unsafe id/);
     expect(() => encodeInbox(baseMsg({ type: value }))).toThrow(/unsafe type/);
   });
 
+  // @verifies Messaging-SAFE
   it('accepts historical single-line token shapes', () => {
     for (const [id, type] of [
       ['motion-123e4567-e89b-42d3-a456-426614174000', 'contract_events'],
@@ -328,39 +350,46 @@ describe('codec-inbox strict decode invariant (phase 931)', () => {
     timestamp: '2026-05-17T00:00:00Z',
   };
 
+  // @verifies Messaging-IN-WIRE
   it('throws when from is missing', () => {
     const encoded = encodeInbox({ ...base, from: '' });
     const rawWithoutFrom = encoded.replace(/^from:.*$/m, '');
     expect(() => decodeInbox(rawWithoutFrom)).toThrow(/missing required field: from/i);
   });
 
+  // @verifies Messaging-IN-WIRE
   it('throws when timestamp is missing', () => {
     const encoded = encodeInbox(base);
     const rawWithoutTimestamp = encoded.replace(/^timestamp:.*$/m, '');
     expect(() => decodeInbox(rawWithoutTimestamp)).toThrow(/missing required field: timestamp/i);
   });
 
+  // @verifies Messaging-IN-WIRE
   it('legacy source field 不再充当 from（phase 1890 Step H：fallback 删除）', () => {
     const raw = `---\nid: m-1\ntype: message\nsource: legacy\nto: worker-1\npriority: normal\ntimestamp: 2026-05-17T00:00:00Z\n---\nbody`;
     expect(() => decodeInbox(raw)).toThrow(/missing required field: from/i);
   });
 
+  // @verifies Messaging-EXT
   it('throws when extraFields override reserved from key', () => {
     expect(() => encodeInbox(base, { from: 'attacker' })).toThrow(/conflicts with reserved frontmatter field/i);
   });
 
+  // @verifies Messaging-IN-WIRE
   it('throws when id is missing (phase 932)', () => {
     const encoded = encodeInbox(base);
     const rawWithoutId = encoded.replace(/^id:.*$/m, '');
     expect(() => decodeInbox(rawWithoutId)).toThrow(/missing required field: id/i);
   });
 
+  // @verifies Messaging-IN-WIRE
   it('throws when type is missing (phase 932)', () => {
     const encoded = encodeInbox(base);
     const rawWithoutType = encoded.replace(/^type:.*$/m, '');
     expect(() => decodeInbox(rawWithoutType)).toThrow(/missing required field: type/i);
   });
 
+  // @verifies Messaging-IN-WIRE
   it('throws when timestamp is malformed (phase 932)', () => {
     const encoded = encodeInbox(base);
     const rawWithBadTs = encoded.replace(/^timestamp:.*$/m, 'timestamp: broken');
@@ -369,6 +398,7 @@ describe('codec-inbox strict decode invariant (phase 931)', () => {
 });
 
 describe('codec-outbox', () => {
+  // @verifies Messaging-OUT-WIRE
   it('should encode outbox message to YAML frontmatter format', () => {
     const msg: OutboxMessage = {
       id: 'test-id',
@@ -393,6 +423,7 @@ describe('codec-outbox', () => {
     expect(bodyPart.trim()).toBe('hello world');
   });
 
+  // @verifies Messaging-OUT-WIRE
   it('should roundtrip through decodeInbox', () => {
     const msg: OutboxMessage = {
       id: 'rt-id',
@@ -414,6 +445,7 @@ describe('codec-outbox', () => {
     expect(decoded.priority).toBe(msg.priority);
   });
 
+  // @verifies Messaging-EXT
   it('should handle metadata fields', () => {
     const msg: OutboxMessage = {
       id: 'meta-id',
@@ -431,6 +463,7 @@ describe('codec-outbox', () => {
     expect(result).toContain('subtask_id: "sub-1"');
   });
 
+  // @verifies Messaging-EXT
   it('should not include reserved fields from metadata', () => {
     const msg: OutboxMessage = {
       id: 'orig-id',
@@ -451,6 +484,7 @@ describe('codec-outbox', () => {
     expect(result).not.toContain('id: should-not-override');
   });
 
+  // @verifies Messaging-FRAME
   it('should yaml-quote values containing special chars', () => {
     const msg: OutboxMessage = {
       id: 'quote-id',
@@ -468,6 +502,7 @@ describe('codec-outbox', () => {
 
   // phase 1428 P5: decodeOutbox 镜像 decodeInbox 语义对称
   describe('decodeOutbox', () => {
+    // @verifies Messaging-OUT-WIRE
     it('round-trips through encodeOutbox preserving base fields', () => {
       const msg: OutboxMessage = {
         id: 'rt-out',
@@ -488,6 +523,7 @@ describe('codec-outbox', () => {
       expect(decoded.timestamp).toBe(msg.timestamp);
     });
 
+    // @verifies Messaging-EXT
     it('passes through metadata fields (excluding reserved + __-prefixed)', () => {
       const msg: OutboxMessage = {
         id: 'meta-out',
@@ -522,10 +558,12 @@ describe('codec-outbox', () => {
       expect(decoded.in_reply_to).toBe('orig-msg-id');
     });
 
+    // @verifies Messaging-OUT-WIRE
     it('throws on missing YAML frontmatter', () => {
       expect(() => decodeOutbox('no frontmatter body')).toThrow(/missing YAML frontmatter/);
     });
 
+    // @verifies Messaging-OUT-WIRE
     it('throws on missing required base fields', () => {
       expect(() => decodeOutbox('---\npriority: normal\n---\nbare')).toThrow(/missing required field: id/i);
       expect(() => decodeOutbox('---\nid: x\npriority: normal\n---\nbare')).toThrow(/missing required field: type/i);
@@ -533,6 +571,7 @@ describe('codec-outbox', () => {
       expect(() => decodeOutbox('---\nid: x\ntype: report\nfrom: a\npriority: normal\n---\nbare')).toThrow(/missing required field: timestamp/i);
     });
 
+    // @verifies Messaging-OUT-WIRE
     it('allows empty to as broadcast', () => {
       const raw = '---\nid: x\ntype: error\nfrom: a\npriority: normal\ntimestamp: 2026-01-01\n---\nbare';
       const decoded = decodeOutbox(raw);
@@ -540,11 +579,13 @@ describe('codec-outbox', () => {
       expect(decoded.content).toBe('bare');
     });
 
+    // @verifies Messaging-OUT-WIRE
     it('throws OutboxDecodeError for invalid type value', () => {
       expect(() => decodeOutbox('---\nid: x\ntype: response\nfrom: a\npriority: normal\ntimestamp: 2026-01-01T00:00:00Z\n---\nbody'))
         .toThrow(/invalid outbox type: "response"/);
     });
 
+    // @verifies Messaging-OUT-WIRE
     it('throws OutboxDecodeError for invalid timestamp', () => {
       expect(() => decodeOutbox('---\nid: x\ntype: report\nfrom: a\npriority: normal\ntimestamp: not-a-date\n---\nbody'))
         .toThrow(/invalid outbox timestamp: "not-a-date"/);
@@ -564,6 +605,7 @@ describe('codec-outbox boundary safety (phase 910)', () => {
     priority: 'normal',
   };
 
+  // @verifies Messaging-SAFE
   it('rejects unsafe id and type tokens', () => {
     for (const value of ['bad\nid', 'bad\rid', 'bad\0id', 'bad---id', 'bad..id', ' bad', 'bad ', '']) {
       expect(() => encodeOutbox({ ...baseOutbox, id: value })).toThrow(/unsafe id/);
@@ -571,11 +613,13 @@ describe('codec-outbox boundary safety (phase 910)', () => {
     }
   });
 
+  // @verifies Messaging-OUT-WIRE
   it('normalizes invalid priority through validatePriority', () => {
     const encoded = encodeOutbox({ ...baseOutbox, priority: 'urgent' as OutboxMessage['priority'] });
     expect(encoded).toContain('priority: normal');
   });
 
+  // @verifies Messaging-SAFE
   it('throws on unsafe metadata key', () => {
     const msg = {
       id: 'test-id',

@@ -13,6 +13,7 @@ import { encodeInbox } from './codec-inbox.js';
 import { MESSAGING_WRITER_LIMITS_DEFAULT, type MessagingWriterLimits } from './config-schema.js';
 import { utf8ByteLength } from '../node-utils/index.js';
 
+// @verifies Messaging-SIZE-API
 export interface InboxMessageSize {
   readonly wireBytes: number;
   readonly maxBytes: number;

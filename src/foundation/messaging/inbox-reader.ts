@@ -163,6 +163,7 @@ export interface InboxDeliveryBatch {
  *   entries 留在 pending/（不丢、不重复 claim），caller 必须显式处理（audit
  *   /降级继续），下轮 drain 幂等重试。
  */
+// @verifies Messaging-BATCH
 export type InboxDeliveryResult =
   | (InboxDeliveryBatch & { readonly kind: 'complete' })
   | (InboxDeliveryBatch & {

@@ -19,6 +19,7 @@ export const messagingConfigSchema = z.object({
 });
 
 /** writer 构造期注入的最小 limits capability——Messaging 只消费数值。 */
+// @verifies Messaging-SIZE-API
 export interface MessagingWriterLimits {
   readonly bodyMaxBytes: number;
 }

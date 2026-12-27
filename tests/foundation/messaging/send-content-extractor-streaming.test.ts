@@ -32,6 +32,7 @@ describe('send content extractor streaming escape boundaries', () => {
   const text = '你好！👋\n"quoted" \\ path } tail}';
   const payload = `{"content":"${toJsonEscaped(text)}"}`;
 
+  // @verifies Messaging-SPLIT
   it('matches one-shot output at every two-chunk split point', () => {
     const expected = feedAll([payload]).output;
     expect(expected).toBe(text);
@@ -41,6 +42,7 @@ describe('send content extractor streaming escape boundaries', () => {
     }
   });
 
+  // @verifies Messaging-SPLIT
   it('matches one-shot output across sampled three-chunk splits', () => {
     for (let first = 1; first < payload.length; first += 5) {
       for (let second = first; second < payload.length; second += 9) {
@@ -54,6 +56,7 @@ describe('send content extractor streaming escape boundaries', () => {
     }
   });
 
+  // @verifies Messaging-SPLIT
   it('matches one-shot output with three-character fragments', () => {
     const parts: string[] = [];
     for (let i = 0; i < payload.length; i += 3) {
@@ -62,6 +65,7 @@ describe('send content extractor streaming escape boundaries', () => {
     expect(feedAll(parts).output).toBe(text);
   });
 
+  // @verifies Messaging-SPLIT
   it('holds a unicode escape until all four hex digits arrive', () => {
     const tracker = createSendContentTracker();
     expect(feedSendContentDelta(tracker, '{"content":"\\u4f')).toBeNull();
@@ -70,6 +74,7 @@ describe('send content extractor streaming escape boundaries', () => {
     expect(tracker.contentClosed).toBe(true);
   });
 
+  // @verifies Messaging-SPLIT
   it('counts consecutive backslashes across chunk boundaries', () => {
     const tracker = createSendContentTracker();
     const deltas = [
@@ -82,23 +87,27 @@ describe('send content extractor streaming escape boundaries', () => {
     expect(tracker.contentClosed).toBe(true);
   });
 
+  // @verifies Messaging-SPLIT
   it('keeps unterminated content open', () => {
     const tracker = createSendContentTracker();
     expect(feedSendContentDelta(tracker, '{"content":"value')).toBe('value');
     expect(tracker.contentClosed).toBe(false);
   });
 
+  // @verifies Messaging-SPLIT
   it('holds split quote and backslash escapes', () => {
     expect(feedAll(['{"content":"a\\', '"b"}']).output).toBe('a"b');
     expect(feedAll(['{"content":"a\\', '\\b"}']).output).toBe('a\\b');
   });
 
+  // @verifies Messaging-SPLIT
   it('reassembles a surrogate pair split between its escapes', () => {
     const result = feedAll(['{"content":"\\ud83d', '\\udc4b"}']);
     expect(result.output).toBe('👋');
     expect([...result.output]).toHaveLength(1);
   });
 
+  // @verifies Messaging-LITERAL
   it.each(['\\u', '\\u4', '\\u4f'])(
     'flushes incomplete escape %s literally after content closes',
     (escape) => {

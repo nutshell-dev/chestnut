@@ -69,14 +69,17 @@ describe('phase 1820 messaging writer limits 注入', () => {
 });
 
 describe('phase 1820 messagingConfigSchema（配置 owner）', () => {
+  // @verifies Messaging-LIMIT
   it('缺省填充默认 64 KiB（yaml 无 messaging 段 → owner 默认）', () => {
     expect(messagingConfigSchema.parse({}).body_max_bytes).toBe(MESSAGING_BODY_MAX_BYTES_DEFAULT);
   });
 
+  // @verifies Messaging-LIMIT
   it('yaml 覆盖生效', () => {
     expect(messagingConfigSchema.parse({ body_max_bytes: 128 }).body_max_bytes).toBe(128);
   });
 
+  // @verifies Messaging-LIMIT
   it.each([0, -1, 1.5, '65536'])('非法值 %s → 校验拒绝', (v) => {
     expect(() => messagingConfigSchema.parse({ body_max_bytes: v })).toThrow();
   });

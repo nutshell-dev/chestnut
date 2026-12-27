@@ -12,6 +12,7 @@ export { OutboxWriter } from './outbox-writer.js';
 export { MESSAGING_INBOX_MESSAGE_TYPES, LEGACY_WATCHDOG_INBOX_MESSAGE_TYPES } from './inbox-formatters.js';
 
 // phase 42: outbox 读侧（业主入口、用于聚合查询如 outbox-summary 未读计数）
+// @verifies Messaging-ROOT
 export { OutboxReader, createOutboxReader } from './outbox-reader.js';
 // phase 1784: outbox peek typed outcome — empty 与 list/read/decode failure 可区分
 export type { OutboxPeekResult, OutboxReaderOptions } from './outbox-reader.js';
@@ -55,6 +56,7 @@ export {
 } from './errors.js';
 
 // Callers provide roots; leaf constants remain private to Messaging.
+// @verifies Messaging-ROOT
 export { makeInboxTarget, initializeMessagingLayout } from './dirs.js';
 export type { InboxTarget } from './dirs.js';
 
@@ -87,6 +89,7 @@ export type {
   InboxMessageTypeDeclaration,
 } from './formatter-registry.js';
 
+// @verifies Messaging-ROOT
 export { createInboxReader } from './inbox-reader.js';
 export { createOutboxWriter } from './outbox-writer.js';
 // phase 1820: messaging 自有 config schema（yaml `messaging.*` owner）+ writer limits capability

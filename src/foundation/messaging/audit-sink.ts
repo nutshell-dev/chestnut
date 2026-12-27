@@ -15,6 +15,7 @@
  * fallback handling remain with the Audit owner's writer.
  */
 
+// @verifies Messaging-SINK
 export interface MessagingAuditSink {
   write(type: string, ...cols: (string | number)[]): void;
 }

@@ -20,6 +20,7 @@ function message(overrides: Partial<InboxMessage> = {}): InboxMessage {
 }
 
 describe('Phase 2296 Step D: measureInboxMessage', () => {
+  // @verifies Messaging-MEASURE
   it('reports the exact bytes produced by the writer codec', () => {
     const msg = message();
     const size = measureInboxMessage(msg);
@@ -28,6 +29,7 @@ describe('Phase 2296 Step D: measureInboxMessage', () => {
     expect(size.fits).toBe(true);
   });
 
+  // @verifies Messaging-MEASURE
   it('counts UTF-8 bytes for multi-byte content and metadata', () => {
     const msg = message({
       content: '中文结果 😀\n'.repeat(50),
@@ -38,6 +40,7 @@ describe('Phase 2296 Step D: measureInboxMessage', () => {
     expect(size.wireBytes).toBeGreaterThan(Buffer.byteLength(msg.content, 'utf-8'));
   });
 
+  // @verifies Messaging-MEASURE
   it('supports empty content', () => {
     const msg = message({ content: '' });
     const size = measureInboxMessage(msg);
@@ -45,6 +48,7 @@ describe('Phase 2296 Step D: measureInboxMessage', () => {
     expect(size.fits).toBe(true);
   });
 
+  // @verifies Messaging-MEASURE
   it('uses the supplied limits and compares at the exact boundary', () => {
     const msg = message();
     const wire = Buffer.byteLength(encodeInbox(msg), 'utf-8');
@@ -60,6 +64,7 @@ describe('Phase 2296 Step D: measureInboxMessage', () => {
     });
   });
 
+  // @verifies Messaging-MEASURE
   it('exposes only size facts, never the encoded body', () => {
     const size = measureInboxMessage(message({ content: 'secret payload' }));
     expect(Object.keys(size).sort()).toEqual(['fits', 'maxBytes', 'wireBytes']);

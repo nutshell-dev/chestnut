@@ -11,6 +11,7 @@ const root = process.cwd();
 const read = (relative: string): string => fs.readFileSync(path.join(root, relative), 'utf8');
 
 describe('Messaging body-size config ownership（phase 1820）', () => {
+  // @verifies Messaging-LIMIT-SOURCE
   it('writer 无 process.env 访问、无 BODY_MAX_BYTES 默认常量（默认归 config-schema）', () => {
     for (const f of ['src/foundation/messaging/inbox-writer.ts', 'src/foundation/messaging/outbox-writer.ts']) {
       const src = read(f);
@@ -22,6 +23,7 @@ describe('Messaging body-size config ownership（phase 1820）', () => {
     }
   });
 
+  // @verifies Messaging-LIMIT-SOURCE
   it('默认值与 limits capability 归 messaging config-schema（单源）', () => {
     const schema = read('src/foundation/messaging/config-schema.ts');
     expect(schema).toMatch(/MESSAGING_BODY_MAX_BYTES_DEFAULT = 64 \* 1024/);

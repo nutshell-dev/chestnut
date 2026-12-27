@@ -16,24 +16,28 @@ import { MESSAGING_AUDIT_EVENTS, MESSAGING_FILE_ROUTING } from '../../../src/fou
 const ownerPath = path.join(process.cwd(), 'src/foundation/messaging', 'audit-events.ts');
 
 describe('phase 1821: Messaging audit namespace ↔ file routing parity', () => {
+  // @verifies Messaging-ROUTE
   it('每个已定义事件都有 routing entry（无漏配）', () => {
     const eventValues = new Set(Object.values(MESSAGING_AUDIT_EVENTS));
     const routedKeys = new Set(Object.keys(MESSAGING_FILE_ROUTING));
     expect([...eventValues].filter(v => !routedKeys.has(v))).toEqual([]);
   });
 
+  // @verifies Messaging-ROUTE
   it('routing 不引用 namespace 之外的事件（无幽灵 key）', () => {
     const eventValues = new Set(Object.values(MESSAGING_AUDIT_EVENTS));
     const routedKeys = new Set(Object.keys(MESSAGING_FILE_ROUTING));
     expect([...routedKeys].filter(v => !eventValues.has(v as never))).toEqual([]);
   });
 
+  // @verifies Messaging-ROUTE
   it('routing 无重复目标外的漂移：所有 entry 均归 audit 主文件', () => {
     for (const [, file] of Object.entries(MESSAGING_FILE_ROUTING)) {
       expect(file).toBe('audit');
     }
   });
 
+  // @verifies Messaging-ROUTE
   it('routing key 类型保持收紧（MessagingAuditEvent，不退化回 string）', () => {
     const src = fs.readFileSync(ownerPath, 'utf8');
     expect(src).toContain('Readonly<Record<MessagingAuditEvent,');

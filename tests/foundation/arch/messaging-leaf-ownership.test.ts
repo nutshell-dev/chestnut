@@ -14,6 +14,7 @@ function sourceFiles(dir: string): string[] {
 }
 
 describe('Phase 2147 B2 Messaging leaf ownership ratchet', () => {
+  // @verifies Messaging-LEAF
   it('does not re-export leaf constants or legacy leaf constructors from the barrel', () => {
     const barrel = readFileSync(path.join(MESSAGING, 'index.ts'), 'utf8');
     expect(barrel).not.toMatch(FORBIDDEN);
@@ -21,6 +22,7 @@ describe('Phase 2147 B2 Messaging leaf ownership ratchet', () => {
     expect(barrel).toMatch(/initializeMessagingLayout/);
   });
 
+  // @verifies Messaging-LEAF
   it('keeps legacy leaf APIs and leaf constants inside the Messaging owner', () => {
     const violations = sourceFiles(SRC)
       .filter(file => !file.startsWith(MESSAGING + path.sep))

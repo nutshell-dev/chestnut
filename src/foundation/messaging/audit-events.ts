@@ -81,6 +81,7 @@ export type MessagingAuditEvent = (typeof MESSAGING_AUDIT_EVENTS)[keyof typeof M
  * tests/foundation/arch/messaging-audit-routing-parity.test.ts。
  * 顺带补漏：inbox_pending_source_cleanup_failed（事件在、routing 缺）。
  */
+// @verifies Messaging-ROUTE
 export const MESSAGING_FILE_ROUTING: Readonly<Record<MessagingAuditEvent, 'audit'>> = {
   inbox_done: 'audit',
   inbox_written: 'audit',

@@ -18,18 +18,22 @@ describe('sanitizeMessageIdentifier', () => {
 });
 
 describe('assertSafeKey', () => {
+  // @verifies Messaging-SAFE
   it('rejects frontmatter keys with newlines', () => {
     expect(() => assertSafeKey('to\npriority: high')).toThrow();
   });
 
+  // @verifies Messaging-SAFE
   it('rejects frontmatter keys with colons', () => {
     expect(() => assertSafeKey('key:value')).toThrow();
   });
 
+  // @verifies Messaging-SAFE
   it('rejects frontmatter keys with document separator', () => {
     expect(() => assertSafeKey('---')).toThrow();
   });
 
+  // @verifies Messaging-SAFE
   it('accepts safe keys', () => {
     expect(() => assertSafeKey('contract_id')).not.toThrow();
     expect(() => assertSafeKey('subtask-id')).not.toThrow();

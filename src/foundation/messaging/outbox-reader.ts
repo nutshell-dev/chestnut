@@ -108,6 +108,7 @@ export interface OutboxReaderOptions {
  *   dir）与原始 error；caller 必须显式处理（如 failed_claws + incomplete），不得
  *   当空队列降级展示。
  */
+// @verifies Messaging-QUERY
 export type OutboxPeekResult =
   | { kind: 'empty' }
   | { kind: 'found'; filename: string; message: OutboxMessage }
