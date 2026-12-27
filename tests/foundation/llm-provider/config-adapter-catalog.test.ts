@@ -10,6 +10,17 @@ const {
   deriveCatalogAuthProfile,
 } = llmProviderCatalog;
 import { loadPiAiRuntime, resolvePiAiModel } from '../../../src/foundation/llm-provider/pi-ai-support.js';
+import {
+  resolveOpenAICompatibleProtocol,
+  resolveOpenAICompatibleSetup,
+} from '../../../src/foundation/llm-provider/openai-connection-policy.js';
+import {
+  resolveLegacyCatalogDefaults,
+} from '../../../src/foundation/llm-provider/legacy-connection-defaults.js';
+import {
+  LegacyPresetMigrationError,
+  migrateLegacyProviderConfig,
+} from '../../../src/core/llm-configuration/preset-migration.js';
 
 function parseProvider(input: Record<string, unknown>) {
   return toProviderConfig(llmProviderConfigSchema.parse(input));
@@ -199,5 +210,87 @@ describe('catalog strategy', () => {
   it('retains auth facts for migration/UX without adapter defaults', () => {
     expect(deriveCatalogAuthProfile('openai-codex')).toBe('oauth');
     expect(deriveCatalogAuthProfile('mistral')).toBe('api_key');
+  });
+});
+
+describe('LP-SETUP OpenAI protocol selection and compatibility boundary', () => {
+  it('defaults an official OpenAI endpoint without an explicit protocol to openai-responses', () => {
+    for (const model of ['gpt-4o', 'gpt-6.2-sol']) {
+      expect(resolveOpenAICompatibleSetup({
+        providerId: 'openai',
+        model,
+        baseUrl: 'https://api.openai.com/v1',
+      })).toEqual({ providerId: model === 'gpt-4o' ? 'openai' : 'custom:openai', apiFormat: 'openai-responses', baseUrl: 'https://api.openai.com/v1' });
+    }
+    expect(resolveOpenAICompatibleProtocol('openai', 'gpt-4o')).toEqual({
+      providerId: 'openai',
+      apiFormat: 'openai-responses',
+    });
+  });
+
+  it('preserves an explicitly declared openai protocol instead of forcing responses', () => {
+    const config = parseProvider({
+      provider_id: 'custom:openai',
+      api_format: 'openai',
+      auth_profile: 'api_key',
+      api_key: '${TEST_CATALOG_KEY}',
+      base_url: 'https://api.openai.com/v1',
+      model: 'gpt-4o',
+    });
+    expect(config.apiFormat).toBe('openai');
+
+    const draft = migrateLegacyProviderConfig({
+      preset: 'openai',
+      model: 'gpt-6.2-sol',
+      api_format: 'openai',
+      api_key: '${TEST_CATALOG_KEY}',
+    });
+    expect(draft).toMatchObject({ provider_id: 'custom:openai', api_format: 'openai' });
+  });
+
+  it('keeps the declared protocol when the model is absent from the catalog', () => {
+    expect(resolveOpenAICompatibleProtocol('openai', 'gpt-6.2-sol')).toEqual({
+      providerId: 'custom:openai',
+      apiFormat: 'openai',
+    });
+    expect(resolveOpenAICompatibleSetup({
+      providerId: 'openai',
+      model: 'gpt-6.2-sol',
+      baseUrl: 'https://proxy.example.com/v1',
+    })).toEqual({ providerId: 'custom:openai', apiFormat: 'openai', baseUrl: 'https://proxy.example.com/v1' });
+
+    // Multi-protocol catalog entries never guess a protocol during legacy default projection.
+    const ambiguousDefaults = resolveLegacyCatalogDefaults('azure');
+    expect(ambiguousDefaults?.protocolCount).toBeGreaterThan(1);
+    expect(ambiguousDefaults?.apiFormat).toBeUndefined();
+    expect(resolveLegacyCatalogDefaults('unknown-legacy-provider')).toBeUndefined();
+  });
+
+  it('rejects unknown or ambiguous legacy mappings without mutating or guessing from source facts', () => {
+    const unknownSource = { preset: 'not-a-preset', model: 'm', api_key: '${TEST_CATALOG_KEY}' };
+    const unknownSnapshot = structuredClone(unknownSource);
+    expect(() => migrateLegacyProviderConfig(unknownSource)).toThrowError(
+      expect.objectContaining({ name: 'LegacyPresetMigrationError', code: 'unknown_preset' }),
+    );
+    expect(unknownSource).toEqual(unknownSnapshot);
+
+    // Multi-protocol catalog entry with no explicit api_format must fail closed, not pick a default.
+    const ambiguousSource = {
+      provider_id: 'azure',
+      model: 'gpt-4o',
+      base_url: 'https://example.test/v1',
+      api_key: '${TEST_CATALOG_KEY}',
+    };
+    const ambiguousSnapshot = structuredClone(ambiguousSource);
+    let caught: unknown;
+    try {
+      migrateLegacyProviderConfig(ambiguousSource);
+    } catch (error) {
+      caught = error; // audited: assertion below inspects the captured typed migration failure
+    }
+    expect(caught).toBeInstanceOf(LegacyPresetMigrationError);
+    expect((caught as LegacyPresetMigrationError).code).toBe('incomplete_mapping');
+    expect((caught as Error).message).not.toContain('${TEST_CATALOG_KEY}');
+    expect(ambiguousSource).toEqual(ambiguousSnapshot);
   });
 });

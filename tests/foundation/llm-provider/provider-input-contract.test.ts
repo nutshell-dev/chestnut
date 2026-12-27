@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import { describe, expect, it, vi } from 'vitest';
 import {
   createProviderFromInput,
 } from '../../../src/foundation/llm-provider/provider-factory.js';
@@ -101,5 +102,42 @@ describe('ProviderInput contract', () => {
       .toBe(sha256Hex('credential-b'));
     expect(JSON.stringify(first)).not.toContain('credential-a');
     expect(JSON.stringify(rotated)).not.toContain('credential-b');
+  });
+
+  it('LP-LIFETIME: reopens independent adapter instances with equivalent descriptors and zero disk dependency', () => {
+    const readSpy = vi.spyOn(fs, 'readFileSync');
+    const writeSpy = vi.spyOn(fs, 'writeFileSync');
+    const existsSpy = vi.spyOn(fs, 'existsSync');
+    try {
+      // Repeated reconstruction from pure in-memory values requires no credential store,
+      // artifact owner, audit sink, or filesystem initialization.
+      const first = createProviderFromInput(structuredClone(input));
+      const reopened = createProviderFromInput(structuredClone(input));
+      const third = createProviderFromInput(structuredClone(input));
+
+      expect(first.provider).not.toBe(reopened.provider);
+      expect(reopened.provider).not.toBe(third.provider);
+      expect(first).not.toBe(reopened);
+      expect(reopened.descriptor).toEqual(first.descriptor);
+      expect(reopened.descriptor).not.toBe(first.descriptor);
+
+      // Per-instance object state (config/options) is freshly allocated, never shared.
+      const firstState = first.provider as unknown as Record<string, unknown>;
+      const reopenedState = reopened.provider as unknown as Record<string, unknown>;
+      for (const key of Object.keys(firstState)) {
+        const value = firstState[key];
+        if (value !== null && typeof value === 'object') {
+          expect(reopenedState[key]).not.toBe(value);
+        }
+      }
+
+      expect(readSpy).not.toHaveBeenCalled();
+      expect(writeSpy).not.toHaveBeenCalled();
+      expect(existsSpy).not.toHaveBeenCalled();
+    } finally {
+      readSpy.mockRestore();
+      writeSpy.mockRestore();
+      existsSpy.mockRestore();
+    }
   });
 });

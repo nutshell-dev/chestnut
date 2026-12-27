@@ -23,8 +23,16 @@ import {
   LLMOutputBudgetExceededError,
   LLMRateLimitError,
   LLMQuotaError,
+  LLMTimeoutError,
 } from '../../../src/foundation/llm-provider/errors.js';
 import { LLMInvalidRequestError } from '../../../src/foundation/llm-provider/request-unicode.js';
+import {
+  classifyFetchAbortError,
+  ExternalAbortError,
+  makeExternalAbortError,
+} from '../../../src/foundation/llm-provider/abort-helper.js';
+import { isAbortError } from '../../../src/foundation/llm-provider/is-abort-error.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-provider/defaults.js';
 
 let runtime: PiAiRuntime;
 
@@ -441,5 +449,96 @@ describe('classifyTextualError 注入共享 predicate', () => {
     expect(err).toBeInstanceOf(LLMError);
     expect(err).not.toBeInstanceOf(LLMQuotaError);
     expect(err).not.toBeInstanceOf(LLMRateLimitError);
+  });
+});
+
+describe('LP-ERRORS abort-text, external cancellation and programming error discrimination', () => {
+  const UPSTREAM_ABORT_TEXT = 'Request was aborted by upstream';
+
+  it('does not misclassify upstream aborted text as caller cancellation without an aborted signal', async () => {
+    expect(isAbortError(new Error(UPSTREAM_ABORT_TEXT))).toBe(false);
+
+    // AbortError-shaped error with text mentioning abort but no caller signal → internal timeout, not external cancel.
+    for (const signal of [undefined, new AbortController().signal]) {
+      const classified = classifyFetchAbortError(
+        new DOMException(UPSTREAM_ABORT_TEXT, 'AbortError'),
+        signal,
+        DEFAULT_LLM_TIMEOUT_MS,
+        'openai',
+      );
+      expect(classified).toBeInstanceOf(LLMTimeoutError);
+      expect(classified).not.toBeInstanceOf(ExternalAbortError);
+    }
+
+    // Provider error text carrying "aborted" stays a generic service failure, never an abort/cancel error.
+    const textual = classifyTextualError('openai', 'gpt-4o', UPSTREAM_ABORT_TEXT, overflowText);
+    expect(textual).toBeInstanceOf(LLMError);
+    expect(textual).not.toBeInstanceOf(LLMContextExceededError);
+    expect(isAbortError(textual)).toBe(false);
+    expect(textual).not.toBeInstanceOf(ExternalAbortError);
+
+    const httpFailure = await classifyCapturedHttpError('openai', 'gpt-4o', {
+      status: 500,
+      body: UPSTREAM_ABORT_TEXT,
+    });
+    expect(httpFailure).toBeInstanceOf(LLMError);
+    expect(isAbortError(httpFailure)).toBe(false);
+    expect(httpFailure).not.toBeInstanceOf(ExternalAbortError);
+  });
+
+  it('recognizes external cancellation only from real AbortError shape with an aborted caller signal', () => {
+    const controller = new AbortController();
+    controller.abort({ type: 'user' });
+
+    const classified = classifyFetchAbortError(
+      new DOMException('The operation was aborted.', 'AbortError'),
+      controller.signal,
+      DEFAULT_LLM_TIMEOUT_MS,
+      'openai',
+    );
+    expect(classified).toBeInstanceOf(ExternalAbortError);
+    expect((classified as ExternalAbortError).abortReason).toEqual({ type: 'user' });
+    expect(isAbortError(classified)).toBe(true);
+
+    expect(isAbortError(new DOMException('aborted', 'AbortError'))).toBe(true);
+    expect(isAbortError(makeExternalAbortError({ type: 'user' }))).toBe(true);
+    // Plain Error with abort wording is not an AbortError even when the signal is already aborted.
+    expect(classifyFetchAbortError(new Error(UPSTREAM_ABORT_TEXT), controller.signal, DEFAULT_LLM_TIMEOUT_MS, 'openai'))
+      .toBeNull();
+  });
+
+  it('distinguishes invalid request, generic service failure and unclassified TypeError programming bugs', async () => {
+    const invalid = classifyTextualError(
+      'openai', 'gpt-4o', 'failed to parse the request body as json', overflowText,
+    );
+    expect(invalid).toBeInstanceOf(LLMInvalidRequestError);
+    expect((invalid as LLMError).code).toBe('LLM_INVALID_REQUEST');
+
+    const httpInvalid = await classifyCapturedHttpError('openai', 'gpt-4o', {
+      status: 400,
+      body: 'failed to parse the request body as json',
+    });
+    expect(httpInvalid).toBeInstanceOf(LLMInvalidRequestError);
+
+    const serverFailure = await classifyCapturedHttpError('openai', 'gpt-4o', {
+      status: 500,
+      body: 'upstream internal failure',
+    });
+    expect(serverFailure).toBeInstanceOf(LLMError);
+    expect(serverFailure).not.toBeInstanceOf(LLMInvalidRequestError);
+    expect((serverFailure as LLMError).code).toBe('LLM_CALL_FAILED');
+
+    // TypeError from a programming bug is never classified as abort/timeout even under an aborted signal.
+    const bug = new TypeError('cannot read property of undefined');
+    expect(isAbortError(bug)).toBe(false);
+    expect(classifyFetchAbortError(bug, undefined, DEFAULT_LLM_TIMEOUT_MS, 'openai')).toBeNull();
+    const aborted = new AbortController();
+    aborted.abort();
+    expect(classifyFetchAbortError(bug, aborted.signal, DEFAULT_LLM_TIMEOUT_MS, 'openai')).toBeNull();
+
+    const textualBug = classifyTextualError('openai', 'gpt-4o', bug.message, overflowText);
+    expect(textualBug).toBeInstanceOf(LLMError);
+    expect(textualBug).not.toBeInstanceOf(LLMContextExceededError);
+    expect(isAbortError(textualBug)).toBe(false);
   });
 });
