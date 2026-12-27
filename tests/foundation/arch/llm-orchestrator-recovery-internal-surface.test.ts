@@ -31,6 +31,7 @@ const INTERNAL_RECOVERY_CONSTANTS: readonly string[] = [
 ];
 
 describe('Phase 2045 Step D: llm-orchestrator recovery internal surface', () => {
+  // @verifies LLMOrchestrator-HIDE
   it('barrel 不再导出 6 个内部恢复策略常量（逐项完整标识）', () => {
     for (const name of INTERNAL_RECOVERY_CONSTANTS) {
       expect(barrelSource).not.toMatch(new RegExp(`\\b${name}\\b`));
@@ -43,6 +44,7 @@ describe('Phase 2045 Step D: llm-orchestrator recovery internal surface', () => 
     }
   });
 
+  // @verifies LLMOrchestrator-HIDE
   it('公共 barrel 不再暴露 session/scope/begin/finish 控制面', () => {
     for (const name of [
       'createRecoverySession', 'LLMRecoverySession', 'RecoveryCallScope',

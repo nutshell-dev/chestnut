@@ -10,6 +10,7 @@ import {
 } from '../../../src/foundation/llm-orchestrator/errors.js';
 
 describe('LLMAllProvidersFailedError structured evidence', () => {
+  // @verifies LLMOrchestrator-EVIDENCE
   it('按候选顺序保留 family、typed code、身份、序位、localSkip 和原始 Error', () => {
     const networkCause = new Error('ECONNRESET');
     const network = new LLMNetworkError('openai', networkCause);
@@ -38,6 +39,7 @@ describe('LLMAllProvidersFailedError structured evidence', () => {
     });
   });
 
+  // @verifies LLMOrchestrator-EVIDENCE
   it('消费 orchestrator 已决定的 errorClass，不在聚合或恢复前重分类', () => {
     const aggregate = new LLMAllProvidersFailedError([{
       provider: 'anthropic',
@@ -48,6 +50,7 @@ describe('LLMAllProvidersFailedError structured evidence', () => {
     expect(classifyLLMError(aggregate)).toBe('unknown');
   });
 
+  // @verifies LLMOrchestrator-EVIDENCE
   it('嵌套 aggregate 保留子候选证据', () => {
     const nested = new LLMAllProvidersFailedError([{
       provider: 'openai', providerId: 'nested-a', error: new LLMNetworkError('openai'),
@@ -60,6 +63,7 @@ describe('LLMAllProvidersFailedError structured evidence', () => {
     });
   });
 
+  // @verifies LLMOrchestrator-EVIDENCE
   it('cause 有界且 redact 常见 secret，不展开对象 cause', () => {
     const secret = 'sk-super-secret-value-123456';
     const cause = new Error(`Authorization: Bearer ${secret}`, {
@@ -75,6 +79,7 @@ describe('LLMAllProvidersFailedError structured evidence', () => {
     expect(serialized).toContain('NonErrorCause');
   });
 
+  // @verifies LLMOrchestrator-EVIDENCE
   it.each([
     'ghp_abcdefghijklmnopqrstuvwxyz1234567890',
     'AIzaabcdefghijklmnopqrstuvwxyz1234567890',
@@ -86,6 +91,7 @@ describe('LLMAllProvidersFailedError structured evidence', () => {
     expect(JSON.stringify(aggregate.toJSON())).not.toContain(secret);
   });
 
+  // @verifies LLMOrchestrator-EVIDENCE
   it('JSON credential 字段在整个 toJSON 中 redact', () => {
     const aggregate = new LLMAllProvidersFailedError([{
       provider: 'provider', error: new Error('{"access_token":"opaque-secret-value"}'),
@@ -93,6 +99,7 @@ describe('LLMAllProvidersFailedError structured evidence', () => {
     expect(JSON.stringify(aggregate.toJSON())).not.toContain('opaque-secret-value');
   });
 
+  // @verifies LLMOrchestrator-EVIDENCE
   it('缺候选身份或 cause 降级时显式 incomplete', () => {
     const aggregate = new LLMAllProvidersFailedError([{
       provider: 'provider', error: new Error('failed', { cause: { token: 'not-expanded' } }),
@@ -102,6 +109,7 @@ describe('LLMAllProvidersFailedError structured evidence', () => {
     expect(aggregate.toJSON().evidenceComplete).toBe(false);
   });
 
+  // @verifies LLMOrchestrator-EVIDENCE
   it('诱导性普通 Error 文本不会伪造 typed family 或 errorCode', () => {
     const aggregate = new LLMAllProvidersFailedError([{
       provider: 'unknown', error: new Error('quota exceeded; context length exceeded; unauthorized'),

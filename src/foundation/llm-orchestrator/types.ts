@@ -94,6 +94,7 @@ export interface LLMOrchestratorConfig {
   lifecycle?: LLMInstanceLifecycle;
 }
 
+// @verifies LLMOrchestrator-DURABLE
 export type DurableOrchestratorConfig = Omit<
   LLMOrchestratorConfig, 'primary' | 'fallbacks' | 'lifecycle'
 > & {
@@ -216,6 +217,7 @@ export interface LLMStreamProviderFailedChunk {
  * Caller-facing 组合流协议（Phase 1722 Step E）：L1 单 provider chunk ∪ 本模块两个 control 成员。
  * 运行时对象 shape 与历史 `StreamChunk` 逐字一致；仅 owner 与命名面变化。
  */
+// @verifies LLMOrchestrator-STREAM-TYPE
 export type LLMStreamChunk = ProviderStreamChunk | LLMStreamResetChunk | LLMStreamProviderFailedChunk;
 
 /**
@@ -323,6 +325,7 @@ export interface LLMProbeResult {
 }
 
 /** 仅执行单次非流式调用的最小业务能力。 */
+// @verifies LLMOrchestrator-CALL
 export interface LLMCallCapability {
   call(options: LLMCallOptions): Promise<LLMResponse>;
 }
@@ -334,6 +337,7 @@ export interface LLMCallCapability {
  *
  * Implemented by LLMOrchestratorImpl class.
  */
+// @verifies LLMOrchestrator-EXEC
 export interface LLMOrchestrator extends LLMCallCapability {
   stream(options: LLMCallOptions): AsyncIterableIterator<LLMStreamChunk>;
   /** 实例最近成功摘要；不描述进行中 invocation。 */

@@ -23,6 +23,7 @@ describe('Phase2064 LLM orchestrator internal dependency boundaries', () => {
     expect(read('invocation-executor.ts')).not.toMatch(/export interface InvocationExecutorHost/);
   });
 
+  // @verifies LLMOrchestrator-HIDE
   it('only InstanceStateStore persists instance state', () => {
     for (const file of lowerLayers) {
       const source = read(file);

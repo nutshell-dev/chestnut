@@ -62,6 +62,7 @@ active.primary;
 declare const durableCandidate: DurableCandidateConfig;
 declare const durableConfig: DurableOrchestratorConfig;
 declare const providerInput: llmProviderCall.ProviderInput;
+// @verifies LLMOrchestrator-DURABLE
 const durableOwner: DurableLLMOrchestratorOwner = createDurableLLMOrchestrator(durableConfig);
 durableOwner.reloadConfig({ ...durableConfig, primary: durableCandidate });
 

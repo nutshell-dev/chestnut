@@ -32,6 +32,7 @@ export const LLM_RECOVERY_ACCEPTED_IDS_MAX = 64;
  * Phase 1950 Step B：这是 owner（LLMOrchestrator）产生并持久化的只读事实；
  * 调用方只消费（等待/重查），不得自行构造 schedule 或改写 revision/resumeAt。
  */
+// @verifies LLMOrchestrator-WAIT
 export type LLMRecoverySchedule =
   | { kind: 'ready'; revision: number }
   | { kind: 'at'; revision: number; resumeAt: string }

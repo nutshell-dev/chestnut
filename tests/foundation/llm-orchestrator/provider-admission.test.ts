@@ -16,6 +16,7 @@ function input(providers: LLMProviderRecoveryState[], nowMs: number): ProviderAd
 }
 
 describe('ProviderAdmission selection', () => {
+  // @verifies LLMOrchestrator-ELIGIBLE
   it('keeps a valid sticky fallback ahead of an available primary and uses a strict cache boundary', () => {
     const fallback: LLMProviderRecoveryState = {
       providerId: 'fallback-a', status: 'available', lastSuccessAt: 100, cacheValidUntil: 1_000,
@@ -40,6 +41,7 @@ describe('ProviderAdmission selection', () => {
     });
   });
 
+  // @verifies LLMOrchestrator-ELIGIBLE
   it('does not revive an older fallback cache when the latest sticky candidate has failed', () => {
     expect(admission.choose(input([
       { providerId: 'primary', status: 'available' },
@@ -54,6 +56,7 @@ describe('ProviderAdmission selection', () => {
     });
   });
 
+  // @verifies LLMOrchestrator-ELIGIBLE
   it('uses only the latest success fact as the sticky source without mutating input', () => {
     const providers = [
       { providerId: 'primary', status: 'waiting', retryAt: 2_000 },
@@ -69,6 +72,7 @@ describe('ProviderAdmission selection', () => {
 });
 
 describe('ProviderAdmission health transitions', () => {
+  // @verifies LLMOrchestrator-ELIGIBLE
   it('shares the same retryAt eligibility with probes and real calls', () => {
     expect(admission.canProbe({ providerId: 'p', status: 'available' }, 100)).toBe(true);
     expect(admission.canProbe({ providerId: 'p', status: 'waiting' }, 100)).toBe(false);
@@ -76,6 +80,7 @@ describe('ProviderAdmission health transitions', () => {
     expect(admission.canProbe({ providerId: 'p', status: 'waiting', retryAt: 100 }, 100)).toBe(true);
   });
 
+  // @verifies LLMOrchestrator-ELIGIBLE
   it('preserves backoff, Retry-After and quota reset rules with immutable input', () => {
     const initial: LLMProviderRecoveryState = { providerId: 'p', status: 'available', lastSuccessAt: 1, cacheValidUntil: 2 };
     Object.freeze(initial);
@@ -102,6 +107,7 @@ describe('ProviderAdmission health transitions', () => {
     expect(quota.retryAt).toBe(900_000);
   });
 
+  // @verifies LLMOrchestrator-ELIGIBLE
   it('clears health on success and refreshes selection cache only for business success', () => {
     const waiting: LLMProviderRecoveryState = {
       providerId: 'p', status: 'waiting', retryAt: 10_000, consecutiveFailures: 3,

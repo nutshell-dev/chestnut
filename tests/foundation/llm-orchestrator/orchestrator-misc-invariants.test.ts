@@ -1557,12 +1557,14 @@ describe('streaming-fallback-switched-emit', () => {
 });
 
 describe('typed quota ownership', () => {
+  // @verifies LLMOrchestrator-HINT
   it('只有 LLMQuotaError 返回 quota/check_quota', () => {
     const err = new LLMQuotaError('google', 'reached your 5-hour usage limit');
     expect(classifyLLMError(err)).toBe('quota');
     expect(getUserActionHint(err)).toBe('check_quota');
   });
 
+  // @verifies LLMOrchestrator-HINT
   it('plain Error quota 文本不再伪造 typed 证据', () => {
     const err = new Error('quota exhausted');
     expect(classifyLLMError(err)).toBe('unknown');
@@ -1575,30 +1577,37 @@ describe('user-action-hint-coverage', () => {
   // （除 base LLMError + 非 LLMError 错走显式 null 设计）
 
   describe('getUserActionHint coverage (phase 1425)', () => {
+    // @verifies LLMOrchestrator-HINT
     it('LLMTimeoutError → check_endpoint', () => {
       expect(getUserActionHint(new LLMTimeoutError('anthropic', 60_000))).toBe('check_endpoint');
     });
 
+    // @verifies LLMOrchestrator-HINT
     it('LLMNetworkError → check_network', () => {
       expect(getUserActionHint(new LLMNetworkError('openai', new Error('ECONNRESET')))).toBe('check_network');
     });
 
+    // @verifies LLMOrchestrator-HINT
     it('LLMAuthError with quota keyword → rotate_api_key（不再文本改判）', () => {
       expect(getUserActionHint(new LLMAuthError('anthropic', 401, 'insufficient credits'))).toBe('rotate_api_key');
     });
 
+    // @verifies LLMOrchestrator-HINT
     it('LLMAuthError default → rotate_api_key', () => {
       expect(getUserActionHint(new LLMAuthError('anthropic', 401))).toBe('rotate_api_key');
     });
 
+    // @verifies LLMOrchestrator-HINT
     it('LLMModelNotFoundError → switch_primary', () => {
       expect(getUserActionHint(new LLMModelNotFoundError('anthropic', 'nonexistent-model'))).toBe('switch_primary');
     });
 
+    // @verifies LLMOrchestrator-HINT
     it('LLMRateLimitError → wait_retry_after', () => {
       expect(getUserActionHint(new LLMRateLimitError('anthropic'))).toBe('wait_retry_after');
     });
 
+    // @verifies LLMOrchestrator-HINT
     it('non-LLM Error → null (displays as "see audit log" in CLI)', () => {
       expect(getUserActionHint(new Error('unexpected'))).toBeNull();
     });

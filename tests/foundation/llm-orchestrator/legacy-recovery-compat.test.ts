@@ -21,6 +21,7 @@ function fact(
 }
 
 describe('legacy recovery schedule interpretation', () => {
+  // @verifies LLMOrchestrator-LEGACY
   it('derives ready, at and on_change only inside the compatibility adapter', () => {
     expect(deriveLegacyRecoverySchedule({ providers: [] }, 3, ['current']))
       .toEqual({ kind: 'ready', revision: 3 });
@@ -38,6 +39,7 @@ describe('legacy recovery schedule interpretation', () => {
 });
 
 describe('legacy recovery release adapter', () => {
+  // @verifies LLMOrchestrator-LEGACY
   it('isolates configuration release, preserves unrelated evidence and is idempotent', () => {
     const providers = [
       fact('old', { errorClass: 'permanent', consecutiveFailures: 7 }),
@@ -68,6 +70,7 @@ describe('legacy recovery release adapter', () => {
     expect(replay.changed).toBe(false);
   });
 
+  // @verifies LLMOrchestrator-LEGACY
   it.each(['ready', 'at'] as const)(
     'does not release remaining facts from the legacy schedule when current entry is %s',
     entryScheduleKind => {
@@ -90,6 +93,7 @@ describe('legacy recovery release adapter', () => {
     },
   );
 
+  // @verifies LLMOrchestrator-LEGACY
   it('uses a current on_change entry to clear remaining blocking and retryAt after release', () => {
     const result = applyLegacyRecoveryRelease([
       fact('retired', { errorClass: 'permanent', retryAt: '2026-11-10T00:01:00.000Z' }),
@@ -104,6 +108,7 @@ describe('legacy recovery release adapter', () => {
     })]);
   });
 
+  // @verifies LLMOrchestrator-LEGACY
   it('does not release all facts without a release or while a permanent fact remains', () => {
     const unchanged = applyLegacyRecoveryRelease([fact('current')], {
       providerIds: ['current'], configurationChanged: true, hasFreshIntervention: false,
@@ -124,6 +129,7 @@ describe('legacy recovery release adapter', () => {
     })]);
   });
 
+  // @verifies LLMOrchestrator-LEGACY
   it('releases legacy rate-limit blocks only for a fresh intervention', () => {
     const providers = [fact('current', {
       rateLimitBlocked: true,

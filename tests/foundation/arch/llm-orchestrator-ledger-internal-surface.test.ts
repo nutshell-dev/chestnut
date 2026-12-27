@@ -23,12 +23,14 @@ const INTERNAL_LEDGER_EXPORTS = [
 ] as const;
 
 describe('Phase 2203 Step B: llm-orchestrator ledger internal surface', () => {
+  // @verifies LLMOrchestrator-HIDE
   it('barrel 不再导出 ledger class、replay state/diagnostic 及关联内部类型', () => {
     for (const name of INTERNAL_LEDGER_EXPORTS) {
       expect(barrelSource).not.toMatch(new RegExp(`\\b${name}\\b`));
     }
   });
 
+  // @verifies LLMOrchestrator-HIDE
   it('barrel 不通过 wildcard re-export 回流内部 ledger 面', () => {
     expect(barrelSource).not.toMatch(/export\s+(?:type\s+)?\*/);
   });

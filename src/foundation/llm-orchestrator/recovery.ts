@@ -70,6 +70,7 @@ export interface LLMOrchestratorOwner extends LLMOrchestrator, LLMRuntimeCapabil
 }
 
 /** Same physical owner with persisted candidates required at both creation and reload. */
+// @verifies LLMOrchestrator-OWNER
 export type DurableLLMOrchestratorOwner = Omit<LLMOrchestratorOwner, 'reloadConfig'> & {
   readonly reloadConfig: (config: DurableOrchestratorConfig) => void;
 };
