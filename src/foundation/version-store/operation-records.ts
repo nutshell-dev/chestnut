@@ -49,6 +49,7 @@ export type PublishOperationRecord =
   | (PublishOperationBase & { readonly status: 'prepared' })
   | (PublishOperationBase & { readonly status: 'completed'; readonly result: PublishResult });
 
+// @verifies VersionStore-STATE-TYPE-SAFETY
 export type OperationRecord =
   | WorkspaceOperationRecord
   | SaveOperationRecord

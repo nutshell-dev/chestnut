@@ -23,6 +23,7 @@ async function corruptOperation(fixture: RepositoryFixture, operationId: string)
 }
 
 describe('VS-WORKSPACE-IDENTITY', () => {
+  // @verifies VersionStore-WORKSPACE-AND-CANDIDATE
   it('reopens the original authority from only the target operation ID', async () => {
     await withRepository(async fixture => {
       const input = { operationId: 'identity-target', base: fixture.published };
@@ -39,6 +40,7 @@ describe('VS-WORKSPACE-IDENTITY', () => {
     });
   });
 
+  // @verifies VersionStore-WORKSPACE-AND-CANDIDATE
   it('distinguishes an absent workspace/operation from an unfinished begin', async () => {
     await withRepository(async fixture => {
       await expect(fixture.store.save({
@@ -64,6 +66,7 @@ describe('VS-WORKSPACE-IDENTITY', () => {
     });
   });
 
+  // @verifies VersionStore-WORKSPACE-AND-CANDIDATE
   it('distinguishes a wrong binding and an observation failure from absence', async () => {
     await withRepository(async fixture => {
       const target = await fixture.store.begin({ operationId: 'binding-target', base: fixture.published });
@@ -90,6 +93,7 @@ describe('VS-WORKSPACE-IDENTITY', () => {
     });
   });
 
+  // @verifies VersionStore-WORKSPACE-AND-CANDIDATE
   it('allows target reopen and save while an unrelated operation record is corrupt', async () => {
     await withRepository(async fixture => {
       const target = await fixture.store.begin({ operationId: 'target-with-corrupt-neighbor', base: fixture.published });

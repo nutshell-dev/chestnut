@@ -19,6 +19,7 @@ async function withRepository(prefix: string, run: (fixture: RepositoryFixture) 
 }
 
 describe('VS-STATE-INTEGRITY', () => {
+  // @verifies VersionStore-STATE-TYPE-SAFETY
   it('accepts only discriminated prepared/completed records with exact field combinations', () => {
     const base = {
       operationId: 'stage-fixture', workspaceId: 'ws-stage-fixture', message: 'm',
@@ -41,6 +42,7 @@ describe('VS-STATE-INTEGRITY', () => {
       .toMatchObject({ workspaceId: 'w' });
   });
 
+  // @verifies VersionStore-STATE-TYPE-SAFETY
   it('passes a legal neighboring save and rejects malformed JSON without repairing it', async () => {
     await withRepository('phase2399-state-json-', async fixture => {
       const corrupt = await beginEdit(fixture.store, fixture.published, 'state-json-corrupt', root => {
@@ -66,6 +68,7 @@ describe('VS-STATE-INTEGRITY', () => {
     });
   });
 
+  // @verifies VersionStore-STATE-TYPE-SAFETY
   it('rejects a completed publish without its result and preserves the untrusted payload', async () => {
     await withRepository('phase2399-state-publish-', async fixture => {
       const { candidate } = await beginEdit(fixture.store, fixture.published, 'state-missing-result', root => {
@@ -87,6 +90,7 @@ describe('VS-STATE-INTEGRITY', () => {
     });
   });
 
+  // @verifies VersionStore-STATE-TYPE-SAFETY
   it('rejects a mismatched candidate base without rewriting it or moving published', async () => {
     await withRepository('phase2399-state-binding-', async fixture => {
       const { candidate } = await beginEdit(fixture.store, fixture.published, 'state-wrong-binding', root => {

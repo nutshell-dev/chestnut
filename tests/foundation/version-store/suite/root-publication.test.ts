@@ -24,6 +24,7 @@ async function withRepository(prefix: string, run: (fixture: RepositoryFixture) 
 }
 
 describe('ROOT-PUBLICATION: strict whole-root linear CAS', () => {
+  // @verifies VersionStore-ROOT-PUBLICATION-CAS
   it('publishes the candidate tree with expected as parent and exact operation identity', async () => {
     await withRepository('root-publication-success-', async f => {
       const base = f.published;
@@ -48,6 +49,7 @@ describe('ROOT-PUBLICATION: strict whole-root linear CAS', () => {
     });
   });
 
+  // @verifies VersionStore-ROOT-PUBLICATION-CAS
   it('returns the other generation after a CAS race and retains conflict bytes', async () => {
     await withRepository('root-publication-race-', async f => {
       const base = f.published;
@@ -75,6 +77,7 @@ describe('ROOT-PUBLICATION: strict whole-root linear CAS', () => {
     });
   });
 
+  // @verifies VersionStore-ROOT-PUBLICATION-CAS
   it('rejects a stale candidate even when expected names the latest generation', async () => {
     await withRepository('root-publication-stale-candidate-', async f => {
       const base = f.published;
@@ -92,6 +95,7 @@ describe('ROOT-PUBLICATION: strict whole-root linear CAS', () => {
     });
   });
 
+  // @verifies VersionStore-ROOT-PUBLICATION-CAS
   it('rejects an old expected generation after ABA even when bytes match again', async () => {
     await withRepository('root-publication-aba-', async f => {
       const v1 = await publishFiles(f.store, 'root-aba-v1', { [FILE]: 'X\n' });
@@ -105,6 +109,7 @@ describe('ROOT-PUBLICATION: strict whole-root linear CAS', () => {
     });
   });
 
+  // @verifies VersionStore-ROOT-PUBLICATION-CAS
   it('returns conflict instead of old expected when the advanced generation already has the candidate tree', async () => {
     await withRepository('root-publication-same-tree-', async f => {
       const base = f.published;
@@ -118,6 +123,7 @@ describe('ROOT-PUBLICATION: strict whole-root linear CAS', () => {
     });
   });
 
+  // @verifies VersionStore-ROOT-PUBLICATION-CAS
   it('records noChange without advancing the version sequence and replays without writes', async () => {
     await withRepository('root-publication-nochange-', async f => {
       const base = f.published;
@@ -141,6 +147,7 @@ describe('ROOT-PUBLICATION: strict whole-root linear CAS', () => {
     });
   });
 
+  // @verifies VersionStore-ROOT-PUBLICATION-CAS
   it('keeps an unknown append failure distinct from conflict and retains the prepared operation', async () => {
     await withRepository('root-publication-unknown-', async f => {
       const base = f.published;
@@ -162,6 +169,7 @@ describe('ROOT-PUBLICATION: strict whole-root linear CAS', () => {
     });
   });
 
+  // @verifies VersionStore-ROOT-PUBLICATION-CAS
   it('replays an interrupted publish after reconciling the applied version exactly once', async () => {
     await withRepository('root-publication-replay-', async f => {
       const base = f.published;

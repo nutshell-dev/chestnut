@@ -40,6 +40,7 @@ function inspect(address: LibraryAddress) {
 }
 
 describe('VS-LIBRARY-LAYOUT', () => {
+  // @verifies VersionStore-LIBRARY-LIFECYCLE
   it('places L1 state in store/ and ordinary-directory workspaces beside it', async () => {
     await withLayout('phase2399-layout-', async lib => {
       const store = await open(lib);
@@ -51,6 +52,7 @@ describe('VS-LIBRARY-LAYOUT', () => {
     });
   });
 
+  // @verifies VersionStore-LIBRARY-LIFECYCLE
   it('rejects invalid library ids without creating anything', async () => {
     await withLayout('phase2399-invalid-id-', async lib => {
       const harness = createRealAudit(lib.ownerRoot, lib.durability);
@@ -69,6 +71,7 @@ describe('VS-LIBRARY-LAYOUT', () => {
     });
   });
 
+  // @verifies VersionStore-LIBRARY-LIFECYCLE
   it('existing mode on an absent library fails with repository_absent', async () => {
     await withLayout('phase2399-layout-absent-', async lib => {
       await expect(open(lib, 'existing')).rejects.toMatchObject({ kind: 'repository_absent' });
@@ -76,6 +79,7 @@ describe('VS-LIBRARY-LAYOUT', () => {
     });
   });
 
+  // @verifies VersionStore-LIBRARY-LIFECYCLE
   it('two libraries under one owner keep independent versions and bytes', async () => {
     await withLayout('phase2399-independent-', async alpha => {
       const beta = libraryAt(alpha.ownerRoot, 'beta');
@@ -90,6 +94,7 @@ describe('VS-LIBRARY-LAYOUT', () => {
     });
   });
 
+  // @verifies VersionStore-LIBRARY-LIFECYCLE
   it('inspectVersionRepository addresses by owner and id', async () => {
     await withLayout('phase2399-inspect-address-', async lib => {
       await expect(inspect(lib)).resolves.toEqual({ kind: 'absent' });
@@ -98,6 +103,8 @@ describe('VS-LIBRARY-LAYOUT', () => {
     });
   });
 
+  // @verifies VersionStore-LIBRARY-LIFECYCLE
+  // @verifies VersionStore-IGNORE-DECLARATION
   it('VERSION_STORE_SNAPSHOT_IGNORE is exactly the version-store directory', () => {
     expect(VERSION_STORE_SNAPSHOT_IGNORE).toEqual(['version-store/']);
   });

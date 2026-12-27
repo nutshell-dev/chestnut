@@ -16,6 +16,7 @@ async function withRepository(run: (fixture: RepositoryFixture) => Promise<void>
 }
 
 describe('VS-WORKSPACE-SCOPE', () => {
+  // @verifies VersionStore-WORKSPACE-AND-CANDIDATE
   it('touches only the target while unrelated history grows and contains corruption', async () => {
     await withRepository(async fixture => {
       const target = await fixture.store.begin({ operationId: 'scoped-target', base: fixture.published });
@@ -42,6 +43,7 @@ describe('VS-WORKSPACE-SCOPE', () => {
     });
   });
 
+  // @verifies VersionStore-WORKSPACE-AND-CANDIDATE
   it('uses exact slots for misses and never scans operations for opaque IDs', async () => {
     await withRepository(async fixture => {
       const trace = traceVersionEngine(fixture.engineProvider);
@@ -59,6 +61,7 @@ describe('VS-WORKSPACE-SCOPE', () => {
     });
   });
 
+  // @verifies VersionStore-WORKSPACE-AND-CANDIDATE
   it('does not cache absence or a previously valid mutable binding across calls', async () => {
     await withRepository(async fixture => {
       const operationId = 'fresh-target';
@@ -79,6 +82,7 @@ describe('VS-WORKSPACE-SCOPE', () => {
     });
   });
 
+  // @verifies VersionStore-WORKSPACE-AND-CANDIDATE
   it('preserves a target-query failure and performs no writes', async () => {
     await withRepository(async fixture => {
       const operationId = 'failed-target-query';

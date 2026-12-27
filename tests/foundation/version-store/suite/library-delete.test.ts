@@ -52,6 +52,7 @@ const residueDir = (address: LibraryAddress): string =>
   path.join(address.ownerRoot, 'version-store', '.deleting', address.libraryId);
 
 describe('VS-LIBRARY-DELETE', () => {
+  // @verifies VersionStore-LIBRARY-LIFECYCLE
   it('deletes a ready library and makes it absent', async () => {
     await withLayout('phase2399-delete-ready-', 'library', async lib => {
       await open(lib);
@@ -62,6 +63,7 @@ describe('VS-LIBRARY-DELETE', () => {
     });
   });
 
+  // @verifies VersionStore-LIBRARY-LIFECYCLE
   it('deleting an absent library fails and creates nothing', async () => {
     await withLayout('phase2399-delete-absent-', 'library', async lib => {
       await expect(deleteVersionStoreLibrary(deletion(lib, createRealAudit(lib.ownerRoot).audit)))
@@ -70,6 +72,7 @@ describe('VS-LIBRARY-DELETE', () => {
     });
   });
 
+  // @verifies VersionStore-LIBRARY-LIFECYCLE
   it('refuses foreign entries and leaves the library untouched', async () => {
     await withLayout('phase2399-delete-foreign-', 'library', async lib => {
       await open(lib);
@@ -81,6 +84,7 @@ describe('VS-LIBRARY-DELETE', () => {
     });
   });
 
+  // @verifies VersionStore-LIBRARY-LIFECYCLE
   it('deletes interrupted initialization residue', async () => {
     await withLayout('phase2399-delete-interrupted-', 'library', async lib => {
       fsSync.mkdirSync(lib.repositoryDir, { recursive: true });
@@ -91,6 +95,7 @@ describe('VS-LIBRARY-DELETE', () => {
     });
   });
 
+  // @verifies VersionStore-LIBRARY-LIFECYCLE
   it('a detach failure leaves the library ready and operable', async () => {
     await withLayout('phase2399-delete-detach-failure-', 'library', async lib => {
       const store = await open(lib);
@@ -113,6 +118,7 @@ describe('VS-LIBRARY-DELETE', () => {
     });
   });
 
+  // @verifies VersionStore-LIBRARY-LIFECYCLE
   it('a purge failure reports the residue and a retry completes it', async () => {
     await withLayout('phase2399-delete-purge-failure-', 'library', async lib => {
       await open(lib);
@@ -147,6 +153,7 @@ describe('VS-LIBRARY-DELETE', () => {
     });
   });
 
+  // @verifies VersionStore-LIBRARY-LIFECYCLE
   it('deleting one library leaves another intact', async () => {
     await withLayout('phase2399-delete-independent-', 'alpha', async alpha => {
       const beta = libraryAt(alpha.ownerRoot, 'beta');
@@ -160,6 +167,7 @@ describe('VS-LIBRARY-DELETE', () => {
     });
   });
 
+  // @verifies VersionStore-LIBRARY-LIFECYCLE
   it('emits deleted and delete_failed events', async () => {
     await withLayout('phase2399-delete-events-', 'library', async lib => {
       await open(lib);

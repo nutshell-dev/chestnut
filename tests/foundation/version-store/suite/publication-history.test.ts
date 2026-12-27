@@ -11,6 +11,7 @@ describe('PUBLICATION-HISTORY', () => {
     await fixture?.cleanup();
   });
 
+  // @verifies VersionStore-ROOT-PUBLICATION-CAS
   it('returns newest-first publications only, excluding candidates, conflicts and retries', async () => {
     const prefix = 'skills/a';
     const lineage = await createVersionLineage(fixture.store, 'history', prefix);

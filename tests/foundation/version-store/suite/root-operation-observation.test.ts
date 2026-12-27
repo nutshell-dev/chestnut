@@ -19,6 +19,7 @@ async function withRepository(run: (fixture: RepositoryFixture) => Promise<void>
 }
 
 describe('ROOT-OPERATION-OBSERVATION', () => {
+  // @verifies VersionStore-OPERATION-RECOVERY
   it('persists exact whole-root publish input, selected result and verbatim metadata', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;
@@ -42,6 +43,7 @@ describe('ROOT-OPERATION-OBSERVATION', () => {
     });
   });
 
+  // @verifies VersionStore-OPERATION-RECOVERY
   it('persists conflict current and retainedCandidate without turning it into a publication', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;

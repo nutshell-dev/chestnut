@@ -14,6 +14,7 @@ describe('VS-WORKSPACE', () => {
     await fixture.cleanup();
   });
 
+  // @verifies VersionStore-WORKSPACE-AND-CANDIDATE
   it('returns only a valid public handle backed by the requested real base', async () => {
     const workspace = await fixture.store.begin({ operationId: 'public-handle', base: fixture.published });
     expect(workspace.id).toMatch(/^ws-[0-9a-f]{24}$/);
@@ -34,6 +35,7 @@ describe('VS-WORKSPACE', () => {
     )).rejects.toMatchObject({ kind: 'unknown_version' });
   });
 
+  // @verifies VersionStore-WORKSPACE-AND-CANDIDATE
   it('keeps same-base edits and saved candidates isolated between two workspaces', async () => {
     const first = await fixture.store.begin({ operationId: 'isolated-a', base: fixture.published });
     const second = await fixture.store.begin({ operationId: 'isolated-b', base: fixture.published });

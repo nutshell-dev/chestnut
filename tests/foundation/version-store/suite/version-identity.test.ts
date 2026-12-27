@@ -13,6 +13,7 @@ async function withRepository(prefix: string, run: (fixture: RepositoryFixture) 
 }
 
 describe('VERSION-IDENTITY', () => {
+  // @verifies VersionStore-PUBLIC-SURFACE
   it('keeps opaque values stable across persistence, reopen and old fixed versions', async () => {
     await withRepository('version-identity-stable-', async fixture => {
       const lineage = await createVersionLineage(fixture.store);
@@ -30,6 +31,7 @@ describe('VERSION-IDENTITY', () => {
     });
   });
 
+  // @verifies VersionStore-PUBLIC-SURFACE
   it('rejects malformed, unknown and cross-repository identities instead of trusting their syntax', async () => {
     const fixtures: RepositoryFixture[] = [];
     try {

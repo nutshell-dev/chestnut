@@ -22,6 +22,7 @@ async function withRepository(prefix: string, run: (fixture: RepositoryFixture) 
 }
 
 describe('VS-OPERATION-JOURNAL', () => {
+  // @verifies VersionStore-OPERATION-RECOVERY
   it('persists the exact publish input and selected result with public traceability', async () => {
     await withRepository('phase2399-journal-facts-', async fixture => {
       const base = fixture.published;
@@ -48,6 +49,7 @@ describe('VS-OPERATION-JOURNAL', () => {
     });
   });
 
+  // @verifies VersionStore-OPERATION-RECOVERY
   it('reconciles a lost completed receipt beyond 32 versions without changing identity', async () => {
     await withRepository('phase2399-journal-deep-', async fixture => {
       const base = fixture.published;
@@ -86,6 +88,7 @@ describe('VS-OPERATION-JOURNAL', () => {
     });
   });
 
+  // @verifies VersionStore-OPERATION-RECOVERY
   it('does not let a stale prepared revision overwrite the selected completed record', async () => {
     await withRepository('phase2399-journal-stale-', async fixture => {
       const workspace = await fixture.store.begin({ operationId: 'journal-stale-begin', base: fixture.published });
@@ -115,6 +118,7 @@ describe('VS-OPERATION-JOURNAL', () => {
     });
   });
 
+  // @verifies VersionStore-OPERATION-RECOVERY
   it('rejects a cross-kind identity collision before writes and preserves the original fact', async () => {
     await withRepository('phase2399-journal-collision-', async fixture => {
       const operationId = 'journal-identity-collision';

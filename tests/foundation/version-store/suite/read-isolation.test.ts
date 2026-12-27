@@ -11,6 +11,7 @@ describe('VS-READ-ISOLATION', () => {
     layout = undefined;
   });
 
+  // @verifies VersionStore-READONLY-QUERY-ISOLATION
   it('keeps completed journal reads and public inspection zero-write', async () => {
     layout = await createRepositoryLayout('phase2399-read-completed-');
     const setup = await openRepository(layout, { openMode: 'create-if-absent' });
@@ -40,6 +41,7 @@ describe('VS-READ-ISOLATION', () => {
     expect(await readEvents()).toEqual(eventsBefore);
   });
 
+  // @verifies VersionStore-READONLY-QUERY-ISOLATION
   it('keeps interleaved query and owned-action failures separate per invocation', async () => {
     layout = await createRepositoryLayout('phase2399-read-diagnostics-');
     const setup = await openRepository(layout, { openMode: 'create-if-absent' });

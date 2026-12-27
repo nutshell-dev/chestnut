@@ -129,6 +129,7 @@ interface ContentVersion {
   readonly candidate: CandidateRecord | null;
 }
 
+// @verifies VersionStore-READONLY-QUERY-ISOLATION
 async function resolveContent(engine: ReadonlyVersionEngine, id: VersionId): Promise<ContentVersion> {
   const published = await engine.getVersion(id);
   if (published !== null) {
@@ -141,6 +142,7 @@ async function resolveContent(engine: ReadonlyVersionEngine, id: VersionId): Pro
   return { id, tree: candidate.tree, base: candidate.base, candidate };
 }
 
+// @verifies VersionStore-READONLY-QUERY-ISOLATION
 async function requirePublished(engine: ReadonlyVersionEngine, id: VersionId): Promise<VersionRecord> {
   const record = await engine.getVersion(id);
   if (record === null) throw failure('unknown_version', `unknown published version: ${id}`, context('validate'));

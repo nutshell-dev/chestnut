@@ -16,6 +16,7 @@ async function withRepository(run: (fixture: RepositoryFixture) => Promise<void>
 }
 
 describe('VERSION-CATALOG', () => {
+  // @verifies VersionStore-FIXED-READ-AND-EXPORT
   it('keeps fixed-version bytes addressable across ABA content and an advancing catalog', async () => {
     await withRepository(async fixture => {
       const file = 'skills/a/SKILL.md';
@@ -31,6 +32,7 @@ describe('VERSION-CATALOG', () => {
     });
   });
 
+  // @verifies VersionStore-FIXED-READ-AND-EXPORT
   it('lists only sorted top-level directories at the requested version', async () => {
     await withRepository(async fixture => {
       const { candidate } = await beginEdit(fixture.store, fixture.published, 'catalog-prefixes', root => {
@@ -49,6 +51,7 @@ describe('VERSION-CATALOG', () => {
     });
   });
 
+  // @verifies VersionStore-FIXED-READ-AND-EXPORT
   it('does not confuse operation records with content versions or scan history for prefix reads', async () => {
     await withRepository(async fixture => {
       const lineage = await createVersionLineage(fixture.store, 'catalog-read');

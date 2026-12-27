@@ -24,6 +24,7 @@ export const operationSlot = (operationId: string): string => `op:${operationId}
 export const workspaceSlot = (workspaceId: string): string => `ws:${workspaceId}`;
 export const candidateSlot = (candidateId: string): string => `cand:${candidateId}`;
 
+// @verifies VersionStore-READONLY-QUERY-ISOLATION
 export async function readOperation(
   engine: ReadonlyVersionEngine,
   operationId: string,
@@ -33,6 +34,7 @@ export async function readOperation(
   return { revision: slot.revision, record: assertOperationRecord(parseRecordBytes(slot.payload), operationId) };
 }
 
+// @verifies VersionStore-READONLY-QUERY-ISOLATION
 export async function readCandidate(
   engine: ReadonlyVersionEngine,
   candidateId: VersionId,
@@ -42,6 +44,7 @@ export async function readCandidate(
   return assertCandidateRecord(parseRecordBytes(slot.payload), candidateId);
 }
 
+// @verifies VersionStore-READONLY-QUERY-ISOLATION
 export async function readWorkspaceLocator(
   engine: ReadonlyVersionEngine,
   workspaceId: string,
@@ -54,6 +57,7 @@ export async function readWorkspaceLocator(
   };
 }
 
+// @verifies VersionStore-READONLY-QUERY-ISOLATION
 export async function readWorkspace(
   engine: ReadonlyVersionEngine,
   workspaceId: string,

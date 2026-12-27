@@ -15,6 +15,7 @@ async function withRepository(run: (fixture: RepositoryFixture) => Promise<void>
 }
 
 describe('VERSION-EXPORT', () => {
+  // @verifies VersionStore-FIXED-READ-AND-EXPORT
   it('exports fixed bytes, modes and directories after publication advances', async () => {
     await withRepository(async fixture => {
       const prefix = 'skills/a';
@@ -53,6 +54,7 @@ describe('VERSION-EXPORT', () => {
     });
   });
 
+  // @verifies VersionStore-FIXED-READ-AND-EXPORT
   it('materializes root-internal relative symlinks and rejects unsafe links during capture', async () => {
     await withRepository(async fixture => {
       const good = await beginEdit(fixture.store, fixture.published, 'export-good-link', root => {
@@ -75,6 +77,7 @@ describe('VERSION-EXPORT', () => {
     });
   });
 
+  // @verifies VersionStore-FIXED-READ-AND-EXPORT
   it('rejects missing prefixes and invalid export arguments with typed errors', async () => {
     await withRepository(async fixture => {
       const published = await publishFiles(fixture.store, 'export-arguments', { 'skills/a/SKILL.md': 'content\n' });
@@ -93,6 +96,7 @@ describe('VERSION-EXPORT', () => {
     });
   });
 
+  // @verifies VersionStore-FIXED-READ-AND-EXPORT
   it('preserves fixed-version evidence on interruption without reporting completion', async () => {
     await withRepository(async fixture => {
       const prefix = 'skills/a';

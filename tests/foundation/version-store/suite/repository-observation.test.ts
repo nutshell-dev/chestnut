@@ -29,6 +29,7 @@ describe('OBSERVATION: neutral four-state repository facts', () => {
     });
   }
 
+  // @verifies VersionStore-INSPECT-AND-OPEN
   it('absent is read-only and does not create the repository root', async () => {
     fsSync.rmSync(layout.repositoryDir, { recursive: true });
     const before = treeFact(layout.root);
@@ -37,6 +38,7 @@ describe('OBSERVATION: neutral four-state repository facts', () => {
     expect(fsSync.existsSync(layout.repositoryDir)).toBe(false);
   });
 
+  // @verifies VersionStore-INSPECT-AND-OPEN
   it('ready returns the persisted repositoryId without changing bytes, listing or mtimes', async () => {
     const { store } = await openRepository(layout, { openMode: 'create-if-absent' });
     expect(await store.readPublished()).toBeTruthy();
@@ -46,6 +48,7 @@ describe('OBSERVATION: neutral four-state repository facts', () => {
     expect(treeFact(layout.repositoryDir)).toBe(before);
   });
 
+  // @verifies VersionStore-INSPECT-AND-OPEN
   it('incomplete initialization and its residual lock are observed without repair', async () => {
     fsSync.writeFileSync(path.join(layout.repositoryDir, DESCRIPTOR), JSON.stringify({
       schema: 1,
@@ -62,6 +65,7 @@ describe('OBSERVATION: neutral four-state repository facts', () => {
     expect(treeFact(layout.repositoryDir)).toBe(before);
   });
 
+  // @verifies VersionStore-INSPECT-AND-OPEN
   it('treats an atomic descriptor temporary file as transient only while initialization is locked', async () => {
     const temporary = path.join(layout.repositoryDir, '.tmp_descriptor-write');
     const lock = path.join(layout.repositoryDir, INIT_LOCK);
@@ -83,6 +87,7 @@ describe('OBSERVATION: neutral four-state repository facts', () => {
     expect(treeFact(layout.repositoryDir)).toBe(unlockedBefore);
   });
 
+  // @verifies VersionStore-INSPECT-AND-OPEN
   it('incompatible foreign content is not adopted or given ownership metadata', async () => {
     fsSync.writeFileSync(path.join(layout.repositoryDir, 'foreign.txt'), 'foreign\n');
     const before = treeFact(layout.repositoryDir);
@@ -96,6 +101,7 @@ describe('OBSERVATION: neutral four-state repository facts', () => {
     expect(treeFact(layout.repositoryDir)).toBe(before);
   });
 
+  // @verifies VersionStore-INSPECT-AND-OPEN
   it('an injected observation failure stays loud, never absent, with zero writes', async () => {
     await openRepository(layout, { openMode: 'create-if-absent' });
     const cause = new Error('injected L1 inspection failure');

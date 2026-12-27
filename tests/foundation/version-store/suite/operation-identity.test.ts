@@ -15,6 +15,7 @@ async function withRepository(run: (fixture: RepositoryFixture) => Promise<void>
 }
 
 describe('OPERATION-IDENTITY', () => {
+  // @verifies VersionStore-OPERATION-RECOVERY
   it('replays identical begin/save/publish inputs in a new instance without new business writes', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;
@@ -42,6 +43,7 @@ describe('OPERATION-IDENTITY', () => {
     });
   });
 
+  // @verifies VersionStore-OPERATION-RECOVERY
   it('rejects input drift without replacing any original operation facts', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;
@@ -70,6 +72,7 @@ describe('OPERATION-IDENTITY', () => {
     });
   });
 
+  // @verifies VersionStore-OPERATION-RECOVERY
   it('rejects cross-kind ID reuse before creating another workspace, candidate or publication', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;

@@ -15,6 +15,7 @@ async function withRepository(run: (fixture: RepositoryFixture) => Promise<void>
 }
 
 describe('COMMIT-FACT', () => {
+  // @verifies VersionStore-OPERATION-RECOVERY
   it('reports not_applied when append explicitly fails before creating a version', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;
@@ -42,6 +43,7 @@ describe('COMMIT-FACT', () => {
     });
   });
 
+  // @verifies VersionStore-OPERATION-RECOVERY
   it('keeps the original applied save version when its audit receipt fails', async () => {
     await withRepository(async fixture => {
       const sink = fixture.createAudit('save-receipt-audit.tsv');
@@ -70,6 +72,7 @@ describe('COMMIT-FACT', () => {
     });
   });
 
+  // @verifies VersionStore-OPERATION-RECOVERY
   it('keeps applied(original version) after publish and reconciles once in a new instance', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;
@@ -103,6 +106,7 @@ describe('COMMIT-FACT', () => {
     });
   });
 
+  // @verifies VersionStore-OPERATION-RECOVERY
   it('reports unknown with its original cause when publication cannot be observed', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;
@@ -126,6 +130,7 @@ describe('COMMIT-FACT', () => {
     });
   });
 
+  // @verifies VersionStore-OPERATION-RECOVERY
   it('returns bounded busy without changing identity and resumes the prepared publish', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;

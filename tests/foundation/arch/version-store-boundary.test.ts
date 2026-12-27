@@ -27,6 +27,7 @@ function relative(file: string): string {
 }
 
 describe('Phase 2319 Step B: VersionStore ownership boundary', () => {
+  // @verifies VersionStore-PUBLIC-SURFACE
   it('production consumers use the independent barrel, never Snapshot compatibility exports', () => {
     const service = fs.readFileSync(path.join(EVOLUTION_SYSTEM, 'skill-pool.ts'), 'utf8');
     const assembly = fs.readFileSync(path.join(SRC, 'assembly', 'file-routing-aggregator.ts'), 'utf8');
@@ -51,6 +52,7 @@ describe('Phase 2319 Step B: VersionStore ownership boundary', () => {
     expect(fs.existsSync(path.join(SNAPSHOT, 'version-types.ts'))).toBe(false);
   });
 
+  // @verifies VersionStore-DEPENDENCIES
   it('Snapshot and VersionStore have no direct dependency edge in either direction', () => {
     const offenders: string[] = [];
     for (const file of tsFiles(SNAPSHOT)) {
@@ -66,6 +68,7 @@ describe('Phase 2319 Step B: VersionStore ownership boundary', () => {
     expect(offenders).toEqual([]);
   });
 
+  // @verifies VersionStore-DEPENDENCIES
   it('VersionStore consumes VersionEngine without process execution or private store probing', () => {
     const offenders: string[] = [];
     for (const file of tsFiles(VERSION_STORE)) {
@@ -81,6 +84,7 @@ describe('Phase 2319 Step B: VersionStore ownership boundary', () => {
     expect(offenders).toEqual([]);
   });
 
+  // @verifies VersionStore-DEPENDENCIES
   it('SkillSystem no longer imports Snapshot', () => {
     const offenders: string[] = [];
     for (const file of tsFiles(SKILL_SYSTEM)) {
@@ -91,6 +95,7 @@ describe('Phase 2319 Step B: VersionStore ownership boundary', () => {
     expect(offenders).toEqual([]);
   });
 
+  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
   it('version event strings and diagnostics have exactly one production owner', () => {
     const expected = [
       'snapshot_version_init_failed',

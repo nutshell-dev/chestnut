@@ -18,6 +18,7 @@ async function withRepository(run: (fixture: RepositoryFixture) => Promise<void>
 }
 
 describe('VS-ERRORS: stable public failures', () => {
+  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
   it('L: every public kind retains the supplied cause and complete structured context', () => {
     const kinds = [
       'invalid_input', 'repository_absent', 'repository_incompatible', 'init_failed',
@@ -40,6 +41,7 @@ describe('VS-ERRORS: stable public failures', () => {
     expect(applied).toMatchObject({ outcome: 'applied', appliedId: 'v' });
   });
 
+  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
   it('G: argument validation is stable and does not classify from backend text', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;
@@ -66,6 +68,7 @@ describe('VS-ERRORS: stable public failures', () => {
     });
   });
 
+  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
   it('D: an L1 publish boundary retains its original cause, id and unknown commit', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;
@@ -88,6 +91,7 @@ describe('VS-ERRORS: stable public failures', () => {
     });
   });
 
+  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
   it('D: a post-save audit failure reports applied(version), not a false rollback', async () => {
     await withRepository(async fixture => {
       const auditError = new Error('saved event medium unavailable');

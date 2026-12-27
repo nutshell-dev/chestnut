@@ -14,6 +14,7 @@ describe('VS-WORKSPACE-BINDING', () => {
     await fixture.cleanup();
   });
 
+  // @verifies VersionStore-WORKSPACE-AND-CANDIDATE
   it('keeps one canonical binding after a receipt failure and resumes the same handle', async () => {
     const operationId = 'confirmation-before-locator';
     const cause = new Error('injected workspace receipt failure');
@@ -31,6 +32,7 @@ describe('VS-WORKSPACE-BINDING', () => {
     });
   });
 
+  // @verifies VersionStore-WORKSPACE-AND-CANDIDATE
   it('rejects a locator pointing at another legal creation and never overwrites it', async () => {
     const target = await fixture.store.begin({ operationId: 'bound-target', base: fixture.published });
     await fixture.store.begin({ operationId: 'bound-other', base: fixture.published });
@@ -55,6 +57,7 @@ describe('VS-WORKSPACE-BINDING', () => {
     expect(Array.from((await engine.readSlot(workspaceSlot(target.id)))!.payload)).toEqual(Array.from(wrong));
   });
 
+  // @verifies VersionStore-WORKSPACE-AND-CANDIDATE
   it('rendezvous at locator CAS preserves the one canonical association under replay contention', async () => {
     const operationId = 'locator-race';
     const barrier = createBarrier();
@@ -77,6 +80,7 @@ describe('VS-WORKSPACE-BINDING', () => {
     });
   });
 
+  // @verifies VersionStore-WORKSPACE-AND-CANDIDATE
   it('keeps public workspace/save/absent queries zero-write', async () => {
     const workspace = await fixture.store.begin({ operationId: 'readonly-begin', base: fixture.published });
     const version = await fixture.store.save({ workspaceId: workspace.id, operationId: 'readonly-save', message: 'readonly' });

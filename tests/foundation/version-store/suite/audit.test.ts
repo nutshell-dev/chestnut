@@ -44,6 +44,7 @@ function diagnosticFiles(repositoryDir: string): string[] {
 }
 
 describe('VS-AUDIT: stable event schema and real business wiring', () => {
+  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
   it('L: all thirteen compatibility and independent names route only to audit', () => {
     expect(VERSION_STORE_AUDIT_EVENTS).toEqual({
       VERSION_INIT_FAILED: 'snapshot_version_init_failed',
@@ -65,6 +66,7 @@ describe('VS-AUDIT: stable event schema and real business wiring', () => {
     ));
   });
 
+  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
   it('L: typed emitters preserve field order, optional columns and numeric attempts', async () => {
     const cases: Array<{ emit: (audit: AuditLog) => void; expected: [string, ...string[]] }> = [
       {
@@ -132,6 +134,7 @@ describe('VS-AUDIT: stable event schema and real business wiring', () => {
     }
   });
 
+  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
   it('G: begin/save/publish/export emit their events at the real operation call sites', async () => {
     const f = await layout('version-suite-audit-wiring-');
     const { store, readEvents } = await openRepository(f, { openMode: 'create-if-absent' });
@@ -158,6 +161,7 @@ describe('VS-AUDIT: stable event schema and real business wiring', () => {
     ]);
   });
 
+  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
   it('D: diagnostics remain readable, independent, and dual failure keeps applied commits', async () => {
     const f = await layout('version-suite-audit-diagnostics-');
     const { audit } = f.createAudit();
@@ -233,6 +237,7 @@ describe('VS-AUDIT: stable event schema and real business wiring', () => {
     expect(injected.hits()).toBe(3);
   });
 
+  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
   it('L: business, audit and diagnostic-media failures are all retained in order', async () => {
     const f = await layout('version-suite-audit-aggregate-');
     const business = new VersionStoreError('engine_failure', 'original business failure', {
