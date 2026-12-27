@@ -30,6 +30,7 @@ import {
 import { SPAWN_AUDIT_EVENTS } from './audit-events.js';
 
 /** Minimal structural port; the production binding is supplied by Assembly. */
+// @verifies SpawnSystem-EXECUTION-BOUNDARY
 export type SpawnSubagentRunner = Pick<SubagentRunner, 'start'>;
 
 export interface RunSpawnSyncOptions {

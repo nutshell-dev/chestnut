@@ -18,7 +18,8 @@
     "../tests/foundation/arch/fixtures/process-exec-timeout-policy-surface.ts",
     "../tests/foundation/arch/fixtures/process-exec-host-resolver-surface.ts",
     "../tests/foundation/arch/fixtures/transport-protocol-neutral-surface.ts",
-    "../tests/foundation/arch/fixtures/llm-provider-factory-options-surface.ts"
+    "../tests/foundation/arch/fixtures/llm-provider-factory-options-surface.ts",
+    "../tests/foundation/arch/fixtures/spawn-system-surface.ts"
   ],
   "include": []
 }

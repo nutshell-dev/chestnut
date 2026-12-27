@@ -41,6 +41,7 @@ export const SPAWN_TOOL_NAME = 'spawn' as const;
 interface SpawnToolDeps {
   subagentRunner?: RunSpawnSyncOptions['subagentRunner'];
   runSubagent?: RunSpawnSyncOptions['runSubagent'];
+  // @verifies SpawnSystem-SCHEDULING-BOUNDARY
   taskSystem?: SubAgentTaskScheduler;
   /** 创建链路的源头 clawId，同 daemon 内恒定（motion='motion'，clawA='clawA'） */
   originClawId?: string;
