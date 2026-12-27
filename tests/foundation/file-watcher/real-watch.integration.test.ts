@@ -8,10 +8,17 @@ import {
 } from '../../../src/foundation/file-watcher/index.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
+// Real OS fs.watch / FSEvents delivery budget: 50x the 100ms stable window to stay flake-free under CI load.
+const REAL_WATCH_EVENT_TIMEOUT_MS = 5_000;
+// Immediate-mode fallback poll cadence used when verifying real file append delivery.
+const REAL_WATCH_FALLBACK_POLL_MS = 50;
+// Per-append settle probe window after close(): 10 iterations * 50ms = 500ms >= 10x fallback poll cadence.
+const AFTER_CLOSE_PROBE_SETTLE_MS = 50;
+
 function waitForEvent(
   predicate: (evt: WatchEvent) => boolean,
   subscribe: (listener: (evt: WatchEvent) => void) => () => void,
-  timeoutMs = 5_000,
+  timeoutMs = REAL_WATCH_EVENT_TIMEOUT_MS,
 ): Promise<WatchEvent> {
   return new Promise((resolve, reject) => {
     let unsubscribe = (): void => {};
@@ -67,7 +74,7 @@ describe('FileWatcher real OS integration (FW-OS)', () => {
       },
       {
         stability: 'immediate',
-        fallbackPollMs: 50,
+        fallbackPollMs: REAL_WATCH_FALLBACK_POLL_MS,
         persistent: false,
         onReady: () => markReady(),
       },
@@ -98,7 +105,7 @@ describe('FileWatcher real OS integration (FW-OS)', () => {
       await fs.appendFile(targetFile, `after-close-${i}\n`, 'utf8');
       await Promise.race([
         afterCloseEventP,
-        new Promise<void>((resolve) => setTimeout(resolve, 50)),
+        new Promise<void>((resolve) => setTimeout(resolve, AFTER_CLOSE_PROBE_SETTLE_MS)),
       ]);
     }
     expect(received).toHaveLength(countAfterClose);
