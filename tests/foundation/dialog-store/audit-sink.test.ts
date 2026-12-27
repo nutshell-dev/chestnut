@@ -97,6 +97,7 @@ describe('DialogStore write-only audit capability', () => {
       expect(rows).toEqual([]);
     });
 
+    // @verifies DialogStore-PARSE-OPTIONAL-AUDIT
     it('parseSessionData stays callable with the audit argument omitted', () => {
       const outcome = parseSessionData({
         version: 2,

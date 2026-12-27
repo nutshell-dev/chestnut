@@ -44,6 +44,7 @@ afterEach(() => {
 });
 
 describe('phase 1879 Step C: loadSessionFile（owner session 文件查询）', () => {
+  // @verifies DialogStore-SESSION-FILE-QUERY
   it('① current 存在 → source=current', () => {
     writeSession(currentPath, 'from-current');
     const outcome = loadSessionFile(new NodeFileSystem({ baseDir: sessionDir }), currentPath);
@@ -53,6 +54,7 @@ describe('phase 1879 Step C: loadSessionFile（owner session 文件查询）', (
     expect(outcome.session.messages[0].content).toBe('from-current');
   });
 
+  // @verifies DialogStore-SESSION-FILE-QUERY
   it('② current 缺失 → 最新 archive 回落（ts 降序首个）', () => {
     writeSession(path.join(sessionDir, 'archive', '1000_aaa.json'), 'old');
     writeSession(path.join(sessionDir, 'archive', '3000_ccc.json'), 'newest');
@@ -66,18 +68,21 @@ describe('phase 1879 Step C: loadSessionFile（owner session 文件查询）', (
     expect(outcome.session.messages[0].content).toBe('newest');
   });
 
+  // @verifies DialogStore-SESSION-FILE-QUERY
   it('③ current 缺失 + archive/ 目录缺失 → not_found(archiveDirExists=false)', () => {
     fs.mkdirSync(sessionDir, { recursive: true });
     const outcome = loadSessionFile(new NodeFileSystem({ baseDir: sessionDir }), currentPath);
     expect(outcome).toEqual({ kind: 'not_found', archiveDirExists: false });
   });
 
+  // @verifies DialogStore-SESSION-FILE-QUERY
   it('④ current 缺失 + archive/ 空 → not_found(archiveDirExists=true)', () => {
     fs.mkdirSync(path.join(sessionDir, 'archive'), { recursive: true });
     const outcome = loadSessionFile(new NodeFileSystem({ baseDir: sessionDir }), currentPath);
     expect(outcome).toEqual({ kind: 'not_found', archiveDirExists: true });
   });
 
+  // @verifies DialogStore-SESSION-FILE-QUERY
   it('⑤ 版本未知：current → rejected(source=current)；archive → rejected(source=archive, archiveName)', () => {
     writeSession(currentPath, 'future', 999);
     const currentOutcome = loadSessionFile(new NodeFileSystem({ baseDir: sessionDir }), currentPath);
@@ -89,12 +94,14 @@ describe('phase 1879 Step C: loadSessionFile（owner session 文件查询）', (
     expect(archiveOutcome).toEqual({ kind: 'rejected', source: 'archive', archiveName: '1000_aaa.json' });
   });
 
+  // @verifies DialogStore-SESSION-FILE-QUERY
   it('⑥ JSON.parse 失败原样上抛（SyntaxError；不折 not_found）', () => {
     fs.mkdirSync(sessionDir, { recursive: true });
     fs.writeFileSync(currentPath, '{not json');
     expect(() => loadSessionFile(new NodeFileSystem({ baseDir: sessionDir }), currentPath)).toThrow(SyntaxError);
   });
 
+  // @verifies DialogStore-SESSION-FILE-QUERY
   it('⑦ 非 {ts}_ 前缀/非 .json 文件不参与归档选择', () => {
     writeSession(path.join(sessionDir, 'archive', 'notes.json'), 'not-an-archive');
     writeSession(path.join(sessionDir, 'archive', 'abc_111.json'), 'bad-prefix');

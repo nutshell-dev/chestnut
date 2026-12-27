@@ -14,6 +14,7 @@ import {
 } from '../../../src/foundation/dialog-store/regime-switch.js';
 
 describe('extractLastTurn (phase 918)', () => {
+  // @verifies DialogStore-LAST-TURN-SELECT
   it('returns messages from the last genuine user input, skipping pure tool_result user messages', () => {
     const messages: Message[] = [
       { role: 'user', content: 'genuine input' },
@@ -26,6 +27,7 @@ describe('extractLastTurn (phase 918)', () => {
     expect(inherited).toHaveLength(3);
   });
 
+  // @verifies DialogStore-LAST-TURN-SELECT
   it('skips multiple trailing pure tool_result user messages', () => {
     const messages: Message[] = [
       { role: 'user', content: 'first' },
@@ -39,6 +41,7 @@ describe('extractLastTurn (phase 918)', () => {
     expect(inherited).toHaveLength(5);
   });
 
+  // @verifies DialogStore-LAST-TURN-SELECT
   it('phase 919: skips user messages that mix tool_result with text', () => {
     const mixedContent: Message['content'] = [
       { type: 'tool_result', tool_use_id: 'tu1', content: 'r' },
@@ -55,6 +58,7 @@ describe('extractLastTurn (phase 918)', () => {
     expect(inherited).toHaveLength(3);
   });
 
+  // @verifies DialogStore-LAST-TURN-SELECT
   it('falls back to all messages when there is no genuine user input', () => {
     const messages: Message[] = [
       { role: 'assistant', content: 'hi' },
@@ -63,6 +67,7 @@ describe('extractLastTurn (phase 918)', () => {
     expect(inherited).toEqual(messages);
   });
 
+  // @verifies DialogStore-LAST-TURN-SELECT
   it('returns all messages when the only user message is a plain string', () => {
     const messages: Message[] = [
       { role: 'user', content: 'plain' },

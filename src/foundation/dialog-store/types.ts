@@ -24,6 +24,7 @@ export interface SessionData {
 }
 
 /** Phase 987: discriminated union — io_error carries no session so callers must narrow. */
+// @verifies DialogStore-IO-TYPE
 export type LoadResult =
   | { source: 'current' | 'archive' | 'empty'; session: SessionData }
   | { source: 'io_error'; error: string; session: null };
@@ -34,11 +35,13 @@ export type LoadResult =
  * mtime 一致性重试耗尽不得退回普通 load() 把无法确认稳定的状态伪装成成功——
  * unstable 携带 attempts 证据、session 为 null，caller 必须 narrow 处理。
  */
+// @verifies DialogStore-UNSTABLE-TYPE
 export type StableLoadResult =
   | LoadResult
   | { source: 'unstable'; attempts: number; session: null };
 
 /** Dialog session snapshot accepted by the DialogStore persistence boundary. */
+// @verifies DialogStore-SAVE-TYPE
 export interface DialogSaveSnapshot {
   systemPrompt: string;
   messages: Message[];
@@ -80,6 +83,7 @@ export interface DialogSessionLifecycle {
   /** 本 session 的 dialog 目录绝对路径（owner 资源位置；recovery/取证 artifact 派生用） */
   readonly dialogDir: string;
   load(): Promise<LoadResult>;
+  // @verifies DialogStore-SAVE-TYPE
   save(snapshot: DialogSaveSnapshot): Promise<DialogSaveResult>;
   beginTurn(): Promise<void>;
   commitTurn(reason?: string): Promise<void>;

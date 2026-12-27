@@ -16,6 +16,7 @@ function makeMessages(): Message[] {
 }
 
 describe('applyBlockIdAssignments (phase 1850 Step C)', () => {
+  // @verifies DialogStore-BLOCK-ASSIGN
   it('正常：按 (messageIndex, blockIndex) 写回 blockId', () => {
     const messages = makeMessages();
     const assignments: BlockIdAssignment[] = [
@@ -33,6 +34,7 @@ describe('applyBlockIdAssignments (phase 1850 Step C)', () => {
     expect(blockB2.blockId).toBe('id-b2');
   });
 
+  // @verifies DialogStore-BLOCK-ASSIGN
   it('空 assignments → no-op', () => {
     const messages = makeMessages();
     const before = JSON.parse(JSON.stringify(messages));
@@ -42,6 +44,7 @@ describe('applyBlockIdAssignments (phase 1850 Step C)', () => {
     expect(messages).toEqual(before);
   });
 
+  // @verifies DialogStore-BLOCK-ASSIGN
   it('越界：messageIndex / blockIndex 越界不抛、无写', () => {
     const messages = makeMessages();
     const before = JSON.parse(JSON.stringify(messages));
@@ -55,6 +58,7 @@ describe('applyBlockIdAssignments (phase 1850 Step C)', () => {
     expect(messages).toEqual(before);
   });
 
+  // @verifies DialogStore-BLOCK-ASSIGN
   it('string content 消息跳过不抛', () => {
     const messages = makeMessages();
     const assignments: BlockIdAssignment[] = [
@@ -65,6 +69,7 @@ describe('applyBlockIdAssignments (phase 1850 Step C)', () => {
     expect(messages[2].content).toBe('plain string');
   });
 
+  // @verifies DialogStore-BLOCK-ASSIGN
   it('已带 blockId 的块不覆盖', () => {
     const messages = makeMessages();
     ((messages[0].content as any[])[0] as any).blockId = 'existing-id';
