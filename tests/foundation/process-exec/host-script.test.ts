@@ -147,6 +147,7 @@ describe(`real ${process.platform} host script execution`, () => {
       const resolved = resolveHostScript(scriptPath);
 
       const result = await processExec.exec(resolved.executable, resolved.args, {
+        cwd: tempDir,
         windowsVerbatimArguments: resolved.windowsVerbatimArguments,
       });
 
@@ -166,6 +167,7 @@ describe(`real ${process.platform} host script execution`, () => {
       const resolved = resolveHostScript(scriptPath);
 
       const error = await processExec.exec(resolved.executable, resolved.args, {
+        cwd: tempDir,
         windowsVerbatimArguments: resolved.windowsVerbatimArguments,
       }).then(
         () => { throw new Error('expected non-zero script exit'); },

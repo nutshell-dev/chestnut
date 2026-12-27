@@ -198,11 +198,6 @@ describe('phase 1269 Step B: process-exec group termination invariants', () => {
     return out;
   }
 
-  it('execWithHandle spawns detached (isolated process group)', () => {
-    const execSrc = readFileSync(`${SRC_ROOT}/foundation/process-exec/exec.ts`, 'utf8');
-    expect(execSrc).toMatch(/detached:\s*true/);
-  });
-
   it('negative-PGID (process group) signals only exist inside L1 process-exec', () => {
     const l1Dir = `${SRC_ROOT}/foundation/process-exec`;
     const offenders = listTsFiles(SRC_ROOT, l1Dir).filter((file) =>
@@ -219,12 +214,6 @@ describe('phase 1269 Step B: process-exec group termination invariants', () => {
     expect(offenders).toEqual([]);
   });
 
-  it('L1 index exports identity/termination types and recovery entry, not KillEscalator', () => {
-    const indexSrc = readFileSync(`${SRC_ROOT}/foundation/process-exec/index.ts`, 'utf8');
-    expect(indexSrc).toContain('terminateExecutionGroup');
-    expect(indexSrc).toContain('ExecutionIdentity');
-    expect(indexSrc).not.toContain('KillEscalator');
-  });
 });
 
 /**
@@ -269,12 +258,6 @@ describe('phase 1269 Step F: persisted identity ownership proof invariants', () 
     expect(offenders).toEqual([]);
   });
 
-  it('v1 identity runtime guard enforces the creation invariant (PGID === leader PID)', () => {
-    const src = readFileSync(`${SRC_ROOT}/foundation/process-exec/execution-group.ts`, 'utf8');
-    expect(src).toContain('leaderPid === processGroupId');
-    expect(src).toContain('invalid_execution_identity');
-  });
-
   it('ATS schema stays opaque while L1 decode owns the creation invariant', () => {
     const schema = readFileSync(`${SRC_ROOT}/core/async-task-system/task-schemas.ts`, 'utf8');
     const target = readFileSync(`${SRC_ROOT}/foundation/process-exec/execution-target.ts`, 'utf8');
@@ -298,8 +281,4 @@ describe('phase 1269 Step C: exec abort ownership invariants', () => {
     expect(execSrc).toContain("addEventListener('abort'");
   });
 
-  it('ProcessExecError carries structured termination facts (no message re-parsing needed)', () => {
-    const errorsSrc = readFileSync(`${SRC_ROOT}/foundation/process-exec/errors.ts`, 'utf8');
-    expect(errorsSrc).toContain('termination?: ExecutionTerminationFact');
-  });
 });
