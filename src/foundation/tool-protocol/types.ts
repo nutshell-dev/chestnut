@@ -2,8 +2,10 @@ import type { llmProviderProtocol } from '../llm-provider/index.js';
 type JSONSchema7 = llmProviderProtocol.JSONSchema7;
 type ToolDefinition = llmProviderProtocol.ToolDefinition;
 
+// @verifies ToolProtocol-DESCRIPTOR-SHAPE
 export type ToolProfile = string;
 
+// @verifies ToolProtocol-DESCRIPTOR-SHAPE
 export interface ToolDescriptor {
   name: string;
   description: string;
@@ -32,6 +34,7 @@ export interface ToolResultOutput {
   readonly artifact?: ToolResultArtifact;
 }
 
+// @verifies ToolProtocol-RESULT-SHAPE
 export interface ToolResult {
   success: boolean;
   content: string;
@@ -47,6 +50,7 @@ export interface ToolResult {
 
 import type { Message } from '../dialog-store/index.js';
 
+// @verifies ToolProtocol-CALLER-SNAPSHOT-SHAPE
 export interface CallerSnapshot {
   /** Frozen parent-turn system prompt. */
   systemPrompt: string;

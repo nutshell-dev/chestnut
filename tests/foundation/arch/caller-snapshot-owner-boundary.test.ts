@@ -7,6 +7,7 @@ const read = (relative: string): string => fs.readFileSync(path.join(root, relat
 
 describe('CallerSnapshot owner boundary (phase 1495)', () => {
   it('ToolProtocol remains the definition and named-export owner', () => {
+    // @verifies ToolProtocol-OWNER-SEPARATION
     expect(read('src/foundation/tool-protocol/types.ts')).toMatch(/export interface CallerSnapshot/);
     expect(read('src/foundation/tool-protocol/index.ts')).toMatch(/\bCallerSnapshot\b/);
   });

@@ -16,6 +16,7 @@ export interface GuardedWrite {
   append(content: string): Promise<void>;
 }
 
+// @verifies ToolProtocol-PERMISSION-CAPABILITY
 export interface PermissionChecker {
   /** Throws if read not allowed */
   checkRead(targetPath: string): void;

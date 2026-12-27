@@ -7,6 +7,8 @@
  * type-only / 无 runtime / 无 audit events
  */
 
+// @verifies ToolProtocol-PUBLIC-SURFACE
+// @verifies ToolProtocol-OWNER-SEPARATION
 export type {
   ToolProfile,
   ToolDescriptor,
@@ -20,4 +22,6 @@ export type {
 // 10 cross-module caller 走 barrel、不直 import permission.ts。
 // ============================================================================
 
+// @verifies ToolProtocol-PUBLIC-SURFACE
+// @verifies ToolProtocol-OWNER-SEPARATION
 export type { PermissionChecker, GuardedWrite } from './permission.js';

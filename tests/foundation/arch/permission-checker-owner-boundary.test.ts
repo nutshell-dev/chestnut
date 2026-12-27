@@ -7,6 +7,7 @@ const read = (relative: string): string => fs.readFileSync(path.join(root, relat
 
 describe('PermissionChecker owner boundary (phase 1496)', () => {
   it('ToolProtocol remains the definition and named-export owner', () => {
+    // @verifies ToolProtocol-OWNER-SEPARATION
     expect(read('src/foundation/tool-protocol/permission.ts')).toMatch(/export interface PermissionChecker/);
     expect(read('src/foundation/tool-protocol/index.ts')).toMatch(/export type \{ PermissionChecker, GuardedWrite \}/);
   });
