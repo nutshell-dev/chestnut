@@ -74,6 +74,7 @@ describe('config-store: readYamlDocument', () => {
         nested: ['${PHASE2104_SET_REF}'],
       },
     });
+    // @verifies ConfigStore-RAW-DOCUMENT
     expect(resolveEnvVar).not.toHaveBeenCalled();
   });
 
@@ -110,9 +111,32 @@ describe('config-store: readYamlDocument', () => {
     expect(exclusiveWrite).not.toHaveBeenCalled();
   });
 
+  it('单独读取零隐式加锁，外部持锁期间仍同步返回且不修改锁文件', async () => {
+    const original = 'token: ${RAW_NO_LOCK_SECRET}\nvalue: 42\n';
+    fs.writeFileSync(configPath, original);
+
+    // @verifies ConfigStore-RAW-DOCUMENT
+    expect(readYamlDocument({ fsFactory }, configPath)).toEqual({
+      token: '${RAW_NO_LOCK_SECRET}',
+      value: 42,
+    });
+    expect(fs.existsSync(`${configPath}.lock`)).toBe(false);
+    expect(fs.existsSync(`${configPath}.lock-observations`)).toBe(false);
+
+    let insideResult: unknown;
+    await withYamlConfigLock({ fsFactory }, configPath, () => {
+      const lockRawBefore = fs.readFileSync(`${configPath}.lock`, 'utf8');
+      insideResult = readYamlDocument({ fsFactory }, configPath);
+      expect(fs.readFileSync(`${configPath}.lock`, 'utf8')).toBe(lockRawBefore);
+    });
+    expect(insideResult).toEqual({ token: '${RAW_NO_LOCK_SECRET}', value: 42 });
+    expect(fs.existsSync(`${configPath}.lock`)).toBe(false);
+  });
+
   it('缺文件返回 not_found，且不创建目录或文件', () => {
     const missingPath = path.join(tempDir, 'missing', 'config.yaml');
 
+    // @verifies ConfigStore-RAW-ERROR
     const err = catchStoreError(
       () => readYamlDocument({ fsFactory }, missingPath),
       'not_found',
@@ -140,6 +164,7 @@ describe('config-store: readYamlDocument', () => {
   it('非法 YAML 返回 invalid_yaml 并保留解析异常，不混入 schema 分型', () => {
     fs.writeFileSync(configPath, '{ invalid yaml: [ }');
 
+    // @verifies ConfigStore-RAW-ERROR
     const err = catchStoreError(
       () => readYamlDocument({ fsFactory }, configPath),
       'invalid_yaml',

@@ -167,6 +167,7 @@ export function writeYamlConfig(
   deps: LoaderDeps,
   configPath: string,
   config: unknown,
+  // @verifies ConfigStore-WRITE-ATOMIC
 ): ReturnType<FileSystem['writeAtomicSync']> {
   const dir = hostPath.dirname(configPath);
   const fs = deps.fsFactory(dir);
@@ -187,6 +188,7 @@ export function patchYamlConfig(
   deps: LoaderDeps,
   configPath: string,
   patcher: (cfg: Record<string, unknown>) => void,
+  // @verifies ConfigStore-WRITE-ATOMIC
 ): ReturnType<FileSystem['writeAtomicSync']> {
   const dir = hostPath.dirname(configPath);
   const fs = deps.fsFactory(dir);

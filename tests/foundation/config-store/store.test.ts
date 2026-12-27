@@ -87,6 +87,7 @@ function catchStoreError(fn: () => unknown, code: ConfigStoreErrorCode): ConfigS
 describe('config-store: loadYamlConfig', () => {
   it('load success: YAML parse + schema typed result', () => {
     fs.writeFileSync(configPath, 'name: chestnut\nretries: 3\n');
+    // @verifies ConfigStore-LOAD-TYPED
     expect(loadYamlConfig({ fsFactory }, configPath, testSchema)).toEqual({
       name: 'chestnut',
       retries: 3,
@@ -117,6 +118,7 @@ describe('config-store: loadYamlConfig', () => {
     const schema: ConfigSchema<Record<string, unknown>> = {
       parse: (data) => data as Record<string, unknown>,
     };
+    // @verifies ConfigStore-LOAD-TYPED
     expect(loadYamlConfig({ fsFactory, resolveEnvVar: (name) => envMap[name] }, configPath, schema)).toEqual({
       name: 'str-value',
       nested: { key: 'nested-value' },
@@ -163,6 +165,7 @@ describe('config-store: loadYamlConfig', () => {
   });
 
   it('not_found: missing 文件 → typed error', () => {
+    // @verifies ConfigStore-LOAD-ERROR
     const err = catchStoreError(
       () => loadYamlConfig({ fsFactory }, configPath, testSchema),
       'not_found',
@@ -187,6 +190,7 @@ describe('config-store: loadYamlConfig', () => {
 
   it('invalid_yaml: YAML 解析失败 → typed error + cause', () => {
     fs.writeFileSync(configPath, '{ invalid yaml: [ }');
+    // @verifies ConfigStore-LOAD-ERROR
     const err = catchStoreError(
       () => loadYamlConfig({ fsFactory }, configPath, testSchema),
       'invalid_yaml',
@@ -211,6 +215,7 @@ describe('config-store: patchYamlConfig', () => {
   it('patch 保留未知字段、就地修改目标字段（raw read-modify-write）', () => {
     fs.writeFileSync(configPath, 'name: before\nextra:\n  nested: keep-me\n');
 
+    // @verifies ConfigStore-PATCH-RAW
     patchYamlConfig({ fsFactory }, configPath, (cfg) => {
       cfg.name = 'after';
     });
@@ -221,6 +226,7 @@ describe('config-store: patchYamlConfig', () => {
 
   it('expected_object: 拒绝 array 文档', () => {
     fs.writeFileSync(configPath, '- item1\n- item2\n');
+    // @verifies ConfigStore-PATCH-RAW
     const err = catchStoreError(
       () => patchYamlConfig({ fsFactory }, configPath, () => {}),
       'expected_object',
@@ -277,6 +283,7 @@ describe('config-store: writeYamlConfig', () => {
     const nodeFs = createNoFsyncFileSystem(tempDir);
     const spy = vi.spyOn(nodeFs, 'writeAtomicSync');
     writeYamlConfig({ fsFactory: () => nodeFs }, configPath, { name: 'chestnut' });
+    // @verifies ConfigStore-WRITE-ATOMIC
     expect(spy).toHaveBeenCalledOnce();
     expect(spy).toHaveBeenCalledWith('config.yaml', expect.any(String));
   });
@@ -284,6 +291,7 @@ describe('config-store: writeYamlConfig', () => {
 
 describe('config-store: configExists', () => {
   it('missing/present 双态', () => {
+    // @verifies ConfigStore-EXISTS
     expect(configExists({ fsFactory }, configPath)).toBe(false);
     writeYamlConfig({ fsFactory }, configPath, { name: 'chestnut' });
     expect(configExists({ fsFactory }, configPath)).toBe(true);
@@ -320,6 +328,7 @@ describe('config-store: withYamlConfigLock (Phase 1910 Step D)', () => {
       }, MUTATION_LOCK_TEST_OPTIONS),
     ]);
 
+    // @verifies ConfigStore-LOCK-MUTUAL-EXCLUSION
     const raw = yaml.load(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
     expect(raw.fieldA).toBe(1);
     expect(raw.fieldB).toBe(2);
@@ -376,6 +385,7 @@ describe('config-store: withYamlConfigLock (Phase 1910 Step D)', () => {
     }, MUTATION_LOCK_TEST_OPTIONS);
 
     const raw = yaml.load(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    // @verifies ConfigStore-LOCK-LEGACY-RECOVERY
     expect(raw.recovered).toBe(true);
     expect(fs.existsSync(`${configPath}.lock`)).toBe(false);
   });
@@ -419,6 +429,7 @@ describe('config-store: withYamlConfigLock liveness (Phase 1911 Step C)', () => 
     } catch (err) {
       caught = err;
     }
+    // @verifies ConfigStore-LOCK-LEGACY-RECOVERY
     expect(isConfigStoreError(caught)).toBe(true);
     expect((caught as ConfigStoreError).code).toBe('lock_timeout');
     // 活 holder 的 lock 原样保留，config 未被 mutation 触碰
@@ -528,6 +539,7 @@ describe('config-store: withYamlConfigLock liveness (Phase 1911 Step C)', () => 
     } catch (err) {
       caught = err;
     }
+    // @verifies ConfigStore-LOCK-MUTUAL-EXCLUSION
     expect(isConfigStoreError(caught)).toBe(true);
     expect((caught as ConfigStoreError).code).toBe('lock_lost');
     // 新 holder 的锁未被误删

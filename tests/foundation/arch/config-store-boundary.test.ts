@@ -60,6 +60,7 @@ describe('phase 1297: ConfigStore 依赖方向', () => {
   it('production 相对 import 只允许模块内部与批准的 foundation barrel', () => {
     const edges = collectRelativeImportEdges(CONFIG_STORE_DIR);
     const violations = edges.filter((e) => !isAllowedConfigStoreRelative(e.resolved));
+    // @verifies ConfigStore-DEPENDENCIES
     expect(violations).toEqual([]);
   });
 
@@ -98,6 +99,7 @@ describe('phase 1297: ConfigStore 零上层业务符号', () => {
         }
       });
     }
+    // @verifies ConfigStore-NO-AUDIT-OR-RETRY
     expect(hits).toEqual([]);
   });
 

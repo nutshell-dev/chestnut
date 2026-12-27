@@ -86,6 +86,7 @@ for (const mode of modes) {
 
       const actual = runWrite(mode);
 
+      // @verifies ConfigStore-WRITE-ATOMIC
       expect(actual).toBe(outcome);
       if (actual.kind !== 'durable' && outcome.kind !== 'durable') {
         expect(actual.error).toBe(outcome.error);
@@ -104,6 +105,7 @@ for (const mode of modes) {
 
       const actual = catchThrown(() => runWrite(mode));
 
+      // @verifies ConfigStore-WRITE-ERROR-PROPAGATION
       expect(actual).toBe(writeError);
       expect(write).toHaveBeenCalledTimes(1);
       expect(fs.readFileSync(configPath, 'utf8')).toBe(originalContent);
@@ -112,6 +114,7 @@ for (const mode of modes) {
     it('performs real NodeFileSystem I/O without an injected result', () => {
       runWrite(mode);
 
+      // @verifies ConfigStore-REAL-PERSISTENCE
       expect(fs.readFileSync(configPath, 'utf8')).toBe(expectedContent);
       expect(readYamlDocument(deps, configPath)).toEqual(expectedDocument);
     });
@@ -128,6 +131,7 @@ describe('config-store write failure behavior', () => {
       throw patcherError;
     }));
 
+    // @verifies ConfigStore-WRITE-ERROR-PROPAGATION
     expect(actual).toBe(patcherError);
     expect(write).not.toHaveBeenCalled();
     expect(fs.readFileSync(configPath, 'utf8')).toBe(originalContent);

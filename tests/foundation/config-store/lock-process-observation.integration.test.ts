@@ -276,6 +276,8 @@ describe.skipIf(!supported)('ConfigStore real child process observations', () =>
   });
 
   it('a live v2 holder excludes a competitor; normal release preserves evidence and permits acquisition', async () => {
+    const secretSentinel = 'SUPER_SECRET_CREDENTIAL_2436_SENTINEL';
+    fs.writeFileSync(configPath, `apiSecretCredential: ${secretSentinel}\n`);
     const holder = startHolder('hold');
     const ready = await waitForReady(holder);
     expect(ready.pid).toBe(holder.proc.pid);
@@ -297,6 +299,7 @@ describe.skipIf(!supported)('ConfigStore real child process observations', () =>
     } catch (error) {
       contentionError = error;
     }
+    // @verifies ConfigStore-LOCK-LIVE-EXCLUSION
     expect(contentionError).toBeInstanceOf(ConfigStoreError);
     expect((contentionError as ConfigStoreError).code).toBe('lock_timeout');
     expect(competingCalls).toBe(0);
@@ -323,6 +326,18 @@ describe.skipIf(!supported)('ConfigStore real child process observations', () =>
     expect(acquiredAfterRelease).toBe(1);
     expect(fs.existsSync(`${configPath}.lock`)).toBe(false);
     expect(selfCaptureFor(payload.observationAttemptId)).toEqual(childCapture);
+
+    // @verifies ConfigStore-LOCK-EVIDENCE-ISOLATION
+    const evidenceDir = `${configPath}.lock-observations`;
+    expect(fs.statSync(evidenceDir).isDirectory()).toBe(true);
+    const evidenceFiles = fs.readdirSync(evidenceDir, { recursive: true, withFileTypes: true })
+      .filter(entry => entry.isFile());
+    expect(evidenceFiles.length).toBeGreaterThan(0);
+    for (const entry of evidenceFiles) {
+      const content = fs.readFileSync(path.join(entry.parentPath, entry.name), 'utf8');
+      expect(content).not.toContain(secretSentinel);
+      expect(content).not.toContain('apiSecretCredential');
+    }
   });
 
   it('after child close, rereads its v2 reference as gone and reclaims only that generation', async () => {

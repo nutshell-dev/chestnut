@@ -48,6 +48,7 @@ describe('LoaderDeps.resolveEnvVar 注入', () => {
       configPath,
       schema,
     );
+    // @verifies ConfigStore-ENV-RESOLUTION
     expect(loaded).toEqual({ key: 'injected' });
   });
 
@@ -79,6 +80,7 @@ describe('LoaderDeps.resolveEnvVar 注入', () => {
   it('resolver 抛出的业务错误原样传播（不包装为 missing_env）', () => {
     writeYamlConfig({ fsFactory }, configPath, { key: '${ANY}' });
     class LoudError extends Error {}
+    // @verifies ConfigStore-ENV-RESOLUTION
     expect(() =>
       loadYamlConfig(
         {

@@ -89,6 +89,7 @@ describe('phase 1297: ConfigStore caller 白名单经 barrel', () => {
 describe('phase 1297: ConfigStore 最小 barrel 表面', () => {
   it('barrel 无 export * 且导出集合精确匹配计划表面', () => {
     const text = fs.readFileSync(path.join(CONFIG_STORE_DIR, 'index.ts'), 'utf8');
+    // @verifies ConfigStore-PUBLIC-SURFACE
     expect(text).not.toMatch(/export\s*\*/);
     expect(parseBarrelExports(text)).toEqual(EXPECTED_BARREL_SURFACE);
   });
