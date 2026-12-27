@@ -23,6 +23,7 @@ describe('AuditWriter', () => {
     consoleErrorSpy.mockRestore();
   });
 
+  // @verifies AuditLog-TSV-ROW
   it('writes a TSV line with timestamp, type and cols', () => {
     const writer = new AuditWriter(nodeFs, 'audit.tsv');
     writer.write('test_event', 'col1', 42);
@@ -37,6 +38,7 @@ describe('AuditWriter', () => {
     expect(parts[4]).toBe('42');
   });
 
+  // @verifies AuditLog-TSV-ROW
   it('escapes tabs and newlines in cols', () => {
     const writer = new AuditWriter(nodeFs, 'audit.tsv');
     writer.write('escape_test', 'a\tb', 'c\nd');
@@ -46,6 +48,7 @@ describe('AuditWriter', () => {
     expect(content).toContain('c\\nd');
   });
 
+  // @verifies AuditLog-SIZE-ROTATION
   it('rotates file when size exceeds maxSizeMb', () => {
     // Pre-seed audit.tsv to be larger than 1 byte
     const auditPath = path.join(tmpDir, 'audit.tsv');
@@ -64,6 +67,7 @@ describe('AuditWriter', () => {
     expect(newContent).not.toContain('x'.repeat(20));
   });
 
+  // @verifies AuditLog-SIZE-ROTATION
   it('silently skips rotation when file does not exist yet', () => {
     const writer = new AuditWriter(nodeFs, 'audit.tsv', 1);
     writer.write('first_event');
@@ -149,6 +153,7 @@ describe('AuditWriter', () => {
     expect(content).not.toContain('first'); // first failed, not persisted
   });
 
+  // @verifies AuditLog-TSV-ROW
   it('escapes backslash first to prevent ambiguity', () => {
     const writer = new AuditWriter(nodeFs, 'audit.tsv');
     writer.write('backslash_test', 'a\\tb');
@@ -161,6 +166,7 @@ describe('AuditWriter', () => {
     expect(parts[parts.length - 1]).toBe('a\\\\tb');
   });
 
+  // @verifies AuditLog-TSV-ROW
   it('escapes CR in cols', () => {
     const writer = new AuditWriter(nodeFs, 'audit.tsv');
     writer.write('cr_test', 'a\rb');
@@ -169,6 +175,7 @@ describe('AuditWriter', () => {
     expect(content).toContain('a\\rb');
   });
 
+  // @verifies AuditLog-TSV-ROW
   it('escapes NUL in cols', () => {
     const writer = new AuditWriter(nodeFs, 'audit.tsv');
     writer.write('nul_test', 'a\0b');
@@ -177,6 +184,7 @@ describe('AuditWriter', () => {
     expect(content).toContain('a\\0b');
   });
 
+  // @verifies AuditLog-TSV-ROW
   it('escapes ts and type columns', () => {
     const writer = new AuditWriter(nodeFs, 'audit.tsv');
     // type 含 \t，如果不过 esc，TSV 会被拆成额外列
@@ -189,6 +197,7 @@ describe('AuditWriter', () => {
     expect(parts[2]).toBe('type\\twith\\ttabs');
   });
 
+  // @verifies AuditLog-SIZE-ROTATION
   it('rotation uses UUID suffix not Date.now', () => {
     const auditPath = path.join(tmpDir, 'audit.tsv');
     fs.writeFileSync(auditPath, 'x'.repeat(20));
@@ -203,6 +212,7 @@ describe('AuditWriter', () => {
     expect(bakFiles[0]).not.toMatch(/audit\.tsv\.\d{13}\.bak/);
   });
 
+  // @verifies AuditLog-SIZE-ROTATION
   it('rotation filenames are unique', () => {
     const auditPath = path.join(tmpDir, 'audit.tsv');
     fs.writeFileSync(auditPath, 'x'.repeat(20));
@@ -220,6 +230,7 @@ describe('AuditWriter', () => {
     expect(bakFiles[0]).not.toBe(bakFiles[1]);
   });
 
+  // @verifies AuditLog-TSV-ROW
   it('payload with CRLF produces single TSV row', () => {
     const writer = new AuditWriter(nodeFs, 'audit.tsv');
     writer.write('crlf_test', 'line1\r\nline2');

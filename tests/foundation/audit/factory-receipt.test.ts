@@ -41,6 +41,7 @@ describe('audit factory persistence receipts (Phase 2257 Step I)', () => {
     return audit;
   }
 
+  // @verifies AuditLog-DURABLE-RECEIPT
   it('I1: the real single-file factory publicly returns the actual write receipt', () => {
     const audit = systemAudit();
 
@@ -54,6 +55,7 @@ describe('audit factory persistence receipts (Phase 2257 Step I)', () => {
     expect(disposal.observations[0]?.kind).toBe('completed');
   });
 
+  // @verifies AuditLog-DURABLE-RECEIPT
   it('I1: the real routing factory publicly returns each routed writer receipt', () => {
     const audit = systemAudit({ typeToFile: new Map([['factory_tick', 'tick']]) });
 
@@ -93,6 +95,7 @@ describe('audit factory persistence receipts (Phase 2257 Step I)', () => {
     expect(sync).not.toHaveBeenCalled();
   });
 
+  // @verifies AuditLog-SYNC-FAILURE
   it('I2: sync failure returns committed_platform_limited without appending again', () => {
     const syncError = new Error('sync EIO');
     const append = vi.spyOn(fs, 'appendSync');
@@ -112,6 +115,7 @@ describe('audit factory persistence receipts (Phase 2257 Step I)', () => {
     expect(sync).toHaveBeenCalledTimes(1);
   });
 
+  // @verifies AuditLog-ROTATION-FAILURE
   it('I2: retention failure preserves both row durability and the original failure', () => {
     const auditPath = join(tmpDir, 'audit.tsv');
     writeFileSync(auditPath, 'existing row\n');

@@ -66,6 +66,7 @@ describe('audit-events snapshot lock', () => {
     expect(snapshot.schema_version).toBe('2.0.0');
   });
 
+  // @verifies AuditLog-EVENTS-SNAPSHOT
   it('all audit-events.ts string values match snapshot (β 兼容期)', () => {
     const actual = collectAuditEventsFromSrc(SRC_ROOT);
     const snapshot: SnapshotJson = JSON.parse(fs.readFileSync(SNAPSHOT_PATH, 'utf-8'));
@@ -272,6 +273,7 @@ describe('audit-events snapshot lock', () => {
     }
   });
 
+  // @verifies AuditLog-EVENTS-SNAPSHOT
   it('reverse: synthetic source with unauthorized const diverges from snapshot', () => {
     const syntheticSource = `
       export const FAKE_AUDIT_EVENTS = {

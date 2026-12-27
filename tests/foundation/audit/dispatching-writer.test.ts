@@ -43,6 +43,7 @@ describe('DispatchingAuditWriter (phase 159)', () => {
     expect(dw._getWriterForFile('viewport')).toBeInstanceOf(AuditWriter);
   });
 
+  // @verifies AuditLog-FILE-ROUTING
   it('emits registered type to correct file', () => {
     const fs = new NodeFileSystem({ baseDir: tmpDir });
     const dw = new DispatchingAuditWriter(fs, tmpDir, makeTypeToFile());
@@ -55,6 +56,7 @@ describe('DispatchingAuditWriter (phase 159)', () => {
     expect(tickContent).toContain('job=dream-trigger');
   });
 
+  // @verifies AuditLog-FILE-ROUTING
   it('emits unregistered type to default audit file', () => {
     const fs = new NodeFileSystem({ baseDir: tmpDir });
     const dw = new DispatchingAuditWriter(fs, tmpDir, makeTypeToFile());
@@ -67,6 +69,7 @@ describe('DispatchingAuditWriter (phase 159)', () => {
     expect(auditContent).toContain('trace_id=t1');
   });
 
+  // @verifies AuditLog-FILE-ROUTING
   it('per-file seq counters are independent', () => {
     const fs = new NodeFileSystem({ baseDir: tmpDir });
     const dw = new DispatchingAuditWriter(fs, tmpDir, makeTypeToFile());
@@ -182,6 +185,7 @@ describe('DispatchingAuditWriter (phase 159)', () => {
     expect(dw.__brand).toBe('AuditLog');
   });
 
+  // @verifies AuditLog-FILE-ROUTING
   it('per-file rotation is independent', () => {
     const fs = new NodeFileSystem({ baseDir: tmpDir });
     // 0.001 MB ≈ 1 KB — tick rotates quickly

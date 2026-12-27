@@ -47,6 +47,7 @@ describe('phase 1831: writer → reader 字段往返（真实 NodeFileSystem）'
     return records;
   }
 
+  // @verifies AuditLog-ROUNDTRIP-DECODE
   it('type 与 cols 逐字段严格等于原值（控制字符 / 字面转义 / 未知序列 / 边界）', async () => {
     // 输入值三层显式命名：input value（程序内原值）→ 磁盘编码（writer 职责，本测试不预设）
     // → 解码预期（= input value）。
@@ -96,6 +97,7 @@ describe('phase 1831: writer → reader 字段往返（真实 NodeFileSystem）'
     }
   });
 
+  // @verifies AuditLog-ROUNDTRIP-DECODE
   it('1830 业务回归实例：审阅 result payload 经生产 reader 读回可 JSON.parse 且逐字节一致', async () => {
     const payload = JSON.stringify({
       reviewId: 'r-1',

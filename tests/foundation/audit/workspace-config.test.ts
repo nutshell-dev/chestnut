@@ -53,18 +53,21 @@ describe('phase 1288 Step B: workspace audit config store', () => {
   }
 
   describe('loadWorkspaceAuditConfig', () => {
+    // @verifies AuditLog-WORKSPACE-CONFIG
     it('文件不存在 → missing，且不创建任何文件', () => {
       const result = loadWorkspaceAuditConfig(fsFactory(chestnutRoot));
       expect(result).toEqual({ kind: 'missing' });
       expect(fs.existsSync(path.join(chestnutRoot, AUDIT_PATHS.config))).toBe(false);
     });
 
+    // @verifies AuditLog-WORKSPACE-CONFIG
     it('合法文件 → ok + typed AuditConfig', () => {
       initWorkspaceAuditConfig(fsFactory(chestnutRoot));
       const result = loadWorkspaceAuditConfig(fsFactory(chestnutRoot));
       expect(result).toEqual({ kind: 'ok', config: LEGACY_DEFAULT });
     });
 
+    // @verifies AuditLog-WORKSPACE-CONFIG
     it('YAML 语法错 → invalid', () => {
       fs.mkdirSync(path.join(chestnutRoot, AUDIT_PATHS.root), { recursive: true });
       fs.writeFileSync(path.join(chestnutRoot, AUDIT_PATHS.config), 'retention: [unclosed\n');
@@ -72,6 +75,7 @@ describe('phase 1288 Step B: workspace audit config store', () => {
       expect(result.kind).toBe('invalid');
     });
 
+    // @verifies AuditLog-WORKSPACE-CONFIG
     it('schema 校验失败（schema_version 错 / max_size_mb 非数）→ invalid', () => {
       fs.mkdirSync(path.join(chestnutRoot, AUDIT_PATHS.root), { recursive: true });
       fs.writeFileSync(
@@ -88,15 +92,18 @@ describe('phase 1288 Step B: workspace audit config store', () => {
   });
 
   describe('readWorkspaceAuditRetentionMaxSizeMb', () => {
+    // @verifies AuditLog-WORKSPACE-CONFIG
     it('missing → null（旧 root schema default 行为等价）', () => {
       expect(readWorkspaceAuditRetentionMaxSizeMb(fsFactory(chestnutRoot))).toBeNull();
     });
 
+    // @verifies AuditLog-WORKSPACE-CONFIG
     it('ok → 配置值', () => {
       seedCustomConfig();
       expect(readWorkspaceAuditRetentionMaxSizeMb(fsFactory(chestnutRoot))).toBe(64);
     });
 
+    // @verifies AuditLog-WORKSPACE-CONFIG
     it('invalid → throw（fail-loud）', () => {
       fs.mkdirSync(path.join(chestnutRoot, AUDIT_PATHS.root), { recursive: true });
       fs.writeFileSync(path.join(chestnutRoot, AUDIT_PATHS.config), 'schema_version: 2\n');
@@ -105,11 +112,13 @@ describe('phase 1288 Step B: workspace audit config store', () => {
   });
 
   describe('initWorkspaceAuditConfig', () => {
+    // @verifies AuditLog-WORKSPACE-CONFIG
     it('fresh init 创建默认配置、磁盘形态与拍板一致', () => {
       expect(initWorkspaceAuditConfig(fsFactory(chestnutRoot))).toBe('created');
       expect(readConfigFile()).toBe('schema_version: 1\nretention:\n  max_size_mb: null\n');
     });
 
+    // @verifies AuditLog-WORKSPACE-CONFIG
     it('已存在 → already，不覆盖现有内容', () => {
       seedCustomConfig();
       const before = readConfigFile();
@@ -117,6 +126,7 @@ describe('phase 1288 Step B: workspace audit config store', () => {
       expect(readConfigFile()).toBe(before);
     });
 
+    // @verifies AuditLog-WORKSPACE-CONFIG
     it('已存在但 invalid → throw，不静默抹掉', () => {
       fs.mkdirSync(path.join(chestnutRoot, AUDIT_PATHS.root), { recursive: true });
       fs.writeFileSync(path.join(chestnutRoot, AUDIT_PATHS.config), 'garbage: [');
@@ -125,6 +135,7 @@ describe('phase 1288 Step B: workspace audit config store', () => {
   });
 
   describe('publishAuditLayout', () => {
+    // @verifies AuditLog-WORKSPACE-CONFIG
     it('写 layout.json：schema_version + owner', () => {
       const rootFs = fsFactory(chestnutRoot);
       publishAuditLayout(rootFs);

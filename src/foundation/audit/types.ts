@@ -1,4 +1,5 @@
 /** Compile-time brand field — prevents structural matching of plain `{ write: ... }` mocks. */
+// @verifies AuditLog-BRAND-TYPES
 export interface AuditLog {
   readonly __brand: 'AuditLog';
   write(type: string, ...cols: (string | number)[]): void;
@@ -108,6 +109,7 @@ export interface AuditLossRecord {
  * - 模块外不可造（__brand 编译期 check）
  * - runtime 等价 string（audit emit cols 字面不变、M#7 + phase 393 跨进程契约）
  */
+// @verifies AuditLog-BRAND-TYPES
 export type TraceId = string & { readonly __brand: 'TraceId' };
 
 export function makeTraceId(raw: string): TraceId {
@@ -139,6 +141,7 @@ export interface IdNamingEntry {
  * Phase 1243: audit file routing contribution protocol.
  * Owner modules declare `{ eventType: fileName }` records; Assembly aggregates them.
  */
+// @verifies AuditLog-BRAND-TYPES
 export type AuditFileName = 'audit' | 'tick' | 'viewport';
 
 /** Optional persistence policy for one physical audit file. */

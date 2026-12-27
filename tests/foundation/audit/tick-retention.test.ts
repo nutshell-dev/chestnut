@@ -31,6 +31,7 @@ describe('tick.tsv 30-day rolling retention (phase 1318 Step A)', () => {
     return d.toISOString().slice(0, 10).replace(/-/g, '');
   }
 
+  // @verifies AuditLog-DAILY-ROTATION
   it('same-day writes append to tick.tsv without archiving', () => {
     vi.useFakeTimers({ now: new Date('2026-08-07T00:00:00.000Z') });
     const fs = new NodeFileSystem({ baseDir: tmpDir });
@@ -46,6 +47,7 @@ describe('tick.tsv 30-day rolling retention (phase 1318 Step A)', () => {
     expect(content).toContain('seq=b');
   });
 
+  // @verifies AuditLog-DAILY-ROTATION
   it('cross-day write archives previous day and starts a new tick.tsv', () => {
     vi.useFakeTimers({ now: new Date('2026-08-06T23:59:50.000Z') });
     const fs = new NodeFileSystem({ baseDir: tmpDir });
@@ -69,6 +71,7 @@ describe('tick.tsv 30-day rolling retention (phase 1318 Step A)', () => {
     expect(live).not.toContain('day1');
   });
 
+  // @verifies AuditLog-DAILY-ROTATION
   it('prunes archives older than TICK_RETENTION_DAYS days', () => {
     const today = new Date('2026-08-07T00:00:00.000Z');
     vi.useFakeTimers({ now: today });
@@ -95,6 +98,7 @@ describe('tick.tsv 30-day rolling retention (phase 1318 Step A)', () => {
     expect(filesAfter).not.toContain(oldName);
   });
 
+  // @verifies AuditLog-DAILY-ROTATION
   it('audit.tsv is unaffected by daily rotation', () => {
     vi.useFakeTimers({ now: new Date('2026-08-06T00:00:00.000Z') });
     const fs = new NodeFileSystem({ baseDir: tmpDir });

@@ -43,6 +43,7 @@ describe('phase 1288 Step C: createWorkspaceAudit', () => {
     );
   }
 
+  // @verifies AuditLog-WORKSPACE-ROOT
   it('事件真实落 audit/audit.tsv；legacy 根 audit.tsv 不被创建', () => {
     const audit = createWorkspaceAudit(fsFactory, chestnutRoot);
     audit.write('watchdog_start', 'scope=test');
@@ -54,6 +55,7 @@ describe('phase 1288 Step C: createWorkspaceAudit', () => {
     expect(fs.existsSync(legacyAuditPath())).toBe(false);
   });
 
+  // @verifies AuditLog-WORKSPACE-ROOT
   it('已存在的 legacy 根 audit.tsv 内容原样、不新增（两文件共同构成完整历史）', () => {
     const legacyLines = '2024-01-01T00:00:00Z\tseq=1\tlegacy_event\n';
     fs.writeFileSync(legacyAuditPath(), legacyLines);
@@ -65,6 +67,7 @@ describe('phase 1288 Step C: createWorkspaceAudit', () => {
     expect(fs.readFileSync(newAuditPath(), 'utf8')).toContain('watchdog_start');
   });
 
+  // @verifies AuditLog-WORKSPACE-ROOT
   it('config missing → retention null：构造与写入正常、不 rotation', () => {
     expect(fs.existsSync(path.join(chestnutRoot, AUDIT_PATHS.config))).toBe(false);
     const audit = createWorkspaceAudit(fsFactory, chestnutRoot);
@@ -75,6 +78,7 @@ describe('phase 1288 Step C: createWorkspaceAudit', () => {
     expect(content).toContain('event_b');
   });
 
+  // @verifies AuditLog-WORKSPACE-ROOT
   it('config 已配置 max_size_mb → retention 生效（超阈值 rotation 落 .bak）', () => {
     writeConfigWithRetention(1); // 1 MB
     // 预置超阈值（>1MB）的既有 audit 数据
@@ -93,6 +97,7 @@ describe('phase 1288 Step C: createWorkspaceAudit', () => {
     expect(fresh.length).toBeLessThan(1024);
   });
 
+  // @verifies AuditLog-WORKSPACE-ROOT
   it('config invalid → 构造 throw（fail-loud，不静默降级 legacy）', () => {
     fs.mkdirSync(path.join(chestnutRoot, AUDIT_PATHS.root), { recursive: true });
     fs.writeFileSync(path.join(chestnutRoot, AUDIT_PATHS.config), 'retention: [unclosed\n');
@@ -102,6 +107,7 @@ describe('phase 1288 Step C: createWorkspaceAudit', () => {
     expect(fs.existsSync(legacyAuditPath())).toBe(false);
   });
 
+  // @verifies AuditLog-WORKSPACE-ROOT
   it('init 默认配置（max_size_mb null）→ 构造正常、写新路径', () => {
     initWorkspaceAuditConfig(fsFactory(chestnutRoot));
     const audit = createWorkspaceAudit(fsFactory, chestnutRoot);

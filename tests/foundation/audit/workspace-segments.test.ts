@@ -49,6 +49,7 @@ describe('phase 1288 Step D: workspace audit segments', () => {
 
   const row = (ts: string, seq: number, type: string) => `${ts}\tseq=${seq}\t${type}\n`;
 
+  // @verifies AuditLog-WORKSPACE-SEGMENTS
   it('仅 legacy：legacy 段 ok、new 段 missing（显式保留在列表中），merged 返回 legacy 行', async () => {
     writeLegacy(row('2024-01-01T00:00:00Z', 1, 'legacy_a') + row('2024-01-01T00:00:01Z', 2, 'legacy_b'));
 
@@ -62,6 +63,7 @@ describe('phase 1288 Step D: workspace audit segments', () => {
     expect(merged.every((m) => m.segment.origin === 'legacy' && m.segment.path === legacyPath())).toBe(true);
   });
 
+  // @verifies AuditLog-WORKSPACE-SEGMENTS
   it('仅新：new 段 ok、legacy 段 missing，merged 返回新段行', async () => {
     writeNew(row('2026-08-01T00:00:00Z', 1, 'watchdog_start'));
 
@@ -74,6 +76,7 @@ describe('phase 1288 Step D: workspace audit segments', () => {
     expect(merged[0].segment.origin).toBe('new');
   });
 
+  // @verifies AuditLog-WORKSPACE-SEGMENTS
   it('两者并存：交错时间戳按 record.ts 归并（非字符串拼接全序），同 ts 以段序+offset 稳定 tie-break', async () => {
     writeLegacy(row('2024-01-01T00:00:00Z', 1, 'legacy_a') + row('2024-01-01T00:00:02Z', 2, 'legacy_b'));
     writeNew(row('2024-01-01T00:00:01Z', 3, 'new_a') + row('2024-01-01T00:00:03Z', 4, 'new_b'));
@@ -92,6 +95,7 @@ describe('phase 1288 Step D: workspace audit segments', () => {
     expect(tied[1].offset).toBe(1);
   });
 
+  // @verifies AuditLog-WORKSPACE-SEGMENTS
   it('limit 在 merged 排序后应用；ReadOptions 过滤跨段生效', async () => {
     writeLegacy(row('2024-01-01T00:00:00Z', 1, 'cron_tick') + row('2024-01-01T00:00:02Z', 2, 'other'));
     writeNew(row('2024-01-01T00:00:01Z', 3, 'cron_tick'));
@@ -105,6 +109,7 @@ describe('phase 1288 Step D: workspace audit segments', () => {
     expect(filtered.map((m) => m.segment.origin)).toEqual(['legacy', 'new']);
   });
 
+  // @verifies AuditLog-WORKSPACE-SEGMENTS
   it('legacy 段读取失败（probe ok / read EACCES）：逐段分型 onIssue、新段行不丢（不当整体空）', async () => {
     writeLegacy(row('2024-01-01T00:00:00Z', 1, 'legacy_a'));
     writeNew(row('2026-08-01T00:00:00Z', 2, 'new_a'));
@@ -148,6 +153,7 @@ describe('phase 1288 Step D: workspace audit segments', () => {
     expect(issues[0].origin).toBe('legacy');
   });
 
+  // @verifies AuditLog-WORKSPACE-SEGMENTS
   it('missing 段不触发 onIssue（缺段是合法状态、非失败）', async () => {
     const segments = listWorkspaceAuditSegments(fsFactory, chestnutRoot);
     expect(segments.every((s) => s.status === 'missing')).toBe(true);

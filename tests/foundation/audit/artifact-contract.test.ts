@@ -4,6 +4,7 @@ import { encodeAuditArtifact, encodeAuditLoss } from '../../../src/foundation/au
 const sha256 = 'a'.repeat(64);
 
 describe('AuditLog artifact and loss encoding contract', () => {
+  // @verifies AuditLog-ARTIFACT-LOSS
   it('encodes a complete owner artifact as stable named columns', () => {
     expect(encodeAuditArtifact({
       owner: 'command_tool',
@@ -22,6 +23,7 @@ describe('AuditLog artifact and loss encoding contract', () => {
     ]);
   });
 
+  // @verifies AuditLog-ARTIFACT-LOSS
   it('encodes an explicit unrecoverable loss policy without inventing an artifact', () => {
     expect(encodeAuditLoss({
       source: 'provider_response.blocks',
@@ -40,6 +42,7 @@ describe('AuditLog artifact and loss encoding contract', () => {
     ]);
   });
 
+  // @verifies AuditLog-ARTIFACT-LOSS
   it('appends a recoverable artifact to a loss record', () => {
     const cols = encodeAuditLoss({
       source: 'stream.repair',
@@ -61,6 +64,7 @@ describe('AuditLog artifact and loss encoding contract', () => {
     expect(cols).toContain('artifact_partial=true');
   });
 
+  // @verifies AuditLog-ARTIFACT-LOSS
   it.each([
     () => encodeAuditArtifact({ owner: '', ref: 'x', sha256, bytes: 1, schemaVersion: 1, partial: false }),
     () => encodeAuditArtifact({ owner: 'x', ref: 'x', sha256: 'bad', bytes: 1, schemaVersion: 1, partial: false }),

@@ -5,6 +5,7 @@ import { describe, it, expect } from 'vitest';
 import { createHourlyHeartbeatAccumulator } from '../../../src/foundation/audit/hourly-heartbeat.js';
 
 describe('hourly heartbeat accumulator (phase 1318 Step C)', () => {
+  // @verifies AuditLog-HOURLY-HEARTBEAT
   it('does not fire before 1 hour', () => {
     const fired: Array<{ count: number; elapsed: number }> = [];
     const acc = createHourlyHeartbeatAccumulator({
@@ -19,6 +20,7 @@ describe('hourly heartbeat accumulator (phase 1318 Step C)', () => {
     expect(fired).toHaveLength(0);
   });
 
+  // @verifies AuditLog-HOURLY-HEARTBEAT
   it('fires once after 1 hour and resets tick count', () => {
     const start = 1_000_000;
     const fired: Array<{ count: number; elapsed: number }> = [];
@@ -35,6 +37,7 @@ describe('hourly heartbeat accumulator (phase 1318 Step C)', () => {
     expect(fired[0].elapsed).toBe(60 * 60_000);
   });
 
+  // @verifies AuditLog-HOURLY-HEARTBEAT
   it('fires again in the next hour window', () => {
     const start = 0;
     const fired: number[] = [];

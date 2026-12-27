@@ -48,10 +48,12 @@ function scanContent(content: string, pattern: RegExp): string[] {
 }
 
 describe('AuditLog ↔ Cron no direct production import ratchet (phase 1242 Step B)', () => {
+  // @verifies AuditLog-EDGE-BOUNDARY
   it('src/foundation/audit contains 0 imports of src/foundation/cron', () => {
     expect(scanDir(auditSrc, AUDIT_TO_CRON_RE)).toEqual([]);
   });
 
+  // @verifies AuditLog-EDGE-BOUNDARY
   it('reverse fixture: AuditLog file importing Cron is detected', () => {
     const fixture = `// comment
 import type { CronJob } from '../cron/index.js';
