@@ -24,6 +24,7 @@ import {
 import * as fs from 'node:fs';
 
 describe('phase 2304 Step G: SkillSystem installation ownership surface', () => {
+  // @verifies SkillSystem-ENTRY-BOUNDARY
   it('SkillSystem has no reverse imports into CLI/core/assembly/daemon layers', () => {
     const offenders: string[] = [];
     const forbiddenDirs = [
@@ -45,6 +46,7 @@ describe('phase 2304 Step G: SkillSystem installation ownership surface', () => 
     expect(offenders).toEqual([]);
   });
 
+  // @verifies SkillSystem-ENTRY-BOUNDARY
   it('SkillSystem does not own upper-layer identity or claw directory lookups', () => {
     const forbidden = /\b(MOTION_CLAW_ID|getClawDir|getChestnutRoot|getNamedSubrootDir)\b/;
     const offenders = walk(SKILL_SYSTEM_DIR)
@@ -53,6 +55,7 @@ describe('phase 2304 Step G: SkillSystem installation ownership surface', () => 
     expect(offenders).toEqual([]);
   });
 
+  // @verifies SkillSystem-ENTRY-BOUNDARY
   it('production modules outside SkillSystem do not deep import protocol internals', () => {
     const forbidden = [
       path.join(SKILL_SYSTEM_DIR, 'installation-protocol.ts'),
@@ -72,6 +75,7 @@ describe('phase 2304 Step G: SkillSystem installation ownership surface', () => 
     expect(offenders).toEqual([]);
   });
 
+  // @verifies SkillSystem-ENTRY-BOUNDARY
   it('barrel does not export installation artifacts or the edit store', () => {
     const exported = barrelExportedNames();
     for (const name of [

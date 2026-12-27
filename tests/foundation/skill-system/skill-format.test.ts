@@ -26,6 +26,7 @@ describe('validateSkillDirectory', () => {
     return directory;
   }
 
+  // @verifies SkillSystem-VALID-FORMAT
   it('accepts a valid quoted namespace and a valid directory-name fallback', async () => {
     const namespaced = source('namespaced', '---\nname: "author/skill"\n---\n');
     const fallback = source('simple-name', '---\ndescription: no name\n---\n');
@@ -34,6 +35,7 @@ describe('validateSkillDirectory', () => {
     await expect(validateSkillDirectory(fallback, fsFactory)).resolves.toBeUndefined();
   });
 
+  // @verifies SkillSystem-VALID-NAME
   it('rejects an invalid skill namespace', async () => {
     const directory = source('invalid', '---\nname: Invalid_Name\n---\n');
 
@@ -43,6 +45,7 @@ describe('validateSkillDirectory', () => {
     expect((error as Error).message).toContain('Skill name namespace invalid: Invalid_Name');
   });
 
+  // @verifies SkillSystem-VALID-FORMAT
   it('wraps malformed frontmatter with the directory as evidence', async () => {
     const directory = source('malformed', '---\nname: valid\n');
 
