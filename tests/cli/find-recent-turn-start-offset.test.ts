@@ -26,17 +26,20 @@ describe('findRecentTurnStartOffset', () => {
     if (tmpDir) await cleanupTempDir(tmpDir);
   });
 
+  // @verifies Stream-RECENT-TURN-OFFSET
   it('文件不存在 / 返 0', () => {
     const { fs } = createDirContext({ fsFactory }, tmpDir);
     expect(findRecentTurnStartOffset(fs, 'nonexistent.jsonl')).toBe(0);
   });
 
+  // @verifies Stream-RECENT-TURN-OFFSET
   it('空文件 / 返 0', () => {
     fsNative.writeFileSync(path.join(tmpDir, 'stream.jsonl'), '');
     const { fs } = createDirContext({ fsFactory }, tmpDir);
     expect(findRecentTurnStartOffset(fs, 'stream.jsonl')).toBe(0);
   });
 
+  // @verifies Stream-RECENT-TURN-OFFSET
   it('无 turn_start events / 返 file size (fallback to tail)', () => {
     const content = '{"type":"daemon_started"}\n{"type":"llm_call"}\n';
     fsNative.writeFileSync(path.join(tmpDir, 'stream.jsonl'), content);
@@ -45,6 +48,7 @@ describe('findRecentTurnStartOffset', () => {
     expect(offset).toBe(content.length);
   });
 
+  // @verifies Stream-RECENT-TURN-OFFSET
   it('单个 turn_start / 返其 byte offset', () => {
     const line1 = '{"type":"daemon_started","ts":1}\n';
     const line2 = '{"type":"turn_start","ts":2,"sources":[]}\n';
@@ -54,6 +58,7 @@ describe('findRecentTurnStartOffset', () => {
     expect(offset).toBe(line1.length);  // turn_start line 起点 = line1.length
   });
 
+  // @verifies Stream-RECENT-TURN-OFFSET
   it('多个 turn_start / 返最近 (last) 的 offset', () => {
     const turn1Line = '{"type":"turn_start","ts":1}\n';
     const turnEnd = '{"type":"turn_end"}\n';
@@ -67,6 +72,7 @@ describe('findRecentTurnStartOffset', () => {
     expect(offset).toBe(turn1Line.length + turnEnd.length);
   });
 
+  // @verifies Stream-RECENT-TURN-OFFSET
   it('scanBytes 限制 / 仅扫文件末尾段', () => {
     const oldContent = 'x'.repeat(100000) + '\n';  // 100KB+ 旧内容（无 turn_start）
     const recentTurn = '{"type":"turn_start","ts":1}\n';
@@ -79,6 +85,7 @@ describe('findRecentTurnStartOffset', () => {
     expect(offset).toBe(oldContent.length);
   });
 
+  // @verifies Stream-RECENT-TURN-OFFSET
   it('scanBytes 不够 / 没找到 / 返 file size', () => {
     const turnStart = '{"type":"turn_start","ts":1}\n';
     const oldContent = 'x'.repeat(100000) + '\n';

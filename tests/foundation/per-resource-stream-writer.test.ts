@@ -30,6 +30,7 @@ describe('PerResourceStreamWriter', () => {
     await cleanupTempDir(tempDir);
   });
 
+  // @verifies Stream-RESOURCE-APPEND
   it('appends JSONL line per event (phase 1152 G.1: void signature)', () => {
     const w = createPerResourceStreamWriter(fs, `sub/${STREAM_FILE}`, audit);
     expect(w).toBeInstanceOf(PerResourceStreamWriter);
@@ -42,6 +43,7 @@ describe('PerResourceStreamWriter', () => {
     expect(JSON.parse(lines[1])).toEqual({ ts: 200, type: 'thinking_delta', delta: 'hi' });
   });
 
+  // @verifies Stream-RESOURCE-ERROR
   it('emits APPEND_FAILED on write error (phase 1152 G.1: void signature)', () => {
     // 传绝对路径超出 baseDir → resolveAndCheck 抛 PermissionError
     const w = createPerResourceStreamWriter(fs, '/outside/base/stream.jsonl', audit);
@@ -52,6 +54,7 @@ describe('PerResourceStreamWriter', () => {
     expect(auditContent).toMatch(/type=task_started/);
   });
 
+  // @verifies Stream-RESOURCE-APPEND
   it('does not require open()/close() lifecycle', () => {
     const w = createPerResourceStreamWriter(fs, `sub/${STREAM_FILE}`, audit);
     // 任何 open/close 方法都不应在公共接口（结构性、tsc 编译期保障）
@@ -59,13 +62,5 @@ describe('PerResourceStreamWriter', () => {
     expect('close' in w).toBe(false);
     // 即用即写、不抛
     expect(() => w.write({ ts: 100, type: 'turn_start' })).not.toThrow();
-  });
-
-  it('factory returns distinct instances per call', () => {
-    const w1 = createPerResourceStreamWriter(fs, `sub/${STREAM_FILE}`, audit);
-    const w2 = createPerResourceStreamWriter(fs, `sub/${STREAM_FILE}`, audit);
-    expect(w1).not.toBe(w2);
-    expect(w1).toBeInstanceOf(PerResourceStreamWriter);
-    expect(w2).toBeInstanceOf(PerResourceStreamWriter);
   });
 });

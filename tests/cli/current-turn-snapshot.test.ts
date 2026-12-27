@@ -38,6 +38,7 @@ afterEach(() => {
 });
 
 describe('readCurrentTurnSnapshot', () => {
+  // @verifies Stream-CURRENT-TURN-SNAPSHOT
   it('文件不存在 / 空文件：active=false，tailOffset=0', () => {
     expect(readCurrentTurnSnapshot(fs, 'stream.jsonl'))
       .toEqual({ active: false, events: [], tailOffset: 0 });
@@ -46,6 +47,7 @@ describe('readCurrentTurnSnapshot', () => {
       .toEqual({ active: false, events: [], tailOffset: 0 });
   });
 
+  // @verifies Stream-CURRENT-TURN-SNAPSHOT
   it('活跃 turn：返回自 turn_start 起全部完整事件，tailOffset=文件 size', () => {
     const size = writeLines([
       ev('turn_start', { trace_id: 't0' }),
@@ -61,6 +63,7 @@ describe('readCurrentTurnSnapshot', () => {
     expect(snap.events.map((e) => e.type)).toEqual(['turn_start', 'thinking_delta', 'send_content_delta']);
   });
 
+  // @verifies Stream-CURRENT-TURN-SNAPSHOT
   it.each(['turn_end', 'turn_error', 'turn_interrupted'])('已终止 turn（%s）：active=false，events 为空', (terminal) => {
     const size = writeLines([
       ev('turn_start', { trace_id: 't1' }),
@@ -73,6 +76,7 @@ describe('readCurrentTurnSnapshot', () => {
     expect(snap.tailOffset).toBe(size);
   });
 
+  // @verifies Stream-CURRENT-TURN-SNAPSHOT
   it('残缺末行（无尾换行）不进快照、不计入边界；reader 从边界重读', () => {
     const complete = writeLines([ev('turn_start', { trace_id: 't1' }), ev('thinking_delta', { delta: '完整行', trace_id: 't1' })]);
     nodeFs.appendFileSync(path.join(tmpRoot, 'stream.jsonl'), '{"ts":9,"type":"thinking_delta","delta":"残');
@@ -82,6 +86,7 @@ describe('readCurrentTurnSnapshot', () => {
     expect(snap.tailOffset).toBe(complete);
   });
 
+  // @verifies Stream-CURRENT-TURN-SNAPSHOT
   it('活跃 turn 保留连续用户消息 sources 及其原始顺序；已结束历史不进入快照', () => {
     writeLines([
       ev('turn_start', { trace_id: 'old', sources: [{ type: 'user_chat', text: '旧消息' }] }),
@@ -106,6 +111,7 @@ describe('readCurrentTurnSnapshot', () => {
     expect(JSON.stringify(snap.events)).not.toContain('旧消息');
   });
 
+  // @verifies Stream-CURRENT-TURN-SNAPSHOT
   it('多 trace 交错事件原样保留（压缩分桶归调用方 mapper）', () => {
     writeLines([
       ev('turn_start', { trace_id: 't1' }),
@@ -120,6 +126,7 @@ describe('readCurrentTurnSnapshot', () => {
       .toEqual([['turn_start', 't1'], ['send_content_delta', 'A'], ['send_content_delta', 'B'], ['send_content_delta', 'A'], ['send_content_delta', 'B']]);
   });
 
+  // @verifies Stream-CURRENT-TURN-SNAPSHOT
   it('无 turn_start（窗口内找不到）：active=false，从文件尾 tail', () => {
     const size = writeLines([ev('session_boundary'), ev('provider_info', { name: 'kimi' })]);
     const snap = readCurrentTurnSnapshot(fs, 'stream.jsonl');
@@ -128,6 +135,7 @@ describe('readCurrentTurnSnapshot', () => {
     expect(snap.tailOffset).toBe(size);
   });
 
+  // @verifies Stream-CURRENT-TURN-SNAPSHOT
   it('CJK 内容字节边界正确（tailOffset 以字节计）', () => {
     const size = writeLines([ev('turn_start', { trace_id: 't1' }), ev('send_content_delta', { delta: '中文内容字节', trace_id: 'r1' })]);
     const snap = readCurrentTurnSnapshot(fs, 'stream.jsonl');

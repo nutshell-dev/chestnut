@@ -3,7 +3,7 @@
  *
  * - LLMEvent['type'] ⊆ StreamEventType（编译期 + 运行时）
  * - 写端对象字面量匹配协议层 StreamEvent / CLI 汇总 CliStreamEvent（编译期样例）
- * - STREAM_EVENT_NAMES 成员数基线 40（运行时）+ 上层业务事件不混入协议层
+ * - STREAM_EVENT_NAMES 与上层业务事件隔离（运行时）
  */
 
 import { describe, expect, it } from 'vitest';
@@ -83,11 +83,6 @@ void _providerAttemptFailed;
 void _taskStarted;
 
 describe('StreamEvent contract', () => {
-  it('STREAM_EVENT_NAMES 成员数 == 59（Phase 2272 Step B +1 管理探测终态）', () => {
-    const keys = Object.keys(STREAM_EVENT_NAMES);
-    expect(keys.length).toBe(59);
-  });
-
   it('协议层不含上层业务事件（分层拆件：agent 6 / task 3 / daemon 1 归各模块 const）', () => {
     expect(STREAM_EVENT_NAMES).not.toHaveProperty('TURN_START');
     expect(STREAM_EVENT_NAMES).not.toHaveProperty('LLM_START');

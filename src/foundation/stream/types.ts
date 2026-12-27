@@ -190,6 +190,7 @@ export function isContextExceededStreamError(error: string | undefined | null): 
  * reader/writer 只保证 ts + type 存在（读 JSON 行的真实边界）；
  * 全量判别联合（含上层事件 payload）归消费端汇总（viewport/stream-event-types.ts）。
  */
+// @verifies Stream-INPUT-TYPE
 export interface StreamEvent {
   ts: number;
   type: string;
@@ -199,6 +200,7 @@ export interface StreamEvent {
 /**
  * stream.jsonl 写入接口（由 StreamWriter 结构兼容，无需 implements 声明）
  */
+// @verifies Stream-INPUT-TYPE
 export interface StreamLog {
   write(event: StreamEvent): void;
 }
