@@ -9,6 +9,7 @@ const COMMAND_TOOL_DIR = path.join(
 );
 
 describe('CommandTool host command boundary (phase 2062)', () => {
+  // @verifies CommandTool-HOST-BOUNDARY
   it('both production entries consume the L1 resolver and pass its result to raw exec', () => {
     const execSource = fs.readFileSync(path.join(COMMAND_TOOL_DIR, 'exec.ts'), 'utf8');
 
@@ -18,6 +19,7 @@ describe('CommandTool host command boundary (phase 2062)', () => {
     expect(execSource).toContain("from '../process-exec/index.js'");
   });
 
+  // @verifies CommandTool-HOST-BOUNDARY
   it('contains no platform selection or local host resolver', () => {
     const execSource = fs.readFileSync(path.join(COMMAND_TOOL_DIR, 'exec.ts'), 'utf8');
 
@@ -30,6 +32,7 @@ describe('CommandTool host command boundary (phase 2062)', () => {
     expect(fs.existsSync(path.join(COMMAND_TOOL_DIR, 'host-shell.ts'))).toBe(false);
   });
 
+  // @verifies CommandTool-HOST-BOUNDARY
   it('does not leak host resolution through the CommandTool barrel', () => {
     const barrelSource = fs.readFileSync(path.join(COMMAND_TOOL_DIR, 'index.ts'), 'utf8');
 

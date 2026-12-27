@@ -44,6 +44,7 @@ describe('exec tool env injection', () => {
     return { ctx, dir };
   }
 
+  // @verifies CommandTool-AGENT-ENV
   it('ctx.subagentTaskId set → spawn child env contains CHESTNUT_SUBAGENT_TASK_ID', async () => {
     const { ctx } = await makeCtx('task-fixture-123');
     const tool = createExecTool();
@@ -52,6 +53,7 @@ describe('exec tool env injection', () => {
     expect((result.content as string).trim()).toBe('task-fixture-123');
   });
 
+  // @verifies CommandTool-AGENT-ENV
   it('ctx.subagentTaskId unset → env not injected', async () => {
     const { ctx } = await makeCtx();
     const tool = createExecTool();
@@ -61,6 +63,7 @@ describe('exec tool env injection', () => {
   });
 
   // phase 1986 Step G：每次 exec 注入调用者 agent 身份
+  // @verifies CommandTool-AGENT-ENV
   it('主代理 exec（无 subagentTaskId）→ CHESTNUT_CALLER_AGENT_ID = clawId', async () => {
     const { ctx } = await makeCtx();
     const tool = createExecTool();
@@ -87,6 +90,7 @@ describe('exec tool env injection', () => {
     }
   });
 
+  // @verifies CommandTool-AGENT-ENV
   it('子代理 exec → caller env 与 subagent task env 并存（同为 task id）', async () => {
     const { ctx } = await makeCtx('spawn-abc', 'spawn-abc');
     const tool = createExecTool();

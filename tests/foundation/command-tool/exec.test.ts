@@ -45,6 +45,7 @@ const EXEC_SOURCE = path.join(
 );
 
 describe('phase 1472 Step B: agent exec 默认时限 ownership（CommandTool 三处同源）', () => {
+  // @verifies CommandTool-DEFAULT-TIMEOUT
   it('owner 常量 = 30_000，Tool default 与 schema description 同源', () => {
     expect(COMMAND_TOOL_DEFAULT_TIMEOUT_MS).toBe(30_000);
     expect(execTool.defaultTimeoutMs).toBe(COMMAND_TOOL_DEFAULT_TIMEOUT_MS);
@@ -58,6 +59,7 @@ describe('phase 1472 Step B: agent exec 默认时限 ownership（CommandTool 三
     expect(props?.timeoutMs?.description).toContain(String(COMMAND_TOOL_DEFAULT_TIMEOUT_MS));
   });
 
+  // @verifies CommandTool-FALLBACK-OWNERSHIP
   it('反向 ownership：exec.ts 不再消费 L1 默认 timeout 常量，agent fallback 显式同源', () => {
     const source = fs.readFileSync(EXEC_SOURCE, 'utf8');
     expect(source).not.toContain('PROCESS_EXEC_DEFAULT_TIMEOUT_MS');
@@ -71,6 +73,7 @@ describe('phase 1472 Step B: agent exec 默认时限 ownership（CommandTool 三
 });
 
 describe('phase 2062 L1 host invocation exec tool description', () => {
+  // @verifies CommandTool-TOOL-SCHEMA
   it('interpolates the L1 invocation without platform-specific examples or schema expansion', () => {
     const props = execTool.schema.properties as Record<string, { description?: string }>;
     const { invocation } = resolveHostCommand('');
@@ -167,6 +170,7 @@ describe('phase 2061 real Windows cmd behavior', () => {
 });
 
 describe('phase 2107 exec UTF-8 overflow preview', () => {
+  // @verifies CommandTool-OUTPUT-BYTES-CAP
   it('真实 FS 保存完整输出，预览与提示按 UTF-8 字节守恒', async () => {
     const tempDir = await createTempDir();
     try {
@@ -201,6 +205,7 @@ describe('phase 2107 exec UTF-8 overflow preview', () => {
 });
 
 describe('phase 2154 B7 exec overflow path serialization', () => {
+  // @verifies CommandTool-OVERFLOW-STORAGE
   it.runIf(!IS_WINDOWS)('自定义 syncDir 不进入写路径，固定 artifact 提示可读', async () => {
     const tempDir = await createTempDir();
     try {
@@ -242,6 +247,7 @@ describe('phase 2110 exec UTF-8 byte threshold', () => {
     { name: 'emoji 2004B', output: '😀'.repeat(501), overflows: true },
   ];
 
+  // @verifies CommandTool-OUTPUT-BYTES-CAP
   it.each(cases)('$name: formatter persists only strictly over 2000 bytes', async ({ output, overflows }) => {
     const tempDir = await createTempDir();
     try {
@@ -571,6 +577,10 @@ describe('processExecErrorToToolResult', () => {
     { name: 'emoji non-zero exit', output: '😀'.repeat(501), exitCode: 1, killed: false, success: true },
   ];
 
+  // @verifies CommandTool-NONZERO-EXIT-RESULT
+  // @verifies CommandTool-KILLED-RESULT
+  // @verifies CommandTool-OUTPUT-BYTES-CAP
+  // @verifies CommandTool-OVERFLOW-STORAGE
   it.each(outputByteCases)('$name persists full output and returns a bounded UTF-8 head/tail preview', async ({ output, exitCode, killed, success }) => {
     const tempDir = await createTempDir();
     try {
@@ -649,6 +659,7 @@ describe('processExecErrorToToolResult', () => {
     }
   });
 
+  // @verifies CommandTool-NONZERO-EXIT-RESULT
   it('keeps short non-zero output unchanged and successful', async () => {
     const result = await processExecErrorToToolResult(new ProcessExecError({
       message: 'Command exited with code 1',
@@ -663,6 +674,7 @@ describe('processExecErrorToToolResult', () => {
     });
   });
 
+  // @verifies CommandTool-KILLED-RESULT
   it('maps a killed timeout to a failed ToolResult with command and output', async () => {
     const error = new ProcessExecError({
       message: 'Command timed out after 1000ms',

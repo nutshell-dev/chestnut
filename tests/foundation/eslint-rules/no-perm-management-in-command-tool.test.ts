@@ -9,6 +9,7 @@ const ruleTester = new RuleTester({
 });
 
 describe('eslint custom rule: no-perm-management-in-command-tool (phase 322)', () => {
+  // @verifies CommandTool-NO-PERM-RULES
   ruleTester.run('no-perm-management-in-command-tool', noPermManagementInCommandTool, {
     valid: [
       // (1)(2) identifier outside command-tool/

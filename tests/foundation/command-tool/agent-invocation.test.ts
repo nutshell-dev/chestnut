@@ -33,6 +33,7 @@ async function readToolEnv(key: string): Promise<string> {
 describe('agent invocation envelope codec', () => {
   afterEach(() => vi.unstubAllEnvs());
 
+  // @verifies CommandTool-ENVELOPE-CODEC
   it('round-trips the real actor and effective access without changing either', () => {
     const encoded = encodeAgentInvocation({ actorId: ACTOR, access: ACCESS });
     expect(JSON.parse(encoded)).toEqual({ schema_version: 1, actorId: ACTOR, access: ACCESS });
@@ -40,6 +41,7 @@ describe('agent invocation envelope codec', () => {
     expect(decodeAgentInvocation(encoded).actorId).not.toBe(ACCESS.subject);
   });
 
+  // @verifies CommandTool-ENVELOPE-CODEC
   it.each([
     ['empty', ''],
     ['null', 'null'],

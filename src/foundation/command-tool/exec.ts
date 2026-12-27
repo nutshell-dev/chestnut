@@ -67,6 +67,7 @@ export const EXEC_ASYNC_MIGRATION: AsyncMigrationPolicy = { migratable: true };
  * passed through to L1 untouched). The agent-facing tool schema does NOT
  * expose `deadlineAtMs`; only internal L4 callers may supply it.
  */
+// @verifies CommandTool-HANDLE-ARGS-TYPE
 export type ExecWithHandleArgs = {
   command: string;
   cwd?: string;
