@@ -19,7 +19,6 @@ import { multiEditTool } from '../../src/foundation/file-tool/multi_edit.js';
 import { createClawPermissionChecker } from '../../src/core/permissions/claw-permissions.js';
 import { memorySearchTool } from '../../src/core/memory/tools/memory_search.js';
 import { createExecTool } from '../../src/foundation/command-tool/exec.js';
-import { createSpawnTool } from '../../src/core/spawn-system/index.js';
 import { ExecContextImpl } from '../../src/foundation/tools/context.js';
 
 import type { FileSystem } from '../../src/foundation/fs/index.js';
@@ -32,10 +31,6 @@ import { makeAudit, makeMockAudit } from '../helpers/audit.js';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
 
 const execTool = createExecTool();
-
-const { mockSchedule } = vi.hoisted(() => ({
-  mockSchedule: vi.fn(),
-}));
 
 const MTIME_ADVANCE_OFFSET_MS = 5_000;
 
@@ -1013,40 +1008,5 @@ describe('Builtin Tools', () => {
       expect(content).toContain('body');
     });
   });
-
-  describe('spawn tool', () => {
-    beforeEach(() => {
-      mockSchedule.mockClear();
-    });
-
-    it('should pass subagentMaxSteps from deps', async () => {
-      mockSchedule.mockResolvedValue('taskxxx1');
-
-      const ctx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-        clawsDir: path.join(tempDir, 'claws'),
-        clawId: 'test-claw',
-        clawDir: tempDir,
-        workspaceDir: path.join(tempDir, 'clawspace'),
-        profile: 'full',
-        fs: mockFs,
-        fsFactory: (dir: string) => createNoFsyncFileSystem(dir),
-        outboxWriter,
-        permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: mockFs }),
-      });
-
-      const spawnToolWithTaskSystem = createSpawnTool({ taskSystem: { schedule: mockSchedule }, subagentMaxSteps: 42 });
-      const result = await spawnToolWithTaskSystem.execute({
-        intent: 'test task',
-      }, ctx);
-
-      expect(result.success).toBe(true);
-      expect(mockSchedule).toHaveBeenCalled();
-      expect(mockSchedule.mock.calls[0][1].maxSteps).toBe(42);
-      expect(mockSchedule.mock.calls[0][1].intent).toBe('test task');
-    });
-  });
-
-
 
 });

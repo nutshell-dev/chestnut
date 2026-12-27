@@ -3,9 +3,6 @@ import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/ag
  * spawn-system sync path tests (phase 766)
  *
  * Coverage:
- * - spawn schema async field validation
- * - async default behavior (undefined → async path)
- * - async=true explicit (same as default)
  * - async=false → sync path via runSpawnSync
  * - sync path audit events (SYNC_STARTED, SYNC_FINISHED)
  * - sync path failure audit (SYNC_FAILED)
@@ -35,12 +32,7 @@ import {
   executionRef,
   terminalFailure,
 } from './execution-fixtures.js';
-import { createMockTaskSystem } from '../../helpers/task-system.js';
 import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
-
-const { mockSchedule } = vi.hoisted(() => ({
-  mockSchedule: vi.fn(),
-}));
 
 const { mockStartSubagent } = vi.hoisted(() => ({
   mockStartSubagent: vi.fn(),
@@ -51,8 +43,6 @@ describe('spawn tool sync path (phase 766)', () => {
   let fs: NodeFileSystem;
   let baseCtx: ExecContextImpl;
   let audit: ReturnType<typeof makeAudit>;
-  let taskSystem: ReturnType<typeof createMockTaskSystem>;
-  let spawnToolWithTaskSystem: ReturnType<typeof createSpawnTool>;
   const testSpawnTool = createSpawnTool({ subagentRunner: { start: mockStartSubagent } });
 
   function completeSync(text: string, capturedResult?: { result: string }): void {
@@ -98,9 +88,6 @@ describe('spawn tool sync path (phase 766)', () => {
     tempDir = await createTempDir();
     fs = new NodeFileSystem({ baseDir: tempDir });
     audit = makeAudit();
-    taskSystem = createMockTaskSystem(fs, audit.audit);
-    taskSystem.schedule = mockSchedule;
-    spawnToolWithTaskSystem = createSpawnTool({ taskSystem });
     baseCtx = new ExecContextImpl({
       access: makeTestAgentAccess(),
       permissionChecker: makeTestPermissionChecker(),
@@ -113,38 +100,11 @@ describe('spawn tool sync path (phase 766)', () => {
       llm: makeLLM(),
       registry: makeRegistry(),
     });
-    mockSchedule.mockClear();
     mockStartSubagent.mockReset();
   });
 
   afterEach(async () => {
     await cleanupTempDir(tempDir);
-  });
-
-  describe('async path (backward compat)', () => {
-    it('default async=true when args.async is undefined', async () => {
-      mockSchedule.mockResolvedValue('task-xxx');
-
-      const result = await spawnToolWithTaskSystem.execute({ intent: 'test task' }, baseCtx);
-
-      expect(result.success).toBe(true);
-      expect(mockSchedule).toHaveBeenCalledWith(
-        'subagent', expect.objectContaining({ intent: 'test task' }),
-      );
-      expect(mockStartSubagent).not.toHaveBeenCalled();
-    });
-
-    it('async=true explicit takes async path', async () => {
-      mockSchedule.mockResolvedValue('task-yyy');
-
-      const result = await spawnToolWithTaskSystem.execute({ intent: 'test task', async: true }, baseCtx);
-
-      expect(result.success).toBe(true);
-      expect(mockSchedule).toHaveBeenCalledWith(
-        'subagent', expect.objectContaining({ intent: 'test task' }),
-      );
-      expect(mockStartSubagent).not.toHaveBeenCalled();
-    });
   });
 
   describe('sync path', () => {
@@ -154,7 +114,6 @@ describe('spawn tool sync path (phase 766)', () => {
       const result = await testSpawnTool.execute({ intent: 'test task', async: false }, baseCtx);
 
       expect(result.success).toBe(true);
-      expect(mockSchedule).not.toHaveBeenCalled();
       expect(mockStartSubagent).toHaveBeenCalledOnce();
 
       const callArgs = mockStartSubagent.mock.calls[0][0];
@@ -377,18 +336,6 @@ describe('spawn tool sync path (phase 766)', () => {
       expect(result.content).toBe(SUBAGENT_ACCESS_ADMISSION_MESSAGE);
       expect(result.error).toBe('subagent_access_binding');
       expect(mockStartSubagent).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('normal async path', () => {
-    it('allows normal spawn (non-shadow) with async=true', async () => {
-      mockSchedule.mockResolvedValue('task-zzz');
-
-      const result = await spawnToolWithTaskSystem.execute({ intent: 'test', async: true }, baseCtx);
-
-      expect(result.success).toBe(true);
-      expect(result.error).toBeUndefined();
-      expect(mockSchedule).toHaveBeenCalledOnce();
     });
   });
 

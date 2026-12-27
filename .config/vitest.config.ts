@@ -135,7 +135,6 @@ const VI_MOCK_FILES = [
   // 'tests/core/async-task-system/task-recovery-invariants.test.ts',
   'tests/core/async-task-system/phase906.test.ts',  // phase 906: vi.mock result-delivery + process-exec
   // phase 1352 reverted (post-merge fix): spawn tool extraction conflicted with phase 1332
-  // builtins.test.ts now has vi.hoisted only (mockSchedule) → stays in fast project
   // phase 1353: builtins-slow.test.ts moved to fast (dead vi.mock removed)
   // phase 118 (SHA 80949518): EvolutionSystemDeps DI 复用替 vi.mock skill-system pattern
   // 'tests/core/contract-review-request.test.ts',
@@ -361,6 +360,7 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/core/memory/task-completion-owner.test.ts',
   'tests/assembly/memory-completion-wiring.test.ts',
   'tests/core/spawn-system/restricted-delegation.test.ts',
+  'tests/core/spawn-system/async-delegation.test.ts',
   'tests/core/memory/cancel-admission.integration.test.ts', // real SubAgent process-identity claim
   // Phase 2287 Step B: independent Node consumption of the complete cleanup snapshot.
   'tests/utils/external-global-setup.integration.test.ts',
