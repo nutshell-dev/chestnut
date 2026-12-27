@@ -4,28 +4,45 @@ import * as path from 'node:path';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
 import { createSkillInstallations } from '../../src/foundation/skill-system/index.js';
-import { makeAudit } from '../helpers/audit.js';
+import { createAuditWriter } from '../../src/foundation/audit/index.js';
+import { createAuditReader, type AuditRecord } from '../../src/foundation/audit/reader.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
 const fsFactory = (baseDir: string): FileSystem => new NodeFileSystem({ baseDir });
 
+async function readAudit(fsImpl: FileSystem): Promise<AuditRecord[]> {
+  const reader = createAuditReader(fsImpl, 'audit.tsv');
+  const records: AuditRecord[] = [];
+  try {
+    for await (const record of reader.read()) records.push(record);
+  } finally {
+    reader.close();
+  }
+  return records;
+}
+
 describe('Phase 2340 Step D integration: create-only directory installation', () => {
   let root: string;
   let userTarget: string;
+  let sourceDir: string;
   let sourceBytes: string;
+  let io: FileSystem;
+  let audit: ReturnType<typeof createAuditWriter>;
 
   beforeAll(async () => {
     root = await createTrackedTempDir('skill-install-create-integration-');
+    io = fsFactory(root);
+    audit = createAuditWriter(io, 'audit.tsv', null);
     const localSkillsDirectory = path.join(root, 'motion', 'skills');
     userTarget = path.join(localSkillsDirectory, 'alpha');
-    const sourceDir = path.join(root, 'source', 'alpha');
+    sourceDir = path.join(root, 'source', 'alpha');
     sourceBytes = '---\nname: alpha\ndescription: alpha description\n---\n# exact published bytes\n';
     fs.mkdirSync(sourceDir, { recursive: true });
     fs.writeFileSync(path.join(sourceDir, 'SKILL.md'), sourceBytes);
     fs.writeFileSync(path.join(sourceDir, 'asset.txt'), 'exact asset bytes\n');
     const installations = createSkillInstallations({
       fsFactory,
-      audit: makeAudit().audit,
+      audit,
       localSkillsDirectory,
       snapshotDirectory: path.join(root, 'snapshots'),
     });
@@ -33,11 +50,19 @@ describe('Phase 2340 Step D integration: create-only directory installation', ()
   });
 
   afterAll(async () => {
+    const disposal = audit.disposeWithOutcome();
+    expect(disposal.observations.every(o => o.kind === 'completed')).toBe(true);
     await cleanupTempDir(root);
   });
 
-  it('local install creates the user copy with the exact source bytes', () => {
+  // @verifies SkillSystem-INSTALL-COPY-FIDELITY
+  it('local install creates an independently editable copy with exact source bytes and a real audit event', async () => {
     expect(fs.readFileSync(path.join(userTarget, 'SKILL.md'), 'utf8')).toBe(sourceBytes);
     expect(fs.readFileSync(path.join(userTarget, 'asset.txt'), 'utf8')).toBe('exact asset bytes\n');
+
+    fs.writeFileSync(path.join(userTarget, 'asset.txt'), 'edited delivered copy\n');
+    expect(fs.readFileSync(path.join(sourceDir, 'asset.txt'), 'utf8')).toBe('exact asset bytes\n');
+    expect(fs.readFileSync(path.join(userTarget, 'asset.txt'), 'utf8')).toBe('edited delivered copy\n');
+    expect((await readAudit(io)).some(record => record.type === 'skill_install_completed')).toBe(true);
   });
 });

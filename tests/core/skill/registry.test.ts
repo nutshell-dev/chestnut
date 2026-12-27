@@ -1,9 +1,12 @@
 import { SKILLS_DIR_DEFAULT } from '../../../src/foundation/skill-system/skill-paths.js';
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { SkillSystem, SkillDuplicateError } from '../../../src/foundation/skill-system/registry.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
-import type { AuditLog } from '../../../src/foundation/audit/index.js';
+import { createAuditWriter } from '../../../src/foundation/audit/index.js';
+import { createAuditReader, type AuditRecord } from '../../../src/foundation/audit/reader.js';
 import { ToolError } from '../../../src/foundation/tools/errors.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
+import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 // phase 1909 Step C（M17）：断言期望值经模板单源，不复制字面（防双源）
 import {
   AVAILABLE_SKILLS_HEADING,
@@ -11,190 +14,194 @@ import {
   skillLine,
 } from '../../../src/templates/messages/index.js';
 
-function createMockFs(partial: Partial<FileSystem> = {}): FileSystem {
-  return {
-    exists: vi.fn(),
-    list: vi.fn(),
-    read: vi.fn(),
-    ...partial,
-  } as unknown as FileSystem;
-}
-
-function createMockAudit(): AuditLog & { write: ReturnType<typeof vi.fn> } {
-  return { write: vi.fn() } as unknown as AuditLog & { write: ReturnType<typeof vi.fn> };
-}
-
-function makeSkillMd(frontmatter: Record<string, string>): string {
-  const lines = ['---'];
-  for (const [k, v] of Object.entries(frontmatter)) {
-    lines.push(`${k}: ${v}`);
+async function readAudit(fsImpl: FileSystem, relPath = 'audit.tsv'): Promise<AuditRecord[]> {
+  const reader = createAuditReader(fsImpl, relPath);
+  const records: AuditRecord[] = [];
+  try {
+    for await (const rec of reader.read()) records.push(rec);
+  } finally {
+    reader.close();
   }
-  lines.push('---', '# Skill body', '');
+  return records;
+}
+
+function makeSkillMd(frontmatter: Record<string, string>, body = '# Skill body'): string {
+  const lines = ['---'];
+  for (const [k, v] of Object.entries(frontmatter)) lines.push(`${k}: ${v}`);
+  lines.push('---', body, '');
   return lines.join('\n');
 }
 
 describe('SkillSystem', () => {
-  let mockFs: FileSystem;
-  let mockAudit: AuditLog & { write: ReturnType<typeof vi.fn> };
+  let root: string;
+  let io: FileSystem;
+  let audit: ReturnType<typeof createAuditWriter>;
 
-  beforeEach(() => {
-    vi.restoreAllMocks();
-    mockFs = createMockFs();
-    mockAudit = createMockAudit();
+  beforeEach(async () => {
+    root = await createTrackedTempDir('skill-registry-');
+    io = createNoFsyncFileSystem(root);
+    audit = createAuditWriter(io, 'audit.tsv', null);
   });
 
+  afterEach(async () => {
+    const disposal = audit.disposeWithOutcome();
+    expect(disposal.observations.every(o => o.kind === 'completed')).toBe(true);
+    await cleanupTempDir(root);
+  });
+
+  async function writeSkill(dir: string, frontmatter: Record<string, string>, body?: string): Promise<void> {
+    await io.writeAtomic(`${dir}/SKILL.md`, makeSkillMd(frontmatter, body));
+  }
+
   describe('loadAll', () => {
+    // @verifies SkillSystem-LOAD-SNAPSHOT
     it('skillsDir 不存在 → 发 skill_dir_not_found audit 后 return', async () => {
-      (mockFs.exists as any).mockResolvedValue(false);
-      const registry = new SkillSystem(mockFs, SKILLS_DIR_DEFAULT, mockAudit);
+      const registry = new SkillSystem(io, SKILLS_DIR_DEFAULT, audit);
       await registry.loadAll();
       expect(registry.listMeta()).toHaveLength(0);
-      expect(mockAudit.write).toHaveBeenCalledTimes(1);
-      expect(mockAudit.write).toHaveBeenCalledWith('skill_dir_not_found', 'dir=skills');
-    });
-
-    it('skillsDir 存在但空 → 发 skill_registry_loaded count=0', async () => {
-      (mockFs.exists as any).mockResolvedValue(true);
-      (mockFs.list as any).mockResolvedValue([]);
-      const registry = new SkillSystem(mockFs, SKILLS_DIR_DEFAULT, mockAudit);
-      await registry.loadAll();
-      expect(registry.listMeta()).toHaveLength(0);
-      expect(mockAudit.write).toHaveBeenCalledTimes(1);
-      const call = (mockAudit.write as any).mock.calls[0];
-      expect(call[0]).toBe('skill_registry_loaded');
-      expect(call[1]).toBe('skills_dir=skills');
-      expect(call[2]).toBe('count=0');
-    });
-
-    it('2 skill 正常加载 → 发 skill_registry_loaded count=2', async () => {
-      (mockFs.exists as any).mockImplementation((p: string) =>
-        Promise.resolve(p === 'skills' || p === 'skills/skill-a/SKILL.md' || p === 'skills/skill-b/SKILL.md'),
-      );
-      (mockFs.list as any).mockResolvedValue([
-        { name: 'skill-a', isDirectory: true },
-        { name: 'skill-b', isDirectory: true },
+      const records = await readAudit(io);
+      expect(records.map(record => [record.type, ...record.cols])).toEqual([
+        ['skill_dir_not_found', 'dir=skills'],
       ]);
-      (mockFs.read as any).mockImplementation((p: string) => {
-        if (p === 'skills/skill-a/SKILL.md') return Promise.resolve(makeSkillMd({ name: 'alpha', description: 'Alpha desc', version: '1.0.0' }));
-        if (p === 'skills/skill-b/SKILL.md') return Promise.resolve(makeSkillMd({ name: 'beta', description: 'Beta desc', version: '2.0.0' }));
-        return Promise.reject(new Error('not found'));
-      });
-      const registry = new SkillSystem(mockFs, SKILLS_DIR_DEFAULT, mockAudit);
+    });
+
+    // @verifies SkillSystem-LOAD-SNAPSHOT
+    it('skillsDir 存在但空 → 发 skill_registry_loaded count=0', async () => {
+      io.ensureDirSync('skills');
+      const registry = new SkillSystem(io, SKILLS_DIR_DEFAULT, audit);
+      await registry.loadAll();
+      expect(registry.listMeta()).toHaveLength(0);
+      const loaded = (await readAudit(io)).find(record => record.type === 'skill_registry_loaded');
+      expect(loaded?.cols).toEqual(['skills_dir=skills', 'count=0']);
+    });
+
+    // @verifies SkillSystem-LOAD-SNAPSHOT
+    it('2 skill 正常加载 → 发 skill_registry_loaded count=2', async () => {
+      await writeSkill('skills/skill-a', { name: 'alpha', description: 'Alpha desc', version: '1.0.0' });
+      await writeSkill('skills/skill-b', { name: 'beta', description: 'Beta desc', version: '2.0.0' });
+      const registry = new SkillSystem(io, SKILLS_DIR_DEFAULT, audit);
       await registry.loadAll();
       expect(registry.listMeta()).toHaveLength(2);
-      const types = (mockAudit.write as any).mock.calls.map((c: any[]) => c[0]);
-      expect(types).toContain('skill_registry_loaded');
-      const loadedCall = (mockAudit.write as any).mock.calls.find((c: any[]) => c[0] === 'skill_registry_loaded');
-      expect(loadedCall[2]).toBe('count=2');
+      const records = await readAudit(io);
+      const loaded = records.find(record => record.type === 'skill_registry_loaded');
+      expect(loaded?.cols[1]).toBe('count=2');
     });
 
+    // @verifies SkillSystem-LOAD-SNAPSHOT
     it('单技能 register 失败 → skill_load_failed + continue', async () => {
-      (mockFs.exists as any).mockImplementation((p: string) =>
-        Promise.resolve(p === 'skills' || p === 'skills/skill-a/SKILL.md' || p === 'skills/skill-b/SKILL.md'),
-      );
-      (mockFs.list as any).mockResolvedValue([
-        { name: 'skill-a', isDirectory: true },
-        { name: 'skill-b', isDirectory: true },
-      ]);
-      (mockFs.read as any).mockImplementation((p: string) => {
-        if (p === 'skills/skill-a/SKILL.md') return Promise.resolve(makeSkillMd({ name: 'alpha', description: 'A', version: '1.0' }));
-        // phase 1084: 单个 skill 校验/解析失败（namespace 非法）→ LOAD_FAILED + continue
-        if (p === 'skills/skill-b/SKILL.md') return Promise.resolve(makeSkillMd({ name: 'Bad_Name', description: 'B', version: '1.0' }));
-        return Promise.reject(new Error('not found'));
-      });
-      const registry = new SkillSystem(mockFs, SKILLS_DIR_DEFAULT, mockAudit);
+      await writeSkill('skills/skill-a', { name: 'alpha', description: 'A', version: '1.0.0' });
+      await writeSkill('skills/skill-b', { name: 'Bad_Name', description: 'B', version: '1.0.0' });
+      const registry = new SkillSystem(io, SKILLS_DIR_DEFAULT, audit);
       await registry.loadAll();
       expect(registry.listMeta()).toHaveLength(1);
       expect(registry.getMeta('alpha')).toBeTruthy();
 
-      const types = (mockAudit.write as any).mock.calls.map((c: any[]) => c[0]);
-      expect(types).toContain('skill_load_failed');
-      expect(types).toContain('skill_registry_loaded');
-
-      const loadFailedCall = (mockAudit.write as any).mock.calls.find((c: any[]) => c[0] === 'skill_load_failed');
-      expect(loadFailedCall[1]).toMatch(/^skill_dir=skills\/skill-b/);
-      expect(loadFailedCall[2]).toBe('skills_dir=skills');
-      expect(loadFailedCall[3]).toMatch(/^error=/);
+      const records = await readAudit(io);
+      const failed = records.find(record => record.type === 'skill_load_failed');
+      expect(failed?.cols[0]).toMatch(/^skill_dir=skills\/skill-b/);
+      expect(failed?.cols[1]).toBe('skills_dir=skills');
+      expect(failed?.cols[2]).toMatch(/^error=/);
+      expect(records.some(record => record.type === 'skill_registry_loaded')).toBe(true);
     });
   });
 
   describe('register', () => {
     it('正常 → 返回 SkillMeta + 入 metaMap', async () => {
-      (mockFs.read as any).mockResolvedValue(makeSkillMd({ name: 'gamma', description: 'Gamma desc', version: '3.0.0' }));
-      const registry = new SkillSystem(mockFs, SKILLS_DIR_DEFAULT, mockAudit);
+      await writeSkill('skills/gamma', { name: 'gamma', description: 'Gamma desc', version: '3.0.0' });
+      const registry = new SkillSystem(io, SKILLS_DIR_DEFAULT, audit);
       const meta = await registry.register('skills/gamma');
       expect(meta.name).toBe('gamma');
       expect(meta.description).toBe('Gamma desc');
       expect(meta.version).toBe('3.0.0');
       expect(meta.skillDir).toBe('skills/gamma');
+      await registry.ensureLoaded();
       expect(registry.getMeta('gamma')).toEqual(meta);
     });
 
+    // @verifies SkillSystem-RESCAN-ISOLATION
     it('duplicate 同名 → skill_duplicate_rejected + throw SkillDuplicateError', async () => {
-      (mockFs.read as any).mockResolvedValue(makeSkillMd({ name: 'delta', description: 'D', version: '1.0' }));
-      const registry = new SkillSystem(mockFs, SKILLS_DIR_DEFAULT, mockAudit);
-      const first = await registry.register('skills/delta');
+      const content = makeSkillMd({ name: 'delta', description: 'D', version: '1.0.0' });
+      await io.writeAtomic('skills/delta/SKILL.md', content);
+      await io.writeAtomic('skills/delta-dup/SKILL.md', content);
+      const registry = new SkillSystem(io, SKILLS_DIR_DEFAULT, audit);
+      await registry.register('skills/delta');
       await expect(registry.register('skills/delta-dup')).rejects.toThrow(SkillDuplicateError);
 
-      const dupCall = (mockAudit.write as any).mock.calls.find((c: any[]) => c[0] === 'skill_duplicate_rejected');
-      expect(dupCall).toBeTruthy();
-      expect(dupCall[1]).toBe('name=delta');
-      expect(dupCall[2]).toBe('existing_skill_dir=skills/delta');
-      expect(dupCall[3]).toBe('attempted_skill_dir=skills/delta-dup');
-      expect(dupCall[4]).toBe('existing_name_source=frontmatter');
-      expect(dupCall[5]).toBe('attempted_name_source=frontmatter');
-      expect(dupCall[6]).toBe('existing_version=1.0');
-      expect(dupCall[7]).toBe('attempted_version=1.0');
-      expect(dupCall[8]).toBe('version_source=frontmatter');
-      expect(dupCall[9]).toBe('skills_dir=skills');
+      const duplicate = (await readAudit(io)).find(record => record.type === 'skill_duplicate_rejected');
+      expect(duplicate?.cols).toEqual([
+        'name=delta',
+        'existing_skill_dir=skills/delta',
+        'attempted_skill_dir=skills/delta-dup',
+        'existing_name_source=frontmatter',
+        'attempted_name_source=frontmatter',
+        'existing_version=1.0.0',
+        'attempted_version=1.0.0',
+        'version_source=frontmatter',
+        'skills_dir=skills',
+      ]);
     });
 
     it('frontmatter 缺字段 → 用默认值 fallback', async () => {
-      (mockFs.read as any).mockResolvedValue('---\n\n---\n');
-      const registry = new SkillSystem(mockFs, SKILLS_DIR_DEFAULT, mockAudit);
+      await io.writeAtomic('skills/epsilon/SKILL.md', '---\n\n---\n');
+      const registry = new SkillSystem(io, SKILLS_DIR_DEFAULT, audit);
       const meta = await registry.register('skills/epsilon');
       expect(meta.name).toBe('epsilon');
       expect(meta.description).toBe('');
       expect(meta.version).toBe('0.0.0');
-      expect((mockAudit.write as any).mock.calls.find((c: any[]) => c[0] === 'skill_version_invalid')).toBeUndefined();
+      const records = await readAudit(io);
+      expect(records.find(record => record.type === 'skill_version_invalid')).toBeUndefined();
     });
   });
 
   describe('loadFull', () => {
+    // @verifies SkillSystem-ON-DEMAND-READ
     it('已注册 → 返回 SKILL.md 完整内容', async () => {
-      const fullContent = makeSkillMd({ name: 'eta', description: 'E', version: '1.0' });
-      (mockFs.read as any).mockResolvedValue(fullContent);
-      const registry = new SkillSystem(mockFs, SKILLS_DIR_DEFAULT, mockAudit);
+      const fullContent = makeSkillMd({ name: 'eta', description: 'E', version: '1.0.0' });
+      await io.writeAtomic('skills/eta/SKILL.md', fullContent);
+      const registry = new SkillSystem(io, SKILLS_DIR_DEFAULT, audit);
       await registry.register('skills/eta');
-      // phase 1070: loadFull 内部 _ensureLoaded 会触发 loadAll 原子重扫；
-      // 这里只测 loadFull 对已注册 skill 的读取行为，故标记 loaded 避免重扫。
-      (registry as any)._loaded = true;
-      const result = await registry.loadFull('eta');
-      expect(result).toBe(fullContent);
+      expect(await registry.loadFull('eta')).toBe(fullContent);
+    });
+
+    // @verifies SkillSystem-ON-DEMAND-READ
+    it('磁盘编辑后重读最新正文，元信息、摘要与身份查询保持一致', async () => {
+      await writeSkill('skills/eta', { name: 'eta', description: 'E', version: '1.0.0' }, '# before');
+      const registry = new SkillSystem(io, SKILLS_DIR_DEFAULT, audit);
+      await registry.register('skills/eta');
+      const edited = makeSkillMd({ name: 'eta', description: 'E', version: '1.0.0' }, '# after');
+      await io.writeAtomic('skills/eta/SKILL.md', edited);
+
+      expect(await registry.loadFull('eta')).toBe(edited);
+      expect(registry.getMeta('eta')).toEqual(expect.objectContaining({
+        name: 'eta', description: 'E', version: '1.0.0', skillDir: 'skills/eta',
+      }));
+      expect(registry.formatForContext()).toContain(skillLine('eta', 'E'));
+      expect(await registry.loadFull('eta')).toBe(edited);
     });
 
     it('未注册 → 抛 ToolError', async () => {
-      const registry = new SkillSystem(mockFs, SKILLS_DIR_DEFAULT, mockAudit);
+      const registry = new SkillSystem(io, SKILLS_DIR_DEFAULT, audit);
       await expect(registry.loadFull('nope')).rejects.toThrow(ToolError);
       await expect(registry.loadFull('nope')).rejects.toThrow('Skill "nope" not found');
     });
   });
 
   describe('formatForContext', () => {
-    it('空 → 固定提示文本', () => {
-      const registry = new SkillSystem(mockFs, SKILLS_DIR_DEFAULT, mockAudit);
+    // @verifies SkillSystem-ON-DEMAND-READ
+    it('空 → 固定提示文本', async () => {
+      const registry = new SkillSystem(io, SKILLS_DIR_DEFAULT, audit);
+      await registry.loadAll();
       expect(registry.formatForContext()).toBe(`${AVAILABLE_SKILLS_HEADING}\n${NO_SKILLS_LOADED}\n`);
     });
 
+    // @verifies SkillSystem-ON-DEMAND-READ
     it('非空 → 列所有 name: description', async () => {
-      (mockFs.read as any).mockImplementation((p: string) => {
-        if (p.includes('skill-x')) return Promise.resolve(makeSkillMd({ name: 'skill-x', description: 'desc-x', version: '1.0' }));
-        if (p.includes('skill-y')) return Promise.resolve(makeSkillMd({ name: 'skill-y', description: 'desc-y', version: '2.0' }));
-        return Promise.reject(new Error('not found'));
-      });
-      const registry = new SkillSystem(mockFs, SKILLS_DIR_DEFAULT, mockAudit);
+      await writeSkill('skills/skill-x', { name: 'skill-x', description: 'desc-x', version: '1.0.0' });
+      await writeSkill('skills/skill-y', { name: 'skill-y', description: 'desc-y', version: '2.0.0' });
+      const registry = new SkillSystem(io, SKILLS_DIR_DEFAULT, audit);
       await registry.register('skills/skill-x');
       await registry.register('skills/skill-y');
+      await registry.loadAll();
       const formatted = registry.formatForContext();
       expect(formatted).toContain(AVAILABLE_SKILLS_HEADING);
       expect(formatted).toContain(skillLine('skill-x', 'desc-x'));
