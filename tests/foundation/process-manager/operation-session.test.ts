@@ -82,6 +82,7 @@ afterEach(() => {
 });
 
 describe('phase 2280 E03: recoverable PM operation session', () => {
+  // @verifies ProcessManager-RESOURCE-IDENTITY
   it('binds one stable incarnation and admits sequential requests with continuous sequences', () => {
     const first = workspace('sequential');
     const requestOne = heldOrThrow(acquire(first, 'req-1', ACTOR_A));
@@ -113,6 +114,7 @@ describe('phase 2280 E03: recoverable PM operation session', () => {
     expect(other.authority.resourceId).not.toBe(requestOne.authority.resourceId);
   });
 
+  // @verifies ProcessManager-SESSION-RECOVERY
   it('resumes the unfinished request and keeps a different request locked', () => {
     const ws = workspace('resume');
     const first = heldOrThrow(acquire(ws, 'req-1', ACTOR_A));
@@ -136,6 +138,7 @@ describe('phase 2280 E03: recoverable PM operation session', () => {
     expect(heldOrThrow(acquire(ws, 'req-2', ACTOR_B)).authority.seq).toBe(2);
   });
 
+  // @verifies ProcessManager-SESSION-RECOVERY
   it('keeps the next request locked when the completion cannot be published', () => {
     const ws = workspace('completion-link');
     const first = heldOrThrow(acquire(ws, 'req-1', ACTOR_A));
@@ -176,6 +179,7 @@ describe('phase 2280 E03: recoverable PM operation session', () => {
     expect(heldOrThrow(acquire(ws, 'req-2', ACTOR_B)).authority.seq).toBe(2);
   });
 
+  // @verifies ProcessManager-SESSION-RECOVERY
   it('blocks a visible completion whose durability is unknown until a later sync confirms it', () => {
     const ws = workspace('completion-sync');
     const first = heldOrThrow(acquire(ws, 'req-1', ACTOR_A));
@@ -215,6 +219,7 @@ describe('phase 2280 E03: recoverable PM operation session', () => {
     expect(ws.fs.readSync(completionPath)).toBe(visibleBytes);
   });
 
+  // @verifies ProcessManager-OPERATION-CLAIM
   it('does not take over a live or unknown holder and preserves the original claim', () => {
     const ws = workspace('no-takeover');
     const first = heldOrThrow(acquire(ws, 'req-1', ACTOR_A));
@@ -238,6 +243,7 @@ describe('phase 2280 E03: recoverable PM operation session', () => {
     })).toMatchObject({ kind: 'held' });
   });
 
+  // @verifies ProcessManager-OPERATION-CLAIM
   it('takes over only with gone evidence and rejects the stale holder afterwards', () => {
     const ws = workspace('takeover');
     const first = heldOrThrow(acquire(ws, 'req-1', ACTOR_A));
@@ -264,6 +270,7 @@ describe('phase 2280 E03: recoverable PM operation session', () => {
     expect(heldOrThrow(acquire(ws, 'req-2', ACTOR_C)).authority.seq).toBe(2);
   });
 
+  // @verifies ProcessManager-RESOURCE-IDENTITY
   it('blocks a copied resource root before reusing its records', () => {
     const ws = workspace('copied');
     const first = heldOrThrow(acquire(ws, 'req-1', ACTOR_A));
@@ -290,6 +297,7 @@ describe('phase 2280 E03: recoverable PM operation session', () => {
     expect(fs.readFileSync(getResourceStatePath(copiedDir), 'utf8')).toBe(resourceBytes);
   });
 
+  // @verifies ProcessManager-RESOURCE-IDENTITY
   it('requires gone evidence before initializing over legacy process facts', () => {
     const ws = workspace('legacy');
     const statusDir = path.join(ws.daemonDir, 'status', 'process');
@@ -317,6 +325,7 @@ describe('phase 2280 E03: recoverable PM operation session', () => {
     expect(fs.readFileSync(legacyPath, 'utf8')).toBe('{"legacy":true}');
   });
 
+  // @verifies ProcessManager-RESOURCE-IDENTITY
   it('blocks an unsupported resource schema without overwriting the file', () => {
     const ws = workspace('schema');
     const resourcePath = getResourceStatePath(ws.daemonDir);
@@ -339,6 +348,7 @@ describe('phase 2280 E03: recoverable PM operation session', () => {
     expect(ws.fs.readSync(resourcePath)).toBe(unknown);
   });
 
+  // @verifies ProcessManager-SESSION-RECOVERY
   it('blocks a claim sequence gap without overwriting the visible claims', () => {
     const ws = workspace('claim-gap');
     const opsDir = getOperationsDir(ws.daemonDir);
@@ -370,6 +380,7 @@ describe('phase 2280 E03: recoverable PM operation session', () => {
     expect(readOperationRecord(ws.fs, getOperationClaimPath(opsDir, 3)).kind).toBe('ok');
   });
 
+  // @verifies ProcessManager-PORT-BOUNDARY
   it('keeps private session types out of the PM barrel', () => {
     expect('acquireOperationSession' in pmBarrel).toBe(false);
     expect('verifyOperationSession' in pmBarrel).toBe(false);

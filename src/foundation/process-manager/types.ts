@@ -24,6 +24,7 @@ import type {
  * 同型 brand: ChestnutRoot (foundation/claw-identity/instance-paths.ts) / ClawId (identity/) / StepNumber.
  */
 declare const DaemonDirBrand: unique symbol;
+// @verifies ProcessManager-DIR-BRAND-TYPE
 export type DaemonDir = string & { readonly [DaemonDirBrand]: true };
 
 /** Brand factory（PM 内部/daemon-dir-location adapter 使用；跨模块 caller 走 barrel adapter） */
@@ -40,6 +41,7 @@ export function makeDaemonDir(s: string): DaemonDir {
  * - spawn_in_progress:  spawning generation 已被另一 spawn 持有（precheck）
  * - commit_lost:        candidate → spawning move 输给 foreign generation
  */
+// @verifies ProcessManager-OUTCOME-TYPES
 export type ProcessSpawnConflictReason =
   | 'active_owner'
   | 'spawn_in_progress'
@@ -107,6 +109,7 @@ export class ProcessGenerationStateError extends Error {
  * - already_ready: precheck 时 active generation 已 ready 且进程存活
  * - joined:        合法 conflict 后等待 foreign winner 至 ready（绑定 exact generation）
  */
+// @verifies ProcessManager-OUTCOME-TYPES
 export type EnsureRunningOutcome =
   | { kind: 'spawned'; pid: number }
   | { kind: 'already_ready'; pid: number }
@@ -127,6 +130,7 @@ export type EnsureRunningOutcome =
  * - not_running:     无目标 generation（幂等终局，非失败）
  * - failed:          失败携带 stage（内部阶段不丢失）与原始错误 evidence
  */
+// @verifies ProcessManager-OUTCOME-TYPES
 export type StopProcessOutcome =
   | {
       kind: 'stopped';
@@ -245,6 +249,7 @@ export class ProcessOwnedActionError extends Error {
  * - read_failure:      文件读取失败（非 ENOENT）（file + 原始 error）
  * - probe_unavailable: liveness probe 抛错（原始 error）
  */
+// @verifies ProcessManager-READINESS-TYPE
 export type ReadinessResult =
   | { kind: 'ready'; generationId: string; pid: number; evidence: ProcessEvidence }
   | { kind: 'not_ready'; reason: ReadinessNotReadyReason; evidence?: ProcessEvidence }
@@ -271,6 +276,7 @@ export type ReadinessNotReadyReason =
  *                      或 pid 事实与 active generation 身份不匹配）
  * - probe_unavailable: probe 抛非 ESRCH 异常（EPERM/未知错误），error 保留原始 identity
  */
+// @verifies ProcessManager-OUTCOME-TYPES
 export type LivenessResult =
   | { kind: 'alive'; generationId?: string; pid: number; startTime?: string; processRef?: ProcessRef; evidence: ProcessEvidence }
   | {
@@ -299,6 +305,7 @@ export type LivenessResult =
  * - winner_vanished: winner generation 从所有 slot 消失且未进 retired（异常终局）
  * - join_timeout:    与 spawn 共用的 BOOT_DEADLINE_MS 到期 winner 仍未 ready
  */
+// @verifies ProcessManager-OUTCOME-TYPES
 export type ProcessWinnerConvergenceReason =
   | 'winner_died'
   | 'winner_probe_unavailable'
@@ -382,6 +389,7 @@ export interface SpawnOptions {
  * phase 694: 撤 resolveDir callback、PM 不再持 chestnut 拓扑映射；
  * sub-ops 直 take daemonDir: DaemonDir per call。
  */
+// @verifies ProcessManager-AUDIT-SINK-TYPE
 export interface ProcessManagerContext {
   fs: FileSystem;
   audit: ProcessManagerAuditSink;

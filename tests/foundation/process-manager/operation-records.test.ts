@@ -126,6 +126,7 @@ afterEach(() => {
 });
 
 describe('PM operation record publication', () => {
+  // @verifies ProcessManager-OPERATION-HISTORY
   it('publishes requests durably and rejects invalid or out-of-order facts before visibility', () => {
     const { fs: fileSystem, root, opsDir } = workspace();
     const request = requestRecord(root);
@@ -155,6 +156,7 @@ describe('PM operation record publication', () => {
     expect(fs.existsSync(getOperationStepPath(opsDir, REQUEST_ID, TARGET_A, ATTEMPT_ID, 2))).toBe(false);
   });
 
+  // @verifies ProcessManager-OPERATION-HISTORY
   it('treats identical bytes as idempotent and different bytes as a typed conflict', () => {
     const { fs: fileSystem, root, opsDir } = workspace();
     const finalPath = getOperationFinalPath(opsDir, REQUEST_ID);
@@ -171,6 +173,7 @@ describe('PM operation record publication', () => {
     expect(fileSystem.readSync(finalPath)).toBe(originalBytes);
   });
 
+  // @verifies ProcessManager-OPERATION-HISTORY
   it('reports a visible but non-durable publication when the directory sync fails', () => {
     class SyncFaultFs extends NodeFileSystem {
       override syncSync(_relativePath: string): void {
@@ -191,6 +194,7 @@ describe('PM operation record publication', () => {
     });
   });
 
+  // @verifies ProcessManager-OPERATION-HISTORY
   it('keeps per-target and per-step facts distinct when they share the same sink error', () => {
     const { fs: fileSystem, root, opsDir } = workspace();
     expect(publishRequestRecord(fileSystem, opsDir, requestRecord(root)).kind).toBe('durable');
@@ -231,6 +235,7 @@ describe('PM operation record publication', () => {
     expect(targetB?.attempts[0].steps).toHaveLength(0);
   });
 
+  // @verifies ProcessManager-OPERATION-HISTORY
   it('rebuilds a recovery summary with returned and unknown step facts plus the final fact', () => {
     const { fs: fileSystem, root, opsDir } = workspace();
     expect(publishRequestRecord(fileSystem, opsDir, requestRecord(root)).kind).toBe('durable');
@@ -268,6 +273,7 @@ describe('PM operation record publication', () => {
     expect(recovery.final?.summary).toBe('one target unknown');
   });
 
+  // @verifies ProcessManager-OPERATION-HISTORY
   it('surfaces malformed records instead of treating them as absent', () => {
     const { fs: fileSystem, root, opsDir } = workspace();
     expect(publishRequestRecord(fileSystem, opsDir, requestRecord(root)).kind).toBe('durable');
@@ -281,6 +287,7 @@ describe('PM operation record publication', () => {
     expect(recovery.record).toBe(targetPath);
   });
 
+  // @verifies ProcessManager-OPERATION-HISTORY
   it('rejects a target or step bound to another resource incarnation', () => {
     const { fs: fileSystem, root, opsDir } = workspace();
     expect(publishRequestRecord(fileSystem, opsDir, requestRecord(root)).kind).toBe('durable');
@@ -305,6 +312,7 @@ describe('PM operation record publication', () => {
     expect(stepRecovery).toMatchObject({ kind: 'malformed', record: stepPath });
   });
 
+  // @verifies ProcessManager-OPERATION-HISTORY
   it('blocks a step sequence gap during recovery and keeps the surviving records', () => {
     const { fs: fileSystem, root, opsDir } = workspace();
     expect(publishRequestRecord(fileSystem, opsDir, requestRecord(root)).kind).toBe('durable');
@@ -336,6 +344,7 @@ describe('PM operation record publication', () => {
     expect(readOperationRecord(fileSystem, thirdPath).kind).toBe('ok');
   });
 
+  // @verifies ProcessManager-OPERATION-HISTORY
   it('classifies an unexpected step directory entry as malformed', () => {
     const { fs: fileSystem, root, opsDir } = workspace();
     expect(publishRequestRecord(fileSystem, opsDir, requestRecord(root)).kind).toBe('durable');
@@ -350,6 +359,7 @@ describe('PM operation record publication', () => {
     expect(fileSystem.readSync(strayPath)).toBe('stray');
   });
 
+  // @verifies ProcessManager-OPERATION-HISTORY
   it('rejects an unsupported record version without overwriting it', () => {
     const { fs: fileSystem, root, opsDir } = workspace();
     const requestPath = getOperationRequestPath(opsDir, REQUEST_ID);

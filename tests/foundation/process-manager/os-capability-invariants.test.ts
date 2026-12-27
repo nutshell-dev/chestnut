@@ -14,12 +14,14 @@ function productionSources(): Array<{ file: string; source: string }> {
 }
 
 describe('ProcessManager OS capability ownership (Phase 2141)', () => {
+  // @verifies ProcessManager-OS-BOUNDARY
   it('does not call native process signalling or host query commands', () => {
     const offenders = productionSources().filter(({ source }) =>
       /process\.kill\(|\bspawnSync\(|\bexecFileSync\(|from ['"](?:node:)?child_process['"]/.test(source));
     expect(offenders.map(({ file }) => file)).toEqual([]);
   });
 
+  // @verifies ProcessManager-OS-BOUNDARY
   it('keeps boolean probes and raw signal adapters at the L1 compatibility boundary', () => {
     const offenders = productionSources().filter(({ file, source }) =>
       file !== 'process-facts.ts' && file !== 'types.ts' && file !== 'manager.ts'
@@ -31,6 +33,7 @@ describe('ProcessManager OS capability ownership (Phase 2141)', () => {
     expect(remaining.map(({ file }) => file)).toEqual([]);
   });
 
+  // @verifies ProcessManager-OS-BOUNDARY
   it('does not decode ps command text in ProcessManager', () => {
     const offenders = productionSources().filter(({ source }) =>
       /commandContainsDaemonDirToken|\.command\.split\(/.test(source));

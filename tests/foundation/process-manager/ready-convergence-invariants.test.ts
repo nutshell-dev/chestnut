@@ -25,6 +25,7 @@ describe('ready convergence wait primitive (phase 1282 Step C)', () => {
     vi.useRealTimers();
   });
 
+  // @verifies ProcessManager-READY-CONVERGENCE
   it('ready observation returns the caller value', async () => {
     const value = await awaitReadyConvergence(
       () => ({ kind: 'ready', value: 42 }),
@@ -33,6 +34,7 @@ describe('ready convergence wait primitive (phase 1282 Step C)', () => {
     expect(value).toBe(42);
   });
 
+  // @verifies ProcessManager-READY-CONVERGENCE
   it('failed observation propagates the caller error as-is', async () => {
     const callerError = new Error('caller terminal');
     const err = await awaitReadyConvergence(
@@ -42,6 +44,7 @@ describe('ready convergence wait primitive (phase 1282 Step C)', () => {
     expect(err).toBe(callerError);
   });
 
+  // @verifies ProcessManager-READY-CONVERGENCE
   it('observer exception propagates without wrapping', async () => {
     const boom = new Error('observer boom');
     const err = await awaitReadyConvergence(
@@ -51,6 +54,7 @@ describe('ready convergence wait primitive (phase 1282 Step C)', () => {
     expect(err).toBe(boom);
   });
 
+  // @verifies ProcessManager-READY-CONVERGENCE
   it('pending is terminated by the shared BOOT_DEADLINE_MS via the caller timeout factory', async () => {
     vi.useFakeTimers();
     const timeoutError = new Error('caller timeout context');
@@ -73,6 +77,7 @@ describe('ready convergence wait primitive (phase 1282 Step C)', () => {
     expect(observations).toBeGreaterThan(1); // 确实经过多轮 poll 而非立即失败
   });
 
+  // @verifies ProcessManager-READY-CONVERGENCE
   it('pending then ready converges without timeout', async () => {
     vi.useFakeTimers();
     let observations = 0;

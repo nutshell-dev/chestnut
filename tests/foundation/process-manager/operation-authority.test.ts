@@ -57,6 +57,7 @@ afterEach(() => {
 });
 
 describe('PM lifecycle operation authority', () => {
+  // @verifies ProcessManager-OPERATION-CLAIM
   it('never overwrites a claim held by another actor for the same sequence', () => {
     const { fs: fileSystem, opsDir } = workspace();
     const first = claim(fileSystem, opsDir, ACTOR_A, 1);
@@ -81,6 +82,7 @@ describe('PM lifecycle operation authority', () => {
     })).toMatchObject({ kind: 'foreign' });
   });
 
+  // @verifies ProcessManager-SESSION-RECOVERY
   it('unlocks the next sequence only after the previous completion is durable and cited', () => {
     const { fs: fileSystem, opsDir } = workspace();
     const first = claim(fileSystem, opsDir, ACTOR_A, 1);
@@ -107,6 +109,7 @@ describe('PM lifecycle operation authority', () => {
     expect(claim(fileSystem, opsDir, ACTOR_C, 3)).toMatchObject({ kind: 'blocked', stage: 'prepare' });
   });
 
+  // @verifies ProcessManager-OPERATION-CLAIM
   it('moves authority to a new epoch only on gone evidence and rejects the stale holder', () => {
     const { fs: fileSystem, opsDir } = workspace();
     const first = claim(fileSystem, opsDir, ACTOR_A, 1);
@@ -143,6 +146,7 @@ describe('PM lifecycle operation authority', () => {
     }).kind).toBe('completed');
   });
 
+  // @verifies ProcessManager-OPERATION-CLAIM
   it('admits only a single winner per recovery epoch', () => {
     const { fs: fileSystem, opsDir } = workspace();
     expect(claim(fileSystem, opsDir, ACTOR_A, 1).kind).toBe('claimed');
@@ -181,6 +185,7 @@ describe('PM lifecycle operation authority', () => {
     }).kind).toBe('held');
   });
 
+  // @verifies ProcessManager-OPERATION-CLAIM
   it('cannot express a takeover from alive or unknown observations', () => {
     const { fs: fileSystem, opsDir } = workspace();
     expect(claim(fileSystem, opsDir, ACTOR_A, 1).kind).toBe('claimed');
@@ -202,6 +207,7 @@ describe('PM lifecycle operation authority', () => {
     })).toMatchObject({ kind: 'blocked', stage: 'prepare' });
   });
 
+  // @verifies ProcessManager-OPERATION-CLAIM
   it('keeps unknown claim state explicit instead of guessing a fresh authority', () => {
     const { fs: fileSystem, opsDir } = workspace();
     const claimPath = getOperationClaimPath(opsDir, 1);
@@ -222,6 +228,7 @@ describe('PM lifecycle operation authority', () => {
     expect(fs.readFileSync(claimPath, 'utf8')).toBe('{broken');
   });
 
+  // @verifies ProcessManager-SESSION-RECOVERY
   it('reuses a durable completion instead of republishing it with a new timestamp', () => {
     const { fs: fileSystem, opsDir } = workspace();
     const first = claim(fileSystem, opsDir, ACTOR_A, 1);
@@ -252,6 +259,7 @@ describe('PM lifecycle operation authority', () => {
     expect(fileSystem.readSync(completionPath)).toBe(originalBytes);
   });
 
+  // @verifies ProcessManager-SESSION-RECOVERY
   it('reports a visible completion with unknown durability and completes only after confirmation', () => {
     const { fs: fileSystem, opsDir, root } = workspace();
     const first = claim(fileSystem, opsDir, ACTOR_A, 1);
@@ -287,6 +295,7 @@ describe('PM lifecycle operation authority', () => {
     expect(fileSystem.readSync(completionPath)).toBe(visibleBytes);
   });
 
+  // @verifies ProcessManager-SESSION-RECOVERY
   it('blocks claim reuse until the existing claim directory sync is confirmed', () => {
     const { fs: fileSystem, opsDir, root } = workspace();
     const first = claim(fileSystem, opsDir, ACTOR_A, 1);

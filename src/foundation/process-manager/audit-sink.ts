@@ -13,6 +13,7 @@
  * Audit owner 的 writer。越界使用（如 preview）在编译期暴露。
  */
 
+// @verifies ProcessManager-AUDIT-SINK-TYPE
 export interface ProcessManagerAuditSink {
   write(event: string, ...details: (string | number)[]): void;
   message(s: string): string;
