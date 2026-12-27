@@ -19,6 +19,7 @@ type WorkspacePathContext = Pick<ExecContext, 'clawDir' | 'workspaceDir'>;
  * NOTE phase 1390: read/write/ls/edit/multi_edit 5 file tool 不再传 cwdArg、转而 path 内直接含相对路径段（path resolve 已规约 `..`）。
  * cwdArg 仅 search.ts 仍用（递归扫描根独立语义）。
  */
+// @verifies FileTool-WORKSPACE-ROOT-TYPE
 export function resolveWorkspacePath(
   ctx: WorkspacePathContext,
   relPath: string,

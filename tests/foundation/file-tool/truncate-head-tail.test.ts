@@ -47,6 +47,7 @@ function expectByteConservation(input: string, preview: string) {
 }
 
 describe('truncateHeadTail UTF-8 preview', () => {
+  // @verifies FileTool-TRUNCATE-PREVIEW
   it.each([
     ['empty', ''],
     ['short ASCII', 'short output'],
@@ -59,6 +60,7 @@ describe('truncateHeadTail UTF-8 preview', () => {
     );
   });
 
+  // @verifies FileTool-TRUNCATE-PREVIEW
   it('ASCII：按实际头尾字节计算省略量，无路径时不附加 read 提示', () => {
     const input = 'a'.repeat(2001);
     const parsed = expectByteConservation(input, truncateHeadTail(input));
@@ -69,6 +71,7 @@ describe('truncateHeadTail UTF-8 preview', () => {
     expect(parsed.hint).toBe('');
   });
 
+  // @verifies FileTool-TRUNCATE-PREVIEW
   it('多字节：两侧 emoji 跨预算时保留完整码点并按实际量守恒', () => {
     const input = `${'a'.repeat(599)}😀${'中'.repeat(1000)}😀${'z'.repeat(1399)}`;
     const parsed = expectByteConservation(input, truncateHeadTail(input));
@@ -78,6 +81,7 @@ describe('truncateHeadTail UTF-8 preview', () => {
     expect(parsed.omitted).toBe(3008);
   });
 
+  // @verifies FileTool-TRUNCATE-PREVIEW
   it('恰 2000 字节但码点跨独立头尾预算时只报告真实未拼接部分', () => {
     const input = `${'a'.repeat(599)}😀${'z'.repeat(1397)}`;
     expect(Buffer.byteLength(input, 'utf8')).toBe(2000);
@@ -88,6 +92,7 @@ describe('truncateHeadTail UTF-8 preview', () => {
     expect(parsed.omitted).toBe(4);
   });
 
+  // @verifies FileTool-TRUNCATE-PREVIEW
   it('带路径：Full output 使用原输入 UTF-8 总字节且保留既有路径格式', () => {
     const input = `${'a'.repeat(599)}😀${'中'.repeat(1000)}😀${'z'.repeat(1399)}`;
     const parsed = expectByteConservation(
@@ -100,6 +105,7 @@ describe('truncateHeadTail UTF-8 preview', () => {
     );
   });
 
+  // @verifies FileTool-TRUNCATE-FOOTER
   it.each([
     ['双引号', '../tasks/sync/read/"full".md'],
     ['反斜杠', '..\\tasks\\sync\\read\\full.md'],
@@ -112,6 +118,7 @@ describe('truncateHeadTail UTF-8 preview', () => {
     expect(parseReadHint(parsed.hint)).toBe(relPath);
   });
 
+  // @verifies FileTool-TRUNCATE-FOOTER
   it('新总预算入口保留完整长路径与 durability footer，多字节 head/tail 仍守恒', () => {
     const input = `${'a'.repeat(599)}😀${'中'.repeat(40000)}😀${'z'.repeat(1399)}`;
     const workspace = path.join(path.sep, 'tmp', 'workspace');
@@ -133,6 +140,7 @@ describe('truncateHeadTail UTF-8 preview', () => {
     expectByteConservation(input, preview!);
   });
 
+  // @verifies FileTool-TRUNCATE-FOOTER
   it('真实 path.relative 产生的超长 footer 无法入 cap 时返回 null，不伪造截断路径', () => {
     const workspace = path.join(path.sep, 'tmp', 'workspace');
     const artifact = path.join(

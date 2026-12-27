@@ -78,6 +78,7 @@ describe('file-tool signal observance', () => {
 });
 
 describe('abort-reason-formatting', () => {
+  // @verifies FileTool-ABORT-REASON-CIRCULAR
   it('circular abort reason falls back to String and still throws AbortError', () => {
     const controller = new AbortController();
     const reason: Record<string, unknown> = {};

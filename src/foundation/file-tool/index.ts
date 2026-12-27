@@ -18,5 +18,7 @@ export { truncateHeadTail } from './truncate-head-tail.js';
 export { readTool } from './read.js';
 export { searchTool } from './search.js';
 export { lsTool } from './ls.js';
+// @verifies FileTool-PUBLIC-PATHS
 export { TASKS_SYNC_WRITE_DIR, TASKS_SYNC_SEARCH_DIR } from './constants.js';
+// @verifies FileTool-FACTORY-TYPE
 export { createFileTools } from './create-file-tools.js';

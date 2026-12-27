@@ -36,6 +36,7 @@ describe('Phase 1229 Step A: read-state commit authority ratchet', () => {
     }, () => cleanupTempDir(dir));
   });
 
+  // @verifies FileTool-NO-INTERNAL-QUEUE
   it('FileTool source contains no fire-and-forget persist or per-ctx Promise-chain', () => {
     const roots = [path.join(srcRoot, 'foundation', 'file-tool')];
     const patterns = [
@@ -51,6 +52,7 @@ describe('Phase 1229 Step A: read-state commit authority ratchet', () => {
     expect(offenders.filter(line => fileOf(line) !== selfFile)).toEqual([]);
   });
 
+  // @verifies FileTool-NO-INTERNAL-QUEUE
   it('file-state-manager.ts no longer imports or calls persistReadFileState', () => {
     const file = path.join(srcRoot, 'foundation', 'file-tool', 'file-state-manager.ts');
     const text = fs.readFileSync(file, 'utf8');

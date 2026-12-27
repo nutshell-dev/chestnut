@@ -35,6 +35,7 @@ describe('Phase 1227 Step A: FileTool edit authority ratchet', () => {
     }, () => cleanupTempDir(dir));
   });
 
+  // @verifies FileTool-NO-INTERNAL-QUEUE
   it('FileTool source and tests contain no per-path edit queue primitives', () => {
     const roots = [
       path.join(srcRoot, 'foundation', 'file-tool'),
@@ -55,6 +56,7 @@ describe('Phase 1227 Step A: FileTool edit authority ratchet', () => {
     expect(offenders.filter(line => fileOf(line) !== selfFile)).toEqual([]);
   });
 
+  // @verifies FileTool-NO-INTERNAL-QUEUE
   it('edit-commit.ts no longer exports or contains an enqueue helper', () => {
     const file = path.join(srcRoot, 'foundation', 'file-tool', 'edit-commit.ts');
     const text = execSync(`cat "${file}"`, { encoding: 'utf8' });

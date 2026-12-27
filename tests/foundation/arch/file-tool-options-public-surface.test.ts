@@ -6,6 +6,7 @@ import { createFileTools } from '../../../src/foundation/file-tool/index.js';
 const read = (p: string) => fs.readFileSync(path.join(process.cwd(), p), 'utf8');
 
 describe('FileTool zero-input factory surface (phase 1506)', () => {
+  // @verifies FileTool-SIX-TOOLS
   it('keeps the six tool names and registration order', () => {
     expect(createFileTools().map(tool => tool.name)).toEqual([
       'read', 'write', 'search', 'ls', 'edit', 'multi_edit',

@@ -9,6 +9,7 @@ function mockCtx(opts: { clawDir: string; workspaceDir: string }) {
 }
 
 describe('resolveWorkspacePath', () => {
+  // @verifies FileTool-RESOLVE-PATH
   it('default base = workspaceDir', () => {
     const ctx = mockCtx({ clawDir: '/c', workspaceDir: '/c/clawspace' });
     expect(resolveWorkspacePath(ctx, 'foo.txt')).toBe('clawspace/foo.txt');
@@ -24,6 +25,7 @@ describe('resolveWorkspacePath', () => {
     expect(resolveWorkspacePath(ctx, 'x.md', '../memory')).toBe('memory/x.md');
   });
 
+  // @verifies FileTool-RESOLVE-PATH
   it('cwd: "subdir" stays in workspace (workspace-relative / phase 519)', () => {
     const ctx = mockCtx({ clawDir: '/c', workspaceDir: '/c/clawspace' });
     expect(resolveWorkspacePath(ctx, 'foo.txt', 'subdir')).toBe('clawspace/subdir/foo.txt');
@@ -39,6 +41,7 @@ describe('resolveWorkspacePath', () => {
     expect(resolveWorkspacePath(ctx, 'foo.txt', '/abs/path')).toBe('../abs/path/foo.txt');
   });
 
+  // @verifies FileTool-RESOLVE-PATH
   it('subagent default base = clawspace (phase 518)', () => {
     const ctx = mockCtx({
       clawDir: '/c',
