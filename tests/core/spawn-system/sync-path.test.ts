@@ -7,8 +7,6 @@ import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/ag
  * - async default behavior (undefined → async path)
  * - async=true explicit (same as default)
  * - async=false → sync path via runSpawnSync
- * - shadow defense: restricted spawn instance allowAsync=false + async=true → reject
- * - shadow defense: restricted spawn instance allowAsync=false + async=false → passes to sync path
  * - sync path audit events (SYNC_STARTED, SYNC_FINISHED)
  * - sync path failure audit (SYNC_FAILED)
  */
@@ -382,28 +380,7 @@ describe('spawn tool sync path (phase 766)', () => {
     });
   });
 
-  describe('shadow defense', () => {
-    it('rejects spawn with async=true when restricted instance has allowAsync=false', async () => {
-      const restrictedSpawnTool = createSpawnTool({ taskSystem, allowAsync: false });
-      const result = await restrictedSpawnTool.execute({ intent: 'test', async: true }, baseCtx);
-
-      expect(result.success).toBe(false);
-      expect(result.error).toBe('shadow_async_spawn_rejected');
-      expect(mockSchedule).not.toHaveBeenCalled();
-      expect(mockStartSubagent).not.toHaveBeenCalled();
-    });
-
-    it('allows spawn with async=false when restricted instance has allowAsync=false', async () => {
-      completeSync('shadow sync result');
-
-      const restrictedSpawnTool = createSpawnTool({ subagentRunner: { start: mockStartSubagent }, allowAsync: false });
-      const result = await restrictedSpawnTool.execute({ intent: 'test', async: false }, baseCtx);
-
-      expect(result.success).toBe(true);
-      expect(result.content).toBe('shadow sync result');
-      expect(mockStartSubagent).toHaveBeenCalledOnce();
-    });
-
+  describe('normal async path', () => {
     it('allows normal spawn (non-shadow) with async=true', async () => {
       mockSchedule.mockResolvedValue('task-zzz');
 

@@ -360,6 +360,7 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/utils/node-compile-cache.integration.test.ts',
   'tests/core/memory/task-completion-owner.test.ts',
   'tests/assembly/memory-completion-wiring.test.ts',
+  'tests/core/spawn-system/restricted-delegation.test.ts',
   'tests/core/memory/cancel-admission.integration.test.ts', // real SubAgent process-identity claim
   // Phase 2287 Step B: independent Node consumption of the complete cleanup snapshot.
   'tests/utils/external-global-setup.integration.test.ts',

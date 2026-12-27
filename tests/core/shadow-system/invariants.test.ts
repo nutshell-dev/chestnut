@@ -391,7 +391,6 @@ describe('shadow-di-restrictions', () => {
    *
    * Verifies:
    * - createShadowTool({ allowRecursion: false }) rejects recursive shadow calls
-   * - createSpawnTool({ allowAsync: false }) rejects async spawn
    * - Shadow registry clones preserve main registry tool definitions (name/description/schema)
    *   for shadow/spawn/summon/notify-claw/exec tools.
    */
@@ -436,15 +435,6 @@ describe('shadow-di-restrictions', () => {
 
       expect(result.success).toBe(false);
       expect(result.error).toBe('shadow_recursion_rejected');
-    });
-
-    it('createSpawnTool({ allowAsync: false }) rejects async spawn', async () => {
-      const restrictedSpawnTool = createSpawnTool({ allowAsync: false });
-
-      const result = await restrictedSpawnTool.execute({ intent: 'async task', async: true }, baseCtx);
-
-      expect(result.success).toBe(false);
-      expect(result.error).toBe('shadow_async_spawn_rejected');
     });
 
     it('shadow registry clones preserve main registry tool definitions', () => {
