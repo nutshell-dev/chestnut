@@ -49,8 +49,8 @@ describe('Builtin Tools (slow outliers)', () => {
   });
 
   describe('ls tool', () => {
+    // @verifies FileTool-LS-LISTING
     it('should show pagination indicator when more than 100 files', async () => {
-      // phase 223: parallelize 101 writes (was sequential ~900ms → batched ~50ms)
       await Promise.all(
         Array.from({ length: 101 }, (_, i) => mockFs.writeAtomic(`clawspace/file${i}.txt`, ''))
       );
@@ -58,9 +58,13 @@ describe('Builtin Tools (slow outliers)', () => {
       const result = await lsTool.execute({ path: '.' }, ctx);
 
       expect(result.success).toBe(true);
-      // Should show pagination indicator
-      expect(result.content).toContain('entries total');
-      expect(result.content).toContain('101');
+      const lines = result.content.split('\n');
+      const entryLines = lines.slice(0, -1);
+      const footerLine = lines[lines.length - 1];
+      expect(entryLines).toHaveLength(100);
+      expect(entryLines.every(line => /^\[FILE\] file\d+\.txt 0 bytes$/.test(line))).toBe(true);
+      expect(new Set(entryLines).size).toBe(100);
+      expect(footerLine).toBe('... 101 entries total');
     });
 
   });

@@ -606,6 +606,7 @@ describe('Builtin Tools', () => {
   });
 
   describe('ls tool', () => {
+    // @verifies FileTool-LS-LISTING
     it('should list directory contents', async () => {
       await mockFs.writeAtomic('clawspace/file1.txt', '');
       await mockFs.writeAtomic('clawspace/file2.txt', '');
@@ -614,11 +615,14 @@ describe('Builtin Tools', () => {
       const result = await lsTool.execute({ path: '.' }, ctx);
 
       expect(result.success).toBe(true);
-      expect(result.content).toContain('[FILE] file1.txt');
-      expect(result.content).toContain('[FILE] file2.txt');
-      expect(result.content).toContain('[DIR] subdir');
+      const lines = result.content.split('\n');
+      expect(lines).toHaveLength(3);
+      expect(lines).toContain('[FILE] file1.txt 0 bytes');
+      expect(lines).toContain('[FILE] file2.txt 0 bytes');
+      expect(lines).toContain('[DIR] subdir');
     });
 
+    // @verifies FileTool-LS-LISTING
     it('should handle empty directory', async () => {
       await mockFs.ensureDir('clawspace/empty');
 
@@ -628,6 +632,7 @@ describe('Builtin Tools', () => {
       expect(result.content).toBe('Directory is empty');
     });
 
+    // @verifies FileTool-LS-LISTING
     it('should default to current directory', async () => {
       await mockFs.writeAtomic('clawspace/current.txt', '');
 
@@ -638,6 +643,7 @@ describe('Builtin Tools', () => {
     });
 
     // Phase 258: base ls tool 仅同 claw、error 不含 cross-claw Tip
+    // @verifies FileTool-LS-LISTING
     it('should return structured error for non-existent path', async () => {
       const result = await lsTool.execute({ path: 'nonexistent/path/xyz' }, ctx);
 

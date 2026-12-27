@@ -93,6 +93,32 @@ describe('truncateHeadTail UTF-8 preview', () => {
   });
 
   // @verifies FileTool-TRUNCATE-PREVIEW
+  it('head 单侧跨 600 字节边界的 emoji 不拆码点且保留完整 1400 字节 tail', () => {
+    const input = `${'a'.repeat(599)}😀${'z'.repeat(1400)}`;
+    const preview = truncateHeadTail(input);
+    const parsed = expectByteConservation(input, preview);
+
+    expect(parsed.head).toBe('a'.repeat(599));
+    expect(parsed.tail).toBe('z'.repeat(1400));
+    expect(parsed.omitted).toBe(4);
+    expect(preview.startsWith(`${'a'.repeat(599)}\n[...truncated 4 bytes...]\n`)).toBe(true);
+    expect(preview.endsWith('z'.repeat(1400))).toBe(true);
+  });
+
+  // @verifies FileTool-TRUNCATE-PREVIEW
+  it('tail 单侧跨 1400 字节边界的 emoji 不拆码点且保留完整 600 字节 head', () => {
+    const input = `${'a'.repeat(600)}😀${'z'.repeat(1399)}`;
+    const preview = truncateHeadTail(input);
+    const parsed = expectByteConservation(input, preview);
+
+    expect(parsed.head).toBe('a'.repeat(600));
+    expect(parsed.tail).toBe('z'.repeat(1399));
+    expect(parsed.omitted).toBe(4);
+    expect(preview.startsWith(`${'a'.repeat(600)}\n[...truncated 4 bytes...]\n`)).toBe(true);
+    expect(preview.endsWith('z'.repeat(1399))).toBe(true);
+  });
+
+  // @verifies FileTool-TRUNCATE-PREVIEW
   it('带路径：Full output 使用原输入 UTF-8 总字节且保留既有路径格式', () => {
     const input = `${'a'.repeat(599)}😀${'中'.repeat(1000)}😀${'z'.repeat(1399)}`;
     const parsed = expectByteConservation(
