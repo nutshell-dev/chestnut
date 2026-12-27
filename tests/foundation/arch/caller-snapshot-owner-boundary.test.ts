@@ -12,10 +12,12 @@ describe('CallerSnapshot owner boundary (phase 1495)', () => {
     expect(read('src/foundation/tool-protocol/index.ts')).toMatch(/\bCallerSnapshot\b/);
   });
 
+  // @verifies Tools-PROTOCOL-BOUNDARY
   it('Tools types does not re-export CallerSnapshot', () => {
     expect(read('src/foundation/tools/types.ts')).not.toMatch(/^export type \{ CallerSnapshot \};$/m);
   });
 
+  // @verifies Tools-PROTOCOL-BOUNDARY
   it('Tools still consumes CallerSnapshot for its access-gate signature', () => {
     const types = read('src/foundation/tools/types.ts');
     expect(types).toMatch(/import type \{[^}]*CallerSnapshot[^}]*\} from '\.\.\/tool-protocol\/index\.js';/);

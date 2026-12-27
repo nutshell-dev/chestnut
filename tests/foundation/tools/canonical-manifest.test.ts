@@ -15,6 +15,7 @@ function tool(name: string, description = name): Tool {
 }
 
 describe('canonical tool manifest', () => {
+  // @verifies Tools-MANIFEST-FREEZE
   it('freezes registration order and returns the same revision idempotently', () => {
     const registry = new ToolRegistryImpl();
     registry.register(tool('read'));
@@ -30,6 +31,7 @@ describe('canonical tool manifest', () => {
     expect(Object.isFrozen(first.llmTools)).toBe(true);
   });
 
+  // @verifies Tools-MANIFEST-REVISION
   it('allows a same-descriptor handler replacement without changing the revision', () => {
     const syncRegistry = new ToolRegistryImpl();
     const asyncRegistry = new ToolRegistryImpl();

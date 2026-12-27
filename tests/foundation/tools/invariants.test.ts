@@ -52,10 +52,12 @@ describe('phase 963 — profile advertise invariant lint', () => {
 });
 
 describe('phase 1027: DEFAULT_TOOL_TIMEOUT_MS L2 唯一 ownership', () => {
+  // @verifies Tools-DEFAULT-TIMEOUT-CONST
   it('exported from L2 foundation/tools (反向 1: L2 唯一 source)', () => {
     expect(DEFAULT_TOOL_TIMEOUT_MS).toBe(3_600_000);
   });
 
+  // @verifies Tools-DEFAULT-TIMEOUT-CONST
   it('ToolExecutor ctor default uses imported const (反向 2: 同模块单源)', () => {
     const src = fs.readFileSync(
       path.resolve(__dirname, '../../../src/foundation/tools/executor.ts'),

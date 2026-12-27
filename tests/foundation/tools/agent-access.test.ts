@@ -17,6 +17,7 @@ function validBinding() {
 }
 
 describe('decodeAgentAccessBinding', () => {
+  // @verifies Tools-ACCESS-BINDING
   it('returns an independent deep-frozen value', () => {
     const input = validBinding();
     const decoded = decodeAgentAccessBinding(input);
@@ -34,6 +35,7 @@ describe('decodeAgentAccessBinding', () => {
     }).toThrow(TypeError);
   });
 
+  // @verifies Tools-ACCESS-BINDING
   it.each([
     ['null', null],
     ['array', []],
@@ -52,6 +54,7 @@ describe('decodeAgentAccessBinding', () => {
     expect(() => decodeAgentAccessBinding(value)).toThrow();
   });
 
+  // @verifies Tools-ACCESS-BINDING
   it('rejects missing, non-enumerable, symbol and accessor properties', () => {
     const { scope: _scope, ...missing } = validBinding();
     const hiddenExtra = { ...validBinding() };
@@ -70,6 +73,7 @@ describe('decodeAgentAccessBinding', () => {
 });
 
 describe('sameAgentAccess', () => {
+  // @verifies Tools-ACCESS-BINDING
   it('compares every field rather than object identity', () => {
     const original = decodeAgentAccessBinding(validBinding());
     const clone = decodeAgentAccessBinding(validBinding());

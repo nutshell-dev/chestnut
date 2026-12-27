@@ -31,6 +31,7 @@ describe('Tools', () => {
       registry = new ToolRegistryImpl();
     });
 
+    // @verifies Tools-REGISTRY-CRUD
     it('should register and retrieve tool', () => {
       const mockTool: Tool = {
         name: 'test-tool',
@@ -72,6 +73,7 @@ describe('Tools', () => {
       expect(registry.get('same')?.description).toBe('First');
     });
 
+    // @verifies Tools-REGISTRY-CRUD
     it('should check tool existence with has()', () => {
       const mockTool: Tool = {
         name: 'exists',
@@ -88,6 +90,7 @@ describe('Tools', () => {
       expect(registry.has('missing')).toBe(false);
     });
 
+    // @verifies Tools-REGISTRY-CRUD
     it('should unregister tool', () => {
       const mockTool: Tool = {
         name: 'to-remove',
@@ -105,6 +108,7 @@ describe('Tools', () => {
       expect(registry.has('to-remove')).toBe(false);
     });
 
+    // @verifies Tools-REGISTRY-CRUD
     it('should get all tools', () => {
       registry.register({
         name: 'tool-a',
@@ -128,6 +132,7 @@ describe('Tools', () => {
       expect(all).toHaveLength(2);
     });
 
+    // @verifies Tools-REGISTRY-CRUD
     it('should filter tools by profile', () => {
       const readonlyNames = ['read', 'search', 'ls', 'status', 'memory_search'];
       readonlyNames.forEach(name => {
@@ -156,6 +161,7 @@ describe('Tools', () => {
       expect(readonlyTools.some(t => t.name === 'write')).toBe(false);
     });
 
+    // @verifies Tools-REGISTRY-CRUD
     it('should format tools for LLM API', () => {
       registry.register({
         name: 'read',

@@ -281,6 +281,7 @@ describe('Tool output ownership and parallel execution', () => {
     for (const result of results) expectWithin(result!.content, bounds());
   });
 
+  // @verifies Tools-OUTPUT-BOUNDS-CONST
   it('keeps finite centralized defaults', () => {
     expect(Number.isSafeInteger(DEFAULT_TOOL_OUTPUT_BOUNDS.maxBytes)).toBe(true);
     expect(Number.isSafeInteger(DEFAULT_TOOL_OUTPUT_BOUNDS.maxLines)).toBe(true);

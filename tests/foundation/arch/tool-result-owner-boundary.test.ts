@@ -38,6 +38,7 @@ describe('ToolResult owner boundary (phase 1494)', () => {
     expect(barrel).toMatch(/\bToolResult\b/);
   });
 
+  // @verifies Tools-PROTOCOL-BOUNDARY
   it('Tools barrel does not re-export ToolResult', () => {
     const barrel = read('src/foundation/tools/index.ts');
     expect(barrel).not.toMatch(/export\s+type\s+\{\s*ToolResult\s*\}/);
@@ -47,6 +48,7 @@ describe('ToolResult owner boundary (phase 1494)', () => {
     expect(toolResultImportsFromTools()).toEqual([]);
   });
 
+  // @verifies Tools-PROTOCOL-BOUNDARY
   it('Tools internal signatures still consume ToolResult from ToolProtocol', () => {
     const types = read('src/foundation/tools/types.ts');
     const executor = read('src/foundation/tools/executor.ts');

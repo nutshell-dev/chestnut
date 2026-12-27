@@ -57,6 +57,7 @@ describe('phase 1459 ExecContext ISP α-1 decomposition', () => {
     expect(auditOnlyTool(ctx)).toBe('test-claw');
   });
 
+  // @verifies Tools-CONTEXT-CLONE
   it('(7) cloneExecContext partial override still works (regression / 反向 3)', async () => {
     const ctx = await makeCtx();
     const clone = cloneExecContext(ctx, { stopRequested: false });

@@ -75,6 +75,7 @@ export interface ClawIdentity {
   clawId: string;
   clawDir: string;
   /** phase 509 NEW / 装配期 per-callerType resolve / 主代理=clawDir/clawspace / 子代理=clawDir/tasks/subagents/<task-id> (phase 512 落地) */
+  // @verifies Tools-WORKSPACE-TYPE
   workspaceDir: string;
   /** 装配-level 共享 sync dir（兜底落盘 + FileTool write_backups 共用 / 应然 §A.7）/ Assembly 装配期注入 */
   syncDir: string;
@@ -106,6 +107,7 @@ export interface ExecutionInfra {
    * same-claw 上下文不需要该字段（undefined 时行为与既有完全一致）。
    * 只描述写入 / 取回基准，不含 clawId、拓扑服务、权限 checker 或清理动作。
    */
+  // @verifies Tools-OUTPUT-WRITE-TYPE
   readonly toolOutput?: {
     readonly fs: Pick<FileSystem, 'writeAtomic'>;
     /** Actual baseDir of the write-side FileSystem; never replaced by a target claw. */
@@ -125,6 +127,7 @@ export interface ExecutionInfra {
 }
 
 /** 执行控制维度（D4）：signal / toolTimeoutMs / stopRequested + requestStop / getElapsedMs */
+// @verifies Tools-CONTROL-TYPE
 export interface ExecutionControl {
   signal?: AbortSignal;
   /** Tool-level wall-clock timeout, inherited from globalConfig.tool_timeout_ms / Assembly 装配期注入 (phase 1029 / F-2) */
@@ -274,11 +277,13 @@ export type ToolGateCode =
   | 'notify_claw_motion_only'
   | 'tool_profile_denied';
 
+// @verifies Tools-DENIAL-TYPE
 export type ToolGateResult =
   | { readonly allowed: true }
   | { readonly allowed: false; readonly code: ToolGateCode; readonly reason: string };
 
 /** Immutable provider-facing manifest; handler bindings deliberately excluded. */
+// @verifies Tools-MANIFEST-TYPE
 export interface CanonicalToolManifest {
   readonly revision: string;
   readonly definitions: readonly ToolDescriptor[];
@@ -309,6 +314,7 @@ export interface ToolRegistry {
  * （M#7 最小）。签名 1:1 取自 ToolRegistry；ExecContext/runReact/identityToolFilter 的宽面
  * 转发消费不经本 capability（归 tools 模块治理，见 phase1860 Step C §5）。
  */
+// @verifies Tools-RUNTIME-CAPABILITY-TYPE
 export interface ToolRegistryRuntimeCapability {
   getAll(): Tool[];
   formatForLLM(tools: readonly Tool[] | CanonicalToolManifest): ToolDefinition[];
@@ -383,6 +389,7 @@ export interface ToolExecutionView {
   readonly final?: ToolExecutionFinal;
 }
 
+// @verifies Tools-STOP-TYPE
 export interface StopReceipt {
   readonly executionId: string;
   readonly accepted: boolean;
@@ -392,6 +399,7 @@ export interface StopReceipt {
   readonly persistence?: ToolExecutionWriteEvidence;
 }
 
+// @verifies Tools-STOP-TYPE
 export interface ToolExecutionRef {
   readonly id: string;
   readonly completion: Promise<ToolExecutionFinal>;
@@ -421,6 +429,7 @@ export interface ToolExecutorOptions {
   clawDir: string;
   syncDir: string;
   /** Caller-owned workspace root; required to keep Tools free of claw layout knowledge. */
+  // @verifies Tools-WORKSPACE-TYPE
   workspaceDir: string;
   fs: FileSystem;
   fsFactory?: (baseDir: string) => FileSystem;
