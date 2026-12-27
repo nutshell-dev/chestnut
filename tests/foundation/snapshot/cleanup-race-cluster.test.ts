@@ -19,6 +19,7 @@ describe('Snapshot cleanup race/safety with memory VersionEngine', () => {
     await fixture.cleanup();
   });
 
+  // @verifies Snapshot-POST-COMMIT-CLEANUP
   it('preserves the cleanup directory itself', async () => {
     const baseFs = createNoFsyncFileSystem(fixture.dir);
     const fs = Object.create(baseFs) as typeof baseFs;
@@ -39,6 +40,7 @@ describe('Snapshot cleanup race/safety with memory VersionEngine', () => {
     expect(fsSync.existsSync(scratchDir)).toBe(true);
   });
 
+  // @verifies Snapshot-POST-COMMIT-CLEANUP
   it('sorts cleanup directories deepest first', async () => {
     const baseFs = createNoFsyncFileSystem(fixture.dir);
     const fs = Object.create(baseFs) as typeof baseFs;
@@ -60,6 +62,7 @@ describe('Snapshot cleanup race/safety with memory VersionEngine', () => {
     expect(listCalls.slice(0, 2)).toEqual(['parent/sub', 'parent']);
   });
 
+  // @verifies Snapshot-POST-COMMIT-CLEANUP
   it('rejects and audits a symlink cleanup dir escaping the Snapshot root', async () => {
     const baseFs = createNoFsyncFileSystem(fixture.dir);
     const fs = Object.create(baseFs) as typeof baseFs;

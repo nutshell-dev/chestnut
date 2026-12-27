@@ -61,6 +61,8 @@ describe('Snapshot commit throttle with memory VersionEngine', () => {
     expect(tracked.counts()).toEqual({ captures: before.captures + 1, appends: before.appends + 1 });
   });
 
+  // @verifies Snapshot-HISTORY-AND-NOCHANGE
+  // @verifies Snapshot-STATE-RECOVERY
   it('clears persisted degraded state after a successful no-change observation', async () => {
     const snapshot = fixture.makeSnapshot();
     await snapshot.init();
@@ -71,6 +73,7 @@ describe('Snapshot commit throttle with memory VersionEngine', () => {
     expect(fsSync.existsSync(statePath)).toBe(false);
   });
 
+  // @verifies Snapshot-FAILURE-AND-DEGRADATION
   it('keeps degraded state and avoids engine operations when throttled', async () => {
     const tracked = trackedEngine();
     const snapshot = fixture.makeSnapshot({ engineProvider: tracked.engineProvider });

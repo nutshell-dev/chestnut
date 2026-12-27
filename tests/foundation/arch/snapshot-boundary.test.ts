@@ -19,6 +19,7 @@ function specifiers(file: string): string[] {
 }
 
 describe('Phase 2400 Step B: Snapshot VersionEngine boundary', () => {
+  // @verifies Snapshot-DEPENDENCIES
   it('has no process-exec, VersionStore or direct child-process dependency', () => {
     const offenders: string[] = [];
     for (const file of tsFiles(SNAPSHOT)) {
@@ -43,6 +44,7 @@ describe('Phase 2400 Step B: Snapshot VersionEngine boundary', () => {
     expect(offenders).toEqual([]);
   });
 
+  // @verifies Snapshot-LAYOUT-SELF-EXCLUDE
   it('retires legacy Git helpers and keeps all private layout under snapshot/', () => {
     expect(fs.existsSync(path.join(SNAPSHOT, 'git-errors.ts'))).toBe(false);
     expect(fs.existsSync(path.join(SNAPSHOT, 'git-diagnostics.ts'))).toBe(false);

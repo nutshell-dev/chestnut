@@ -33,6 +33,7 @@ describe('SnapshotState tagged union with memory VersionEngine', () => {
     return { engineProvider, arm: (value: boolean) => { armed = value; } };
   }
 
+  // @verifies Snapshot-FAILURE-AND-DEGRADATION
   it('persists the tagged-union shape after a commit failure', async () => {
     const failing = failingEngine();
     const snapshot = fixture.makeSnapshot({ engineProvider: failing.engineProvider });
@@ -45,6 +46,7 @@ describe('SnapshotState tagged union with memory VersionEngine', () => {
     });
   });
 
+  // @verifies Snapshot-STATE-RECOVERY
   it('clears persisted state after a successful commit', async () => {
     const failing = failingEngine();
     const snapshot = fixture.makeSnapshot({ engineProvider: failing.engineProvider });
@@ -58,6 +60,8 @@ describe('SnapshotState tagged union with memory VersionEngine', () => {
     expect(fsSync.existsSync(statePath())).toBe(false);
   });
 
+  // @verifies Snapshot-STATE-RECOVERY
+  // @verifies Snapshot-FAILURE-AND-DEGRADATION
   it('migrates legacy schema, preserves its count and emits audit', async () => {
     const failing = failingEngine();
     await fixture.makeSnapshot().init();
@@ -72,6 +76,7 @@ describe('SnapshotState tagged union with memory VersionEngine', () => {
     expect(events).toContainEqual([SNAPSHOT_AUDIT_EVENTS.DEGRADED, `dir=${fixture.dir}`, 'consecutive=3']);
   });
 
+  // @verifies Snapshot-STATE-RECOVERY
   it('migrates legacy partial state with a bounded fallback timestamp', async () => {
     const failing = failingEngine();
     await fixture.makeSnapshot().init();
@@ -96,6 +101,7 @@ describe('SnapshotState tagged union with memory VersionEngine', () => {
     ]);
   });
 
+  // @verifies Snapshot-FAILURE-AND-DEGRADATION
   it('emits DEGRADED only on the third consecutive failure', async () => {
     const failing = failingEngine();
     const snapshot = fixture.makeSnapshot({ engineProvider: failing.engineProvider });
@@ -110,6 +116,7 @@ describe('SnapshotState tagged union with memory VersionEngine', () => {
     expect((await fixture.readEvents()).filter(event => event[0] === SNAPSHOT_AUDIT_EVENTS.DEGRADED)).toHaveLength(1);
   });
 
+  // @verifies Snapshot-STATE-DURABILITY
   it('reports persistFailed when the atomic state write is not durable', async () => {
     const failing = failingEngine();
     const baseFs = createNoFsyncFileSystem(fixture.dir);

@@ -57,6 +57,7 @@ export type SnapshotIgnoreRefreshResult = Result<
   SnapshotFailure
 >;
 
+// @verifies Snapshot-COMMIT-PORT
 export interface SnapshotCommitter {
   commit(message: string): Promise<SnapshotCommitResult>;
 }

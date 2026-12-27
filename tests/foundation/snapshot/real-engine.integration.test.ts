@@ -48,6 +48,7 @@ function create(layout: RealLayout): Promise<Snapshot> {
 }
 
 describe('Snapshot real L1 physical integration closure', () => {
+  // @verifies Snapshot-LAYOUT-SELF-EXCLUDE
   it('uses only snapshot/ layout and excludes its own store, rules and state', async () => {
     const layout = await makeLayout('snapshot-real-layout-');
     await fsp.writeFile(path.join(layout.dir, 'business.txt'), 'business bytes\n');
@@ -66,6 +67,7 @@ describe('Snapshot real L1 physical integration closure', () => {
       .toBe('business bytes\n');
   });
 
+  // @verifies Snapshot-HISTORY-AND-NOCHANGE
   it('appends changed content and skips an unchanged commit', async () => {
     const layout = await makeLayout('snapshot-real-commit-');
     const snapshot = await create(layout);
@@ -84,6 +86,7 @@ describe('Snapshot real L1 physical integration closure', () => {
       && event.includes(`dir=${layout.dir}`) && event.includes('message=msg-1'))).toBe(true);
   });
 
+  // @verifies Snapshot-STATE-RECOVERY
   it('restores persisted degraded state and clears it after a successful commit', async () => {
     const layout = await makeLayout('snapshot-real-recovery-');
     await create(layout);
@@ -102,6 +105,7 @@ describe('Snapshot real L1 physical integration closure', () => {
     expect((await (await openReadonly(layout)).readLatest())?.summary).toBe('recovered');
   });
 
+  // @verifies Snapshot-MAINTENANCE-AND-SPACE
   it('runs real lossless maintenance and retains readable snapshot bytes', async () => {
     const layout = await makeLayout('snapshot-real-maintenance-');
     const snapshot = await create(layout);

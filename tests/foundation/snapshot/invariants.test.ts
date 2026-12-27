@@ -8,6 +8,7 @@ const TEST_DIR = 'test-snapshot-dir';
 
 describe('snapshot state shape invariant (phase 275 Step A + phase 285 Step A)', () => {
   describe('state 根 check', () => {
+    // @verifies Snapshot-STATE-INVARIANTS
     it('state=null → emit kind=state_not_object', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape(null, audit, TEST_DIR);
@@ -19,6 +20,7 @@ describe('snapshot state shape invariant (phase 275 Step A + phase 285 Step A)',
       );
     });
 
+    // @verifies Snapshot-STATE-INVARIANTS
     it('state=42 → emit kind=state_not_object', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape(42, audit, TEST_DIR);
@@ -30,6 +32,7 @@ describe('snapshot state shape invariant (phase 275 Step A + phase 285 Step A)',
       );
     });
 
+    // @verifies Snapshot-STATE-INVARIANTS
     it('state=字符串 → emit kind=state_not_object', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape('bad', audit, TEST_DIR);
@@ -41,6 +44,7 @@ describe('snapshot state shape invariant (phase 275 Step A + phase 285 Step A)',
       );
     });
 
+    // @verifies Snapshot-STATE-INVARIANTS
     it('state={kind: 1} → emit kind=kind_invalid', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape({ kind: 1 }, audit, TEST_DIR);
@@ -54,6 +58,7 @@ describe('snapshot state shape invariant (phase 275 Step A + phase 285 Step A)',
   });
 
   describe('ok branch', () => {
+    // @verifies Snapshot-STATE-INVARIANTS
     it('{ kind: "ok" } → 0 emit', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape({ kind: 'ok' }, audit, TEST_DIR);
@@ -62,18 +67,21 @@ describe('snapshot state shape invariant (phase 275 Step A + phase 285 Step A)',
   });
 
   describe('degraded branch', () => {
+    // @verifies Snapshot-STATE-INVARIANTS
     it('合法 degraded → 0 emit', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape({ kind: 'degraded', failures: 3, degradedAt: 12345 }, audit, TEST_DIR);
       expect(audit.write).not.toHaveBeenCalled();
     });
 
+    // @verifies Snapshot-STATE-INVARIANTS
     it('failures=0 → 0 emit（边界合法）', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape({ kind: 'degraded', failures: 0, degradedAt: 12345 }, audit, TEST_DIR);
       expect(audit.write).not.toHaveBeenCalled();
     });
 
+    // @verifies Snapshot-STATE-INVARIANTS
     it('failures 缺省 → emit kind=failures_invalid', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape({ kind: 'degraded', degradedAt: 12345 }, audit, TEST_DIR);
@@ -85,6 +93,7 @@ describe('snapshot state shape invariant (phase 275 Step A + phase 285 Step A)',
       );
     });
 
+    // @verifies Snapshot-STATE-INVARIANTS
     it('failures=NaN → emit kind=failures_invalid', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape({ kind: 'degraded', failures: NaN, degradedAt: 12345 }, audit, TEST_DIR);
@@ -96,6 +105,7 @@ describe('snapshot state shape invariant (phase 275 Step A + phase 285 Step A)',
       );
     });
 
+    // @verifies Snapshot-STATE-INVARIANTS
     it('failures=Infinity → emit', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape({ kind: 'degraded', failures: Infinity, degradedAt: 12345 }, audit, TEST_DIR);
@@ -107,6 +117,7 @@ describe('snapshot state shape invariant (phase 275 Step A + phase 285 Step A)',
       );
     });
 
+    // @verifies Snapshot-STATE-INVARIANTS
     it('failures=-Infinity → emit', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape({ kind: 'degraded', failures: -Infinity, degradedAt: 12345 }, audit, TEST_DIR);
@@ -118,6 +129,7 @@ describe('snapshot state shape invariant (phase 275 Step A + phase 285 Step A)',
       );
     });
 
+    // @verifies Snapshot-STATE-INVARIANTS
     it('failures=-1 → emit', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape({ kind: 'degraded', failures: -1, degradedAt: 12345 }, audit, TEST_DIR);
@@ -129,6 +141,7 @@ describe('snapshot state shape invariant (phase 275 Step A + phase 285 Step A)',
       );
     });
 
+    // @verifies Snapshot-STATE-INVARIANTS
     it('failures=1.5 → emit', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape({ kind: 'degraded', failures: 1.5, degradedAt: 12345 }, audit, TEST_DIR);
@@ -140,6 +153,7 @@ describe('snapshot state shape invariant (phase 275 Step A + phase 285 Step A)',
       );
     });
 
+    // @verifies Snapshot-STATE-INVARIANTS
     it('failures=字符串 → emit', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape({ kind: 'degraded', failures: '3', degradedAt: 12345 }, audit, TEST_DIR);
@@ -151,6 +165,7 @@ describe('snapshot state shape invariant (phase 275 Step A + phase 285 Step A)',
       );
     });
 
+    // @verifies Snapshot-STATE-INVARIANTS
     it('degradedAt 缺省 → emit kind=degradedAt_invalid', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape({ kind: 'degraded', failures: 1 }, audit, TEST_DIR);
@@ -162,6 +177,7 @@ describe('snapshot state shape invariant (phase 275 Step A + phase 285 Step A)',
       );
     });
 
+    // @verifies Snapshot-STATE-INVARIANTS
     it('degradedAt=NaN → emit kind=degradedAt_invalid', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape({ kind: 'degraded', failures: 1, degradedAt: NaN }, audit, TEST_DIR);
@@ -173,6 +189,7 @@ describe('snapshot state shape invariant (phase 275 Step A + phase 285 Step A)',
       );
     });
 
+    // @verifies Snapshot-STATE-INVARIANTS
     it('degradedAt=Infinity → emit', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape({ kind: 'degraded', failures: 1, degradedAt: Infinity }, audit, TEST_DIR);
@@ -184,6 +201,7 @@ describe('snapshot state shape invariant (phase 275 Step A + phase 285 Step A)',
       );
     });
 
+    // @verifies Snapshot-STATE-INVARIANTS
     it('degradedAt=字符串 → emit', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape({ kind: 'degraded', failures: 1, degradedAt: 'now' }, audit, TEST_DIR);
@@ -197,6 +215,7 @@ describe('snapshot state shape invariant (phase 275 Step A + phase 285 Step A)',
   });
 
   describe('多违例独立 emit', () => {
+    // @verifies Snapshot-STATE-INVARIANTS
     it('failures + degradedAt 均非法 → 2 emit', () => {
       const audit = makeMockAudit();
       assertSnapshotStateShape({ kind: 'degraded', failures: 'bad', degradedAt: 'worse' }, audit, TEST_DIR);

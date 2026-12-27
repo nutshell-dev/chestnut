@@ -23,6 +23,7 @@ export type SnapshotSpaceWarning =
   | { kind: 'loose_objects'; actual: number; threshold: number }
   | { kind: 'disk_available'; actual: number; threshold: number };
 
+// @verifies Snapshot-MAINTAIN-RESULT-TYPE
 export type SnapshotMaintenanceResult =
   | {
       kind: 'completed';

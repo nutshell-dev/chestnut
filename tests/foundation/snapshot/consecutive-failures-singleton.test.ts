@@ -33,6 +33,7 @@ describe('Snapshot consecutive failure persistence with memory VersionEngine', (
     return { engineProvider, arm: () => { armed = true; }, hits: () => hits };
   }
 
+  // @verifies Snapshot-FAILURE-AND-DEGRADATION
   it('persists degraded tagged state after three failures', async () => {
     const failing = failingEngine();
     const snapshot = fixture.makeSnapshot({ engineProvider: failing.engineProvider });
@@ -52,6 +53,8 @@ describe('Snapshot consecutive failure persistence with memory VersionEngine', (
     expect(failing.hits()).toBe(3);
   });
 
+  // @verifies Snapshot-STATE-RECOVERY
+  // @verifies Snapshot-FAILURE-AND-DEGRADATION
   it('restores two prior failures in a new instance and degrades on the next failure', async () => {
     const failing = failingEngine();
     const first = fixture.makeSnapshot({ engineProvider: failing.engineProvider });

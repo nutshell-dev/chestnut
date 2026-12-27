@@ -77,6 +77,7 @@ describe('snapshot typed audit emit (phase 1127)', () => {
     );
   });
 
+  // @verifies Snapshot-ENGINE-DIAGNOSTIC
   it('emitSnapshotGitStderr serialize 正确（phase 1935 Step C）', () => {
     const audit = makeMockAuditLocal();
     emitSnapshotGitStderr(audit, { dir: '/x', stderr: 'warning: confstr(_CS_DARWIN_USER_TEMP_DIR) failed' });
@@ -139,6 +140,7 @@ describe('snapshot typed audit emit (phase 1127)', () => {
     );
   });
 
+  // @verifies Snapshot-FAILURE-AND-DEGRADATION
   it('emitSnapshotDegraded serialize 正确', () => {
     const audit = makeMockAuditLocal();
     emitSnapshotDegraded(audit, { dir: '/x', consecutive: 3 });
@@ -149,6 +151,7 @@ describe('snapshot typed audit emit (phase 1127)', () => {
     );
   });
 
+  // @verifies Snapshot-STATE-DURABILITY
   it('emitSnapshotPersistFailed serialize 正确', () => {
     const audit = makeMockAuditLocal();
     emitSnapshotPersistFailed(audit, { dir: '/x', reason: 'writeAtomic failed' });

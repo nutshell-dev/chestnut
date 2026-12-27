@@ -16,6 +16,8 @@ describe('createSnapshot factory initialization with memory VersionEngine', () =
     await fixture.cleanup();
   });
 
+  // @verifies Snapshot-INIT-AND-OPEN
+  // @verifies Snapshot-ENGINE-DIAGNOSTIC
   it('returns an initialized instance and reopens idempotently', async () => {
     const snapshot = await createSnapshot(fixture.dir, fixture.fs, fixture.audit, [], undefined, fixture.world);
     expect(fsSync.existsSync(path.join(fixture.dir, 'snapshot', 'store'))).toBe(true);
@@ -31,6 +33,7 @@ describe('createSnapshot factory initialization with memory VersionEngine', () =
     ]);
   });
 
+  // @verifies Snapshot-INIT-AND-OPEN
   it('throws an init-marked error and preserves the structured cause', async () => {
     const engineProvider = {
       ...fixture.world,

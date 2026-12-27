@@ -20,6 +20,7 @@ describe('Snapshot maintenance with memory VersionEngine', () => {
     await fixture.cleanup();
   });
 
+  // @verifies Snapshot-MAINTENANCE-AND-SPACE
   it('maps engine storage facts, preserves history and emits completion', async () => {
     const engineProvider = wrapEngine(fixture.world, engine => ({
       ...engine,
@@ -50,6 +51,7 @@ describe('Snapshot maintenance with memory VersionEngine', () => {
       && event.includes('pack_bytes=100'))).toBe(true);
   });
 
+  // @verifies Snapshot-MAINTENANCE-AND-SPACE
   it('emits all actionable threshold warnings with actual values', async () => {
     const snapshot = fixture.makeSnapshot();
     await snapshot.init();
@@ -68,6 +70,7 @@ describe('Snapshot maintenance with memory VersionEngine', () => {
     expect(SNAPSHOT_MAINTENANCE_DEFAULT_LOOSE_OBJECT_WARN_COUNT).toBeGreaterThan(0);
   });
 
+  // @verifies Snapshot-MAINTENANCE-AND-SPACE
   it('returns a typed timeout and preserves failure evidence', async () => {
     let hits = 0;
     const engineProvider = wrapEngine(fixture.world, engine => ({
@@ -86,6 +89,7 @@ describe('Snapshot maintenance with memory VersionEngine', () => {
       && event.includes('kind=timeout') && event.some(col => col.includes('mock gc timeout')))).toBe(true);
   });
 
+  // @verifies Snapshot-MAINTENANCE-AND-SPACE
   it('does not start maintenance when already cancelled', async () => {
     let hits = 0;
     const engineProvider = wrapEngine(fixture.world, engine => ({
@@ -102,6 +106,7 @@ describe('Snapshot maintenance with memory VersionEngine', () => {
       && event.includes('reason=cancelled'))).toBe(true);
   });
 
+  // @verifies Snapshot-SERIAL-QUEUE
   it('serializes maintenance and commit operations', async () => {
     let active = 0;
     let maxActive = 0;
