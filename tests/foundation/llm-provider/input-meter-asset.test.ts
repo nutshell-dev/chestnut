@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { acquireInputMeterAsset } from '../../../src/foundation/llm-provider/input-meter-asset.js';
+import {
+  acquireInputMeterAsset,
+  BoundedInputTextCache,
+} from '../../../src/foundation/llm-provider/input-meter-asset.js';
 
 describe('input meter process-local assets', () => {
   it('reuses only the same family, asset revision, projection, and factory', () => {
@@ -40,5 +43,42 @@ describe('input meter process-local assets', () => {
       acquireInputMeterAsset('phase2212-cache', 'asset', 'projection', otherFactory),
     ];
     expect(isolated.every(owner => owner.textCache.read('same input') === undefined)).toBe(true);
+  });
+
+  it('treats an exact zero token count as a valid cache hit', () => {
+    const cache = new BoundedInputTextCache();
+    cache.write('', 0);
+    cache.write('zero-tokens', 0);
+
+    expect(cache.read('')).toBe(0);
+    expect(cache.read('zero-tokens')).toBe(0);
+    expect(cache.read('missing')).toBeUndefined();
+  });
+
+  it('evicts the least recently used entry when maxCacheEntries is exceeded', () => {
+    const cache = new BoundedInputTextCache({ maxCacheEntries: 2, maxCacheBytes: 1024 });
+    cache.write('a', 1);
+    cache.write('b', 2);
+    expect(cache.read('a')).toBe(1);
+
+    cache.write('c', 3);
+
+    expect(cache.read('b')).toBeUndefined();
+    expect(cache.read('a')).toBe(1);
+    expect(cache.read('c')).toBe(3);
+  });
+
+  it('enforces maxCacheBytes eviction and ignores single entries exceeding maxCacheBytes', () => {
+    const cache = new BoundedInputTextCache({ maxCacheEntries: 10, maxCacheBytes: 10 });
+    cache.write('123456', 6);
+    cache.write('abcdef', 7);
+
+    expect(cache.read('123456')).toBeUndefined();
+    expect(cache.read('abcdef')).toBe(7);
+
+    cache.write('123456789012', 12);
+
+    expect(cache.read('123456789012')).toBeUndefined();
+    expect(cache.read('abcdef')).toBe(7);
   });
 });

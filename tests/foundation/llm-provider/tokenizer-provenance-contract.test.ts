@@ -4,6 +4,10 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import kimiProvenance from '../../../src/foundation/llm-provider/tokenizers/kimi-k3.provenance.json' with { type: 'json' };
 import qwenProvenance from '../../../src/foundation/llm-provider/tokenizers/qwen3.8.provenance.json' with { type: 'json' };
 import glmProvenance from '../../../src/foundation/llm-provider/tokenizers/glm53.provenance.json' with { type: 'json' };
+import deepseekProvenance from '../../../src/foundation/llm-provider/tokenizers/provenance.json' with { type: 'json' };
+import {
+  DEEPSEEK_V41_ASSET_REVISION,
+} from '../../../src/foundation/llm-provider/deepseek-v41-meter.js';
 import {
   KIMI_K3_TEXT_ASSET_REVISION,
   KIMI_K3_TEXT_PROJECTION_REVISION,
@@ -100,6 +104,48 @@ describe('tokenizer provenance contract', () => {
       inputProjection: COMMON_INPUT_PROJECTION_REVISION,
       supportedInputs: ['text', 'tool_definitions', 'tool_use', 'tool_result', 'thinking_text'],
     });
+  });
+
+  it('pins DeepSeek offline tokenizer bytes and tool instructions to provenance', () => {
+    const tokenizerUrl = new URL(
+      '../../../src/foundation/llm-provider/tokenizers/deepseek-v41.tokenizer.json', import.meta.url,
+    );
+    const tokenizerBytes = fs.readFileSync(tokenizerUrl);
+    const tokenizerSha256 = createHash('sha256').update(tokenizerBytes).digest('hex');
+    expect(tokenizerSha256).toBe(deepseekProvenance.tokenizerSha256);
+    expect(tokenizerBytes.length).toBeGreaterThan(0);
+    expect(DEEPSEEK_V41_ASSET_REVISION).toBe([
+      `deepseek-recipe@${deepseekProvenance.recipe}`,
+      deepseekProvenance.commit,
+      `tokenizer-sha256:${tokenizerSha256}`,
+      `hf-tokenizers@${deepseekProvenance.hfTokenizer}`,
+    ].join('+'));
+
+    const toolInstructionsBytes = fs.readFileSync(new URL(
+      '../../../src/foundation/llm-provider/tokenizers/deepseek-tool-instructions.json', import.meta.url,
+    ));
+    const toolInstructionsSha256 = createHash('sha256').update(toolInstructionsBytes).digest('hex');
+    expect(toolInstructionsBytes.length).toBe(923);
+    expect(toolInstructionsSha256).toBe('3d11d06fe05c316e410650cb614d50d0aec7902910e38b79d18fbf56de21ad48');
+    expect(JSON.parse(toolInstructionsBytes.toString('utf8'))).toEqual(expect.any(String));
+  });
+
+  it('keeps README documentation out of all four family asset identities', () => {
+    const readmeBytes = fs.readFileSync(new URL(
+      '../../../src/foundation/llm-provider/tokenizers/README.md', import.meta.url,
+    ));
+    const readmeSha256 = createHash('sha256').update(readmeBytes).digest('hex');
+    expect(readmeSha256).toMatch(/^[0-9a-f]{64}$/u);
+    const assetRevisions = [
+      DEEPSEEK_V41_ASSET_REVISION,
+      KIMI_K3_TEXT_ASSET_REVISION,
+      QWEN3_8_TEXT_ASSET_REVISION,
+      GLM53_TEXT_ASSET_REVISION,
+    ];
+    for (const assetRevision of assetRevisions) {
+      expect(assetRevision).not.toContain(readmeSha256);
+    }
+    expect(readmeSha256).not.toBe(deepseekProvenance.tokenizerSha256);
   });
 
   it('keeps Kimi derived asset identity separate from its upstream model identity', () => {
