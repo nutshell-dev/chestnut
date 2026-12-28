@@ -34,6 +34,7 @@ describe('cron schedule config admission (phase 2313 Step C)', () => {
     vi.useRealTimers();
   });
 
+  // @verifies Cron-SCHEMA
   it('P06: the composed config schema still rejects extra, empty and fractional daily forms', () => {
     for (const schedule of ['daily:06:00:99', 'daily::', 'daily:06:0.5']) {
       const result = cronConfigSchema.safeParse({ jobs: { dream_trigger: { schedule } } });
@@ -43,8 +44,10 @@ describe('cron schedule config admission (phase 2313 Step C)', () => {
     expect(control.success).toBe(true);
   });
 
+  // @verifies Cron-SCHEMA
   it.each([
     { schedule: 'daily:24:00', reason: 'invalid_daily_time' },
+    { schedule: 'interval:0s', reason: 'invalid_interval' },
     { schedule: `interval:${'9'.repeat(400)}s`, reason: 'invalid_interval' },
   ])('P07: schema-accepted $schedule parses to null and never reaches the handler', async ({ schedule, reason }) => {
     const config = cronConfigSchema.parse({ jobs: { dream_trigger: { schedule } } });
@@ -76,6 +79,7 @@ describe('cron schedule config admission (phase 2313 Step C)', () => {
     }
   });
 
+  // @verifies Cron-SCHEMA
   it('P08a: every default job schedule parses and the default daily does not run before its target', async () => {
     const config = cronConfigSchema.parse({});
     const entries = Object.entries(config.jobs);

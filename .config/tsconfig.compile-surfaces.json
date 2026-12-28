@@ -22,7 +22,8 @@
     "../tests/foundation/arch/fixtures/spawn-system-surface.ts",
     "../tests/foundation/arch/fixtures/tool-protocol-surface.ts",
     "../tests/foundation/arch/fixtures/claw-identity-surface.ts",
-    "../tests/foundation/arch/fixtures/snapshot-commit-port-surface.ts"
+    "../tests/foundation/arch/fixtures/snapshot-commit-port-surface.ts",
+    "../tests/foundation/arch/fixtures/cron-surface.ts"
   ],
   "include": []
 }

@@ -1,45 +1,16 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { CronEventSink } from '../../../src/foundation/cron/runner.js';
 import { CRON_AUDIT_EVENTS } from '../../../src/foundation/cron/audit-events.js';
-import { parseSchedule } from '../../../src/foundation/cron/runner.js';
+import { parseSchedule } from '../../../src/foundation/cron/index.js';
+
+type CronEventSink = NonNullable<Parameters<typeof parseSchedule>[1]>;
 
 function makeMockSink(): CronEventSink { return { write: vi.fn() }; }
 
-describe('parseSchedule unit strict (phase 1216 r131 B fork)', () => {
-  it('parses "interval:30s" → ms=30_000', () => {
-    expect(parseSchedule('interval:30s')).toEqual({ type: 'interval', ms: 30_000 });
-  });
-
-  it('parses "interval:6h" → ms=21_600_000', () => {
-    expect(parseSchedule('interval:6h')).toEqual({ type: 'interval', ms: 21_600_000 });
-  });
-
-  it('parses "interval:5m" → ms=300_000 (cascade existing)', () => {
-    expect(parseSchedule('interval:5m')).toEqual({ type: 'interval', ms: 300_000 });
-  });
-
-  it('rejects "interval:30x" invalid suffix → null + PARSE_INVALID audit', () => {
-    const sink = makeMockSink();
-    expect(parseSchedule('interval:30x', sink)).toBeNull();
-    expect(sink.write).toHaveBeenCalledWith(
-      CRON_AUDIT_EVENTS.PARSE_INVALID,
-      'input=interval:30x',
-      'reason=invalid_interval'
-    );
-  });
-
-  it('rejects "interval:0s" → null + PARSE_INVALID audit', () => {
-    const sink = makeMockSink();
-    expect(parseSchedule('interval:0s', sink)).toBeNull();
-    expect(sink.write).toHaveBeenCalledWith(
-      CRON_AUDIT_EVENTS.PARSE_INVALID,
-      'input=interval:0s',
-      'reason=invalid_interval'
-    );
-  });
-});
-
 describe('parseSchedule strict whole-input and safe milliseconds (phase 2313 Step C)', () => {
+  // @verifies Cron-PARSE
+  // @verifies Cron-INTERVAL
+  // @verifies Cron-FALLBACK
   it('P01: accepts hourly, one/two-digit daily hours and leading-zero intervals without audit', () => {
     const sink = makeMockSink();
     for (const input of ['hourly', 'daily:0:00', 'daily:00:00', 'daily:6:00', 'daily:06:00', 'daily:23:59']) {
@@ -50,6 +21,7 @@ describe('parseSchedule strict whole-input and safe milliseconds (phase 2313 Ste
     }
     for (const [input, ms] of [
       ['interval:1s', 1_000],
+      ['interval:30s', 30_000],
       ['interval:5m', 300_000],
       ['interval:6h', 21_600_000],
       ['interval:0001s', 1_000],
@@ -59,6 +31,7 @@ describe('parseSchedule strict whole-input and safe milliseconds (phase 2313 Ste
     expect(sink.write).not.toHaveBeenCalled();
   });
 
+  // @verifies Cron-PARSE
   it('P02: rejects every extra, empty, fractional or trailing daily form with one invalid event', () => {
     const invalidDaily = [
       'daily:24:00',
@@ -77,6 +50,7 @@ describe('parseSchedule strict whole-input and safe milliseconds (phase 2313 Ste
     for (const input of invalidDaily) {
       const sink = makeMockSink();
       expect(parseSchedule(input, sink), input).toBeNull();
+      expect(parseSchedule(input), `${input} (no sink)`).toBeNull();
       expect(sink.write, input).toHaveBeenCalledTimes(1);
       expect(sink.write, input).toHaveBeenCalledWith(
         CRON_AUDIT_EVENTS.PARSE_INVALID,
@@ -86,10 +60,12 @@ describe('parseSchedule strict whole-input and safe milliseconds (phase 2313 Ste
     }
   });
 
+  // @verifies Cron-INTERVAL
   it('P03: rejects non-positive, signed, fractional, exponential or trailing interval forms', () => {
     const invalidInterval = [
       'interval:0s',
       'interval:00m',
+      'interval:30x',
       'interval:-1s',
       'interval:+1s',
       'interval:1.5s',
@@ -104,6 +80,7 @@ describe('parseSchedule strict whole-input and safe milliseconds (phase 2313 Ste
     for (const input of invalidInterval) {
       const sink = makeMockSink();
       expect(parseSchedule(input, sink), input).toBeNull();
+      expect(parseSchedule(input), `${input} (no sink)`).toBeNull();
       expect(sink.write, input).toHaveBeenCalledTimes(1);
       expect(sink.write, input).toHaveBeenCalledWith(
         CRON_AUDIT_EVENTS.PARSE_INVALID,
@@ -113,6 +90,7 @@ describe('parseSchedule strict whole-input and safe milliseconds (phase 2313 Ste
     }
   });
 
+  // @verifies Cron-INTERVAL
   it('P04: accepts the largest safe product per unit and rejects the next multiplier', () => {
     const units = [
       { suffix: 's', multiplier: 1_000 },
@@ -139,8 +117,9 @@ describe('parseSchedule strict whole-input and safe milliseconds (phase 2313 Ste
     }
   });
 
+  // @verifies Cron-FALLBACK
   it('P05: keeps unknown-format fallback hourly and reports the original input with or without a sink', () => {
-    const fallbackInputs = ['unknown', '', ' daily:06:00', 'HOURLY'];
+    const fallbackInputs = ['unknown', 'bogus', '', ' daily:06:00', 'HOURLY'];
     for (const input of fallbackInputs) {
       const sink = makeMockSink();
       expect(parseSchedule(input, sink), input).toEqual({ type: 'hourly' });

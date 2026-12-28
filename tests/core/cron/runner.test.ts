@@ -4,67 +4,19 @@ import {
   CronRunner,
   createCronRunner,
   parseSchedule,
-  type CronSchedule,
+  CRON_TICK_INTERVAL_MS,
   type CronJob,
-  type CronEventSink,
-} from '../../../src/foundation/cron/runner.js';
-import { CRON_TICK_INTERVAL_MS } from '../../../src/foundation/cron/constants.js';
+} from '../../../src/foundation/cron/index.js';
+
+type CronEventSink = NonNullable<Parameters<typeof createCronRunner>[1]>;
 
 // mock helper
-function makeMockSink(): CronEventSink {
-  return { write: vi.fn() } as unknown as CronEventSink;
+function makeMockSink() {
+  return { write: vi.fn() };
 }
 
-describe('parseSchedule', () => {
-  it('parses "hourly" → { type: "hourly" }', () => {
-    expect(parseSchedule('hourly')).toEqual({ type: 'hourly' });
-  });
-
-  it('parses "daily:06:00" → { type: "daily", time: "06:00" }', () => {
-    expect(parseSchedule('daily:06:00')).toEqual({ type: 'daily', time: '06:00' });
-  });
-
-  it('parses "interval:5m" → { type: "interval", ms: 300_000 }', () => {
-    expect(parseSchedule('interval:5m')).toEqual({ type: 'interval', ms: 300_000 });
-  });
-
-  it('unknown format falls back to hourly (no console.warn)', () => {
-    expect(parseSchedule('bogus')).toEqual({ type: 'hourly' });
-  });
-
-  it('unknown format + sink → cron_parse_fallback audit written', () => {
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const sink = makeMockSink();
-    parseSchedule('bogus', sink);
-    expect(sink.write).toHaveBeenCalledWith(CRON_AUDIT_EVENTS.PARSE_FALLBACK, 'input=bogus', 'fallback=hourly');
-    warnSpy.mockRestore();
-  });
-
-  it('empty string falls back', () => {
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    expect(parseSchedule('')).toEqual({ type: 'hourly' });
-    warnSpy.mockRestore();
-  });
-
-  it('interval:0m returns null（G3 验证）', () => {
-    const sink = makeMockSink();
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    expect(parseSchedule('interval:0m', sink)).toBeNull();
-    expect(sink.write).toHaveBeenCalledWith(CRON_AUDIT_EVENTS.PARSE_INVALID, 'input=interval:0m', 'reason=invalid_interval');
-    warnSpy.mockRestore();
-  });
-
-  it('daily:25:99 returns null（G3 验证）', () => {
-    const sink = makeMockSink();
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    expect(parseSchedule('daily:25:99', sink)).toBeNull();
-    expect(sink.write).toHaveBeenCalledWith(CRON_AUDIT_EVENTS.PARSE_INVALID, 'input=daily:25:99', 'reason=invalid_daily_time');
-    warnSpy.mockRestore();
-  });
-});
-
 describe('CronRunner', () => {
-  let sink: CronEventSink;
+  let sink: ReturnType<typeof makeMockSink> & CronEventSink;
 
   beforeEach(() => {
     vi.useFakeTimers({ now: new Date(2026, 3, 21, 10, 30, 0) });
@@ -76,60 +28,85 @@ describe('CronRunner', () => {
     vi.useRealTimers();
   });
 
-  it('createCronRunner 工厂内自动 start（phase 1445 Step D 裁定②：调用方不再显式 start）', () => {
+  // @verifies Cron-START
+  it('createCronRunner 工厂内自动 start（phase 1445 Step D 裁定②：调用方不再显式 start）', async () => {
     const customTickMs = CRON_TICK_INTERVAL_MS * 2;
     const setTimeoutSpy = vi.spyOn(global, 'setTimeout');
-    const job: CronJob = { name: 'test', enabled: true, schedule: { type: 'hourly' }, handler: vi.fn() };
+    const job: CronJob = { name: 'test', enabled: true, schedule: { type: 'hourly' }, handler: vi.fn(async () => {}) };
     const runner = createCronRunner([job], sink, customTickMs);
     // tickMs 经工厂参数透传到 start
     expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
     expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), customTickMs);
     expect(sink.write).toHaveBeenCalledWith(CRON_AUDIT_EVENTS.RUNNER_STARTED, 'jobs=1');
-    runner.stop();
+    await runner.stop();
   });
 
-  it('createCronRunner 默认 tickMs = CRON_TICK_INTERVAL_MS', () => {
+  // @verifies Cron-START
+  it('createCronRunner 默认 tickMs = CRON_TICK_INTERVAL_MS', async () => {
     const setTimeoutSpy = vi.spyOn(global, 'setTimeout');
-    const job: CronJob = { name: 'test', enabled: true, schedule: { type: 'hourly' }, handler: vi.fn() };
+    const job: CronJob = { name: 'test', enabled: true, schedule: { type: 'hourly' }, handler: vi.fn(async () => {}) };
     const runner = createCronRunner([job], sink);
     expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), CRON_TICK_INTERVAL_MS);
-    runner.stop();
+    await runner.stop();
   });
 
-  it('start is idempotent（重复调 timer 唯一）', () => {
+  // @verifies Cron-START
+  it('start is idempotent（重复调 timer 唯一）', async () => {
     const setTimeoutSpy = vi.spyOn(global, 'setTimeout');
-    const job: CronJob = { name: 'test', enabled: true, schedule: { type: 'hourly' }, handler: vi.fn() };
+    const job: CronJob = { name: 'test', enabled: true, schedule: { type: 'hourly' }, handler: vi.fn(async () => {}) };
     const runner = new CronRunner([job], sink);
     runner.start();
     expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
     runner.start();
     expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
-    runner.stop();
+    await runner.stop();
   });
 
-  it('start() writes cron_runner_started audit', () => {
-    const job: CronJob = { name: 'test', enabled: true, schedule: { type: 'hourly' }, handler: vi.fn() };
+  // @verifies Cron-LIFECYCLE-EVENTS
+  it('start() writes cron_runner_started audit', async () => {
+    const job: CronJob = { name: 'test', enabled: true, schedule: { type: 'hourly' }, handler: vi.fn(async () => {}) };
     const runner = new CronRunner([job], sink);
     runner.start();
     expect(sink.write).toHaveBeenCalledWith(CRON_AUDIT_EVENTS.RUNNER_STARTED, 'jobs=1');
-    runner.stop();
+    await runner.stop();
+
+    const jobs2: CronJob[] = [
+      { name: 'test-a', enabled: true, schedule: { type: 'hourly' }, handler: vi.fn(async () => {}) },
+      { name: 'test-b', enabled: true, schedule: { type: 'daily', time: '06:00' }, handler: vi.fn(async () => {}) },
+    ];
+    const runner2 = new CronRunner(jobs2, sink);
+    runner2.start();
+    expect(sink.write).toHaveBeenCalledWith(CRON_AUDIT_EVENTS.RUNNER_STARTED, 'jobs=2');
+    await runner2.stop();
   });
 
-  it('stop() writes cron_runner_stopped audit', () => {
-    const job: CronJob = { name: 'test', enabled: true, schedule: { type: 'hourly' }, handler: vi.fn() };
+  // @verifies Cron-LIFECYCLE-EVENTS
+  it('stop() writes cron_runner_stopped audit', async () => {
+    const job: CronJob = { name: 'test', enabled: true, schedule: { type: 'hourly' }, handler: vi.fn(async () => {}) };
     const runner = new CronRunner([job], sink);
     runner.start();
     sink.write.mockClear();
-    runner.stop();
+    await runner.stop();
     expect(sink.write).toHaveBeenCalledWith(CRON_AUDIT_EVENTS.RUNNER_STOPPED, 'jobs=1');
+
+    const jobs2: CronJob[] = [
+      { name: 'test-a', enabled: true, schedule: { type: 'hourly' }, handler: vi.fn(async () => {}) },
+      { name: 'test-b', enabled: true, schedule: { type: 'daily', time: '06:00' }, handler: vi.fn(async () => {}) },
+    ];
+    const runner2 = new CronRunner(jobs2, sink);
+    runner2.start();
+    sink.write.mockClear();
+    await runner2.stop();
+    expect(sink.write).toHaveBeenCalledWith(CRON_AUDIT_EVENTS.RUNNER_STOPPED, 'jobs=2');
   });
 
-  it('stop clears timer; subsequent tick no-op', () => {
+  // @verifies Cron-ELIGIBLE
+  it('stop clears timer; subsequent tick no-op', async () => {
     const handler = vi.fn().mockResolvedValue(undefined);
     const job: CronJob = { name: 'test', enabled: true, schedule: { type: 'hourly' }, handler };
     const runner = new CronRunner([job], sink);
     runner.start();
-    runner.stop();
+    await runner.stop();
     vi.advanceTimersByTime(5 * CRON_TICK_INTERVAL_MS);
     expect(handler).not.toHaveBeenCalled();
   });
@@ -144,6 +121,7 @@ describe('CronRunner', () => {
     await Promise.resolve();
   });
 
+  // @verifies Cron-ELIGIBLE
   it('tick skips disabled job', () => {
     const handler = vi.fn();
     const job: CronJob = { name: 'test', enabled: false, schedule: { type: 'hourly' }, handler };
@@ -152,6 +130,7 @@ describe('CronRunner', () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
+  // @verifies Cron-NO-OVERLAP
   it('tick prevents concurrent handler execution (running guard)', async () => {
     let resolveFn: () => void;
     const handler = vi.fn(() => new Promise<void>((r) => { resolveFn = r; }));
@@ -165,6 +144,7 @@ describe('CronRunner', () => {
     expect(handler).toHaveBeenCalledTimes(1); // 仍然只调一次
     resolveFn!();
     await vi.runAllTicks();
+    await runner.stop();
   });
 
   it('handler error → cron_job_error audit (no console.error)', async () => {
@@ -181,32 +161,53 @@ describe('CronRunner', () => {
     );
   });
 
+  // 同周期去重对照（固定在本地 10:30 非跨 UTC 午夜窗口；Cron-HOUR 留待跨 UTC 日界产品偏差解决后绑定）。
   it('computeRunKey: hourly format', async () => {
     const handler = vi.fn().mockResolvedValue(undefined);
     const job: CronJob = { name: 'test', enabled: true, schedule: { type: 'hourly' }, handler };
     const runner = new CronRunner([job], sink);
-    runner.tick();
-    expect(handler).toHaveBeenCalledTimes(1);
-    await Promise.resolve();
-    await Promise.resolve();
-    vi.setSystemTime(new Date(2026, 3, 21, 11, 30, 0));
-    runner.tick();
-    expect(handler).toHaveBeenCalledTimes(2); // 新小时 key
+    try {
+      vi.setSystemTime(new Date(2026, 3, 21, 10, 30, 0));
+      runner.tick();
+      expect(handler).toHaveBeenCalledTimes(1);
+      await vi.runAllTicks();
+      // 已完成前提下，同一小时区块内再次 tick 不重跑
+      vi.setSystemTime(new Date(2026, 3, 21, 10, 45, 0));
+      runner.tick();
+      expect(handler).toHaveBeenCalledTimes(1);
+      // 下一小时新区块正例
+      vi.setSystemTime(new Date(2026, 3, 21, 11, 30, 0));
+      runner.tick();
+      expect(handler).toHaveBeenCalledTimes(2); // 新小时 key
+      await vi.runAllTicks();
+    } finally {
+      await runner.stop();
+    }
   });
 
+  // 同周期去重对照（30 分钟区块；Cron-HOUR 留待跨 UTC 日界产品偏差解决后绑定）。
   it('computeRunKey: interval block', async () => {
-    const INTERVAL_BLOCK_MS = 30 * 60 * 1000; // 30 分钟 interval block 的毫秒预算。
+    const schedule = parseSchedule('interval:30m')!;
     const handler = vi.fn().mockResolvedValue(undefined);
-    const job: CronJob = { name: 'test', enabled: true, schedule: { type: 'interval', ms: INTERVAL_BLOCK_MS }, handler };
+    const job: CronJob = { name: 'test', enabled: true, schedule, handler };
     const runner = new CronRunner([job], sink);
-    runner.tick();
-    expect(handler).toHaveBeenCalledTimes(1);
-    await Promise.resolve();
-    await Promise.resolve();
-    // advance 30 min（跨 block）
-    vi.setSystemTime(new Date(2026, 3, 21, 11, 0, 0));
-    runner.tick();
-    expect(handler).toHaveBeenCalledTimes(2);
+    try {
+      vi.setSystemTime(new Date(2026, 3, 21, 10, 30, 0));
+      runner.tick();
+      expect(handler).toHaveBeenCalledTimes(1);
+      await vi.runAllTicks();
+      // 已完成前提下，同一 30 分钟区块内再次 tick 不重跑
+      vi.setSystemTime(new Date(2026, 3, 21, 10, 45, 0));
+      runner.tick();
+      expect(handler).toHaveBeenCalledTimes(1);
+      // 下一 30 分钟区块正例
+      vi.setSystemTime(new Date(2026, 3, 21, 11, 0, 0));
+      runner.tick();
+      expect(handler).toHaveBeenCalledTimes(2);
+      await vi.runAllTicks();
+    } finally {
+      await runner.stop();
+    }
   });
 
   it('handler timeout 后 background settle → emit JOB_LATE_SETTLED 含 job + run_key + late_settle_ms', async () => {
