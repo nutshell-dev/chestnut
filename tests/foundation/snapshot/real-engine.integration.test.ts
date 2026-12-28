@@ -49,6 +49,7 @@ function create(layout: RealLayout): Promise<Snapshot> {
 
 describe('Snapshot real L1 physical integration closure', () => {
   // @verifies Snapshot-LAYOUT-SELF-EXCLUDE
+  // @verifies Snapshot-IGNORE-RULES
   it('uses only snapshot/ layout and excludes its own store, rules and state', async () => {
     const layout = await makeLayout('snapshot-real-layout-');
     await fsp.writeFile(path.join(layout.dir, 'business.txt'), 'business bytes\n');
@@ -106,6 +107,7 @@ describe('Snapshot real L1 physical integration closure', () => {
   });
 
   // @verifies Snapshot-MAINTENANCE-AND-SPACE
+  // @verifies Snapshot-MAINTENANCE-ENGINE
   it('runs real lossless maintenance and retains readable snapshot bytes', async () => {
     const layout = await makeLayout('snapshot-real-maintenance-');
     const snapshot = await create(layout);

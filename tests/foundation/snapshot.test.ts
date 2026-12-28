@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { SNAPSHOT_IGNORE_PATTERNS } from '../../src/assembly/config/snapshot-patterns.js';
 import { SNAPSHOT_AUDIT_EVENTS } from '../../src/foundation/snapshot/audit-events.js';
 import { VersionEngineError } from '../../src/foundation/version-engine/index.js';
+import { COMMIT_THROTTLE_MS } from '../../src/foundation/snapshot/snapshot.js';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import {
   createSnapshotFixture,
@@ -40,6 +41,7 @@ describe('Snapshot with memory VersionEngine', () => {
   }
 
   // @verifies Snapshot-INIT-AND-OPEN
+  // @verifies Snapshot-INIT-ENGINE
   it('init creates snapshot/store, JSON ignore rules and an initial version', async () => {
     const snapshot = fixture.makeSnapshot({
       ignorePatterns: ['stream.jsonl', 'audit.tsv', 'tasks/queues/results/'],
@@ -55,6 +57,7 @@ describe('Snapshot with memory VersionEngine', () => {
   });
 
   // @verifies Snapshot-INIT-AND-OPEN
+  // @verifies Snapshot-INIT-ENGINE
   it('init is idempotent and preserves business files', async () => {
     const snapshot = fixture.makeSnapshot();
     await snapshot.init();
@@ -82,6 +85,7 @@ describe('Snapshot with memory VersionEngine', () => {
   });
 
   // @verifies Snapshot-HISTORY-AND-NOCHANGE
+  // @verifies Snapshot-COMMIT-AUDIT
   it('commit is a no-op when the captured tree is unchanged', async () => {
     const snapshot = fixture.makeSnapshot();
     await snapshot.init();
@@ -90,9 +94,11 @@ describe('Snapshot with memory VersionEngine', () => {
     expect((await snapshot.commit('should-not-appear')).ok).toBe(true);
     expect((await engine.readLatest())?.id).toBe(before);
     expect((await engine.listVersions())).toHaveLength(1);
+    expect((await fixture.readEvents()).filter(event => event[0] === SNAPSHOT_AUDIT_EVENTS.COMMITTED)).toEqual([]);
   });
 
   // @verifies Snapshot-HISTORY-AND-NOCHANGE
+  // @verifies Snapshot-COMMIT-AUDIT
   it('commit appends a version when business content changes', async () => {
     const snapshot = fixture.makeSnapshot();
     await snapshot.init();
@@ -101,9 +107,11 @@ describe('Snapshot with memory VersionEngine', () => {
     const engine = await fixture.openReadonly();
     expect((await engine.readLatest())?.summary).toBe('add data');
     expect((await engine.listVersions())).toHaveLength(2);
+    expect((await fixture.readEvents()).filter(event => event[0] === SNAPSHOT_AUDIT_EVENTS.COMMITTED))
+      .toEqual([[SNAPSHOT_AUDIT_EVENTS.COMMITTED, `dir=${fixture.dir}`, 'message=add data']]);
   });
 
-  // @verifies Snapshot-FAILURE-AND-DEGRADATION
+  // @verifies Snapshot-COMMIT-FAILURE
   it('commit returns a structured error on an expected engine failure', async () => {
     const failure = failingAppend(() => true);
     let initialized = false;
@@ -161,6 +169,8 @@ describe('Snapshot with memory VersionEngine', () => {
   });
 
   // @verifies Snapshot-POST-COMMIT-CLEANUP
+  // @verifies Snapshot-CLEANUP-AUDIT
+  // @verifies Snapshot-COMMIT-FINALITY
   it('skips cleanup and audits a cleanup dir equal to the Snapshot root', async () => {
     const snapshot = fixture.makeSnapshot({ syncCleanupDirs: [fixture.dir] });
     await snapshot.init();
@@ -176,6 +186,8 @@ describe('Snapshot with memory VersionEngine', () => {
   });
 
   // @verifies Snapshot-POST-COMMIT-CLEANUP
+  // @verifies Snapshot-CLEANUP-AUDIT
+  // @verifies Snapshot-COMMIT-FINALITY
   it('skips cleanup and audits when realpath(Snapshot root) fails', async () => {
     const baseFs = createNoFsyncFileSystem(fixture.dir);
     const failingFs = Object.create(baseFs) as typeof baseFs;
@@ -197,6 +209,7 @@ describe('Snapshot with memory VersionEngine', () => {
   });
 
   // @verifies Snapshot-INIT-AND-OPEN
+  // @verifies Snapshot-INIT-AUDIT
   it('init returns an expected engine error and cleans snapshot/', async () => {
     const engineProvider = {
       ...fixture.world,
@@ -223,6 +236,7 @@ describe('Snapshot with memory VersionEngine', () => {
     await expect(fixture.makeSnapshot({ engineProvider }).init()).rejects.toThrow('ENOENT');
   });
 
+  // @verifies Snapshot-INIT-AUDIT
   it('init preserves its result when best-effort cleanup also fails', async () => {
     const baseFs = createNoFsyncFileSystem(fixture.dir);
     const failingFs = Object.create(baseFs) as typeof baseFs;
@@ -243,6 +257,8 @@ describe('Snapshot with memory VersionEngine', () => {
 
   // @verifies Snapshot-FAILURE-AND-DEGRADATION
   it('emits snapshot_degraded exactly on the third consecutive failure', async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
     let armed = false;
     const failure = failingAppend(() => armed);
     const snapshot = fixture.makeSnapshot({ engineProvider: failure.engineProvider });
@@ -256,6 +272,25 @@ describe('Snapshot with memory VersionEngine', () => {
     expect(failure.hits()).toBe(3);
     expect((await fixture.readEvents()).filter(event => event[0] === SNAPSHOT_AUDIT_EVENTS.DEGRADED))
       .toEqual([[SNAPSHOT_AUDIT_EVENTS.DEGRADED, `dir=${fixture.dir}`, 'consecutive=3']]);
+
+    armed = false;
+    now += COMMIT_THROTTLE_MS + 1;
+    expect((await snapshot.commit('recover')).ok).toBe(true);
+    expect(fsSync.existsSync(path.join(fixture.dir, 'snapshot', 'state.json'))).toBe(false);
+
+    armed = true;
+    now += COMMIT_THROTTLE_MS + 1;
+    await fsp.writeFile(path.join(fixture.dir, 'data.txt'), 'hello again');
+    await snapshot.commit('fail-4');
+    await snapshot.commit('fail-5');
+    expect((await fixture.readEvents()).filter(event => event[0] === SNAPSHOT_AUDIT_EVENTS.DEGRADED)).toHaveLength(1);
+    await snapshot.commit('fail-6');
+    expect(failure.hits()).toBe(6);
+    expect((await fixture.readEvents()).filter(event => event[0] === SNAPSHOT_AUDIT_EVENTS.DEGRADED))
+      .toEqual([
+        [SNAPSHOT_AUDIT_EVENTS.DEGRADED, `dir=${fixture.dir}`, 'consecutive=3'],
+        [SNAPSHOT_AUDIT_EVENTS.DEGRADED, `dir=${fixture.dir}`, 'consecutive=3'],
+      ]);
   });
 
   // @verifies Snapshot-FAILURE-AND-DEGRADATION
@@ -272,6 +307,8 @@ describe('Snapshot with memory VersionEngine', () => {
   });
 
   // @verifies Snapshot-POST-COMMIT-CLEANUP
+  // @verifies Snapshot-CLEANUP-AUDIT
+  // @verifies Snapshot-COMMIT-FINALITY
   it('emits restore failure before clean failure when cleanup has a double failure', async () => {
     const baseFs = createNoFsyncFileSystem(fixture.dir);
     const failingFs = Object.create(baseFs) as typeof baseFs;

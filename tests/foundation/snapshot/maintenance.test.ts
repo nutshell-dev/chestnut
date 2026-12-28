@@ -21,6 +21,8 @@ describe('Snapshot maintenance with memory VersionEngine', () => {
   });
 
   // @verifies Snapshot-MAINTENANCE-AND-SPACE
+  // @verifies Snapshot-MAINTENANCE-ENGINE
+  // @verifies Snapshot-MAINTENANCE-AUDIT
   it('maps engine storage facts, preserves history and emits completion', async () => {
     const engineProvider = wrapEngine(fixture.world, engine => ({
       ...engine,
@@ -52,6 +54,8 @@ describe('Snapshot maintenance with memory VersionEngine', () => {
   });
 
   // @verifies Snapshot-MAINTENANCE-AND-SPACE
+  // @verifies Snapshot-MAINTENANCE-ENGINE
+  // @verifies Snapshot-MAINTENANCE-AUDIT
   it('emits all actionable threshold warnings with actual values', async () => {
     const snapshot = fixture.makeSnapshot();
     await snapshot.init();

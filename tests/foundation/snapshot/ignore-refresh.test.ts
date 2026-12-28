@@ -19,6 +19,7 @@ describe('Snapshot ignore refresh with memory VersionEngine', () => {
   });
 
   // @verifies Snapshot-IGNORE-RULES
+  // @verifies Snapshot-IGNORE-AUDIT
   it('preserves custom JSON rules, refreshes idempotently and excludes ignored files', async () => {
     await fixture.makeSnapshot().init();
     await writeFile(ignorePath(), JSON.stringify(['# local rule', 'local.tmp', 'logs/', '*.tmp'], null, 2));
@@ -39,6 +40,11 @@ describe('Snapshot ignore refresh with memory VersionEngine', () => {
     expect(entries.some(entry => entry.startsWith('snapshot/'))).toBe(false);
     await snapshot.init();
     expect(JSON.parse(await readFile(ignorePath(), 'utf8'))).toEqual(first);
+    expect((await fixture.readEvents()).filter(event => event[0] === SNAPSHOT_AUDIT_EVENTS.IGNORE_REFRESHED))
+      .toEqual([
+        [SNAPSHOT_AUDIT_EVENTS.IGNORE_REFRESHED, `dir=${fixture.dir}`, 'added_patterns=2'],
+        [SNAPSHOT_AUDIT_EVENTS.IGNORE_REFRESHED, `dir=${fixture.dir}`, 'added_patterns=1'],
+      ]);
   });
 
   // @verifies Snapshot-SERIAL-QUEUE
@@ -52,6 +58,7 @@ describe('Snapshot ignore refresh with memory VersionEngine', () => {
     expect(content.filter(pattern => pattern === 'viewport.tsv')).toHaveLength(1);
   });
 
+  // @verifies Snapshot-IGNORE-AUDIT
   it('keeps the existing store and emits evidence when ignore writing fails', async () => {
     await fixture.makeSnapshot().init();
     const baseFs = createNoFsyncFileSystem(fixture.dir);

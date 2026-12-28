@@ -21,7 +21,8 @@
     "../tests/foundation/arch/fixtures/llm-provider-factory-options-surface.ts",
     "../tests/foundation/arch/fixtures/spawn-system-surface.ts",
     "../tests/foundation/arch/fixtures/tool-protocol-surface.ts",
-    "../tests/foundation/arch/fixtures/claw-identity-surface.ts"
+    "../tests/foundation/arch/fixtures/claw-identity-surface.ts",
+    "../tests/foundation/arch/fixtures/snapshot-commit-port-surface.ts"
   ],
   "include": []
 }

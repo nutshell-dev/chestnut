@@ -117,6 +117,7 @@ describe('SnapshotState tagged union with memory VersionEngine', () => {
   });
 
   // @verifies Snapshot-STATE-DURABILITY
+  // @verifies Snapshot-COMMIT-FAILURE
   it('reports persistFailed when the atomic state write is not durable', async () => {
     const failing = failingEngine();
     const baseFs = createNoFsyncFileSystem(fixture.dir);

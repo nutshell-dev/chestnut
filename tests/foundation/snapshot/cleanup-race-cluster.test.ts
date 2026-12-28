@@ -63,6 +63,8 @@ describe('Snapshot cleanup race/safety with memory VersionEngine', () => {
   });
 
   // @verifies Snapshot-POST-COMMIT-CLEANUP
+  // @verifies Snapshot-CLEANUP-AUDIT
+  // @verifies Snapshot-COMMIT-FINALITY
   it('rejects and audits a symlink cleanup dir escaping the Snapshot root', async () => {
     const baseFs = createNoFsyncFileSystem(fixture.dir);
     const fs = Object.create(baseFs) as typeof baseFs;
