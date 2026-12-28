@@ -8,6 +8,7 @@ import {
   patchYamlConfig,
   readYamlDocument,
   writeYamlConfig,
+  writeYamlConfigExclusive,
 } from '../../../src/foundation/config-store/index.js';
 import type { ConfigStoreErrorCode } from '../../../src/foundation/config-store/errors.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
@@ -174,6 +175,48 @@ describe('config-store write failure behavior', () => {
 
     expect(actual).toBe(serializationError);
     expect(write).not.toHaveBeenCalled();
+    expect(fs.readFileSync(configPath, 'utf8')).toBe(originalContent);
+  });
+});
+
+describe('config-store writeYamlConfigExclusive', () => {
+  it('creates a new config file exclusively and makes it readable as a raw document', () => {
+    writeYamlConfigExclusive(deps, configPath, expectedDocument);
+
+    // @verifies ConfigStore-CREATE-EXCLUSIVE
+    // @verifies ConfigStore-REAL-PERSISTENCE
+    expect(fs.readFileSync(configPath, 'utf8')).toBe(expectedContent);
+    expect(readYamlDocument(deps, configPath)).toEqual(expectedDocument);
+  });
+
+  it('rejects with already_exists when a prior writer already committed and leaves original bytes intact', () => {
+    writeYamlConfigExclusive(deps, configPath, { token: 'first', unknown: 'keep' });
+    const firstWriterContent = fs.readFileSync(configPath, 'utf8');
+
+    const actual = catchThrown(() => writeYamlConfigExclusive(deps, configPath, expectedDocument));
+
+    // @verifies ConfigStore-CREATE-EXCLUSIVE
+    expectStoreError(actual, 'already_exists');
+    expect((actual as ConfigStoreError).cause).toMatchObject({ code: 'EEXIST' });
+    expect(fs.readFileSync(configPath, 'utf8')).toBe(firstWriterContent);
+
+    writeYamlConfig(deps, configPath, expectedDocument);
+    expect(fs.readFileSync(configPath, 'utf8')).toBe(expectedContent);
+  });
+
+  it('propagates non-EEXIST exclusive write errors without altering existing bytes', () => {
+    fs.writeFileSync(configPath, originalContent);
+    const writeError = Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    const write = vi.spyOn(nodeFs, 'writeExclusiveSync').mockImplementation(() => {
+      throw writeError;
+    });
+
+    const actual = catchThrown(() => writeYamlConfigExclusive(deps, configPath, expectedDocument));
+
+    // @verifies ConfigStore-CREATE-EXCLUSIVE
+    // @verifies ConfigStore-WRITE-ERROR-PROPAGATION
+    expect(actual).toBe(writeError);
+    expect(write).toHaveBeenCalledTimes(1);
     expect(fs.readFileSync(configPath, 'utf8')).toBe(originalContent);
   });
 });

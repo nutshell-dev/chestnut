@@ -371,6 +371,7 @@ describe('ConfigStore persisted holder observations', () => {
 
     const error = await catchStoreError(runLock(() => { calls += 1; }), 'lock_indeterminate');
 
+    // @verifies ConfigStore-LOCK-INDETERMINATE
     expect(calls).toBe(0);
     expect(fs.readFileSync(`${configPath}.lock`, 'utf8')).toBe(raw);
     expect(error.cause).toMatchObject({
@@ -398,6 +399,7 @@ describe('ConfigStore persisted holder observations', () => {
 
     const error = await catchStoreError(runLock(() => { calls += 1; }), 'lock_indeterminate');
 
+    // @verifies ConfigStore-LOCK-INDETERMINATE
     expect(calls).toBe(0);
     expect(fs.readFileSync(`${configPath}.lock`, 'utf8')).toBe(raw);
     expect(error.cause).toMatchObject({
@@ -431,6 +433,7 @@ describe('ConfigStore persisted holder observations', () => {
 
     const error = await catchStoreError(runLock(() => { calls += 1; }), 'lock_indeterminate');
 
+    // @verifies ConfigStore-LOCK-INDETERMINATE
     expect(calls).toBe(0);
     expect(write).toHaveBeenCalledTimes(3); // index + capture + one committed holder record; no retry
     expect(fs.readFileSync(`${configPath}.lock`, 'utf8')).toBe(raw);
