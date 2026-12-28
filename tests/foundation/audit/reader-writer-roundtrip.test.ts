@@ -10,7 +10,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
-import { createAuditWriter } from '../../../src/foundation/audit/index.js';
+import { createAuditWriter, makeTraceId } from '../../../src/foundation/audit/index.js';
+import { AuditWriter } from '../../../src/foundation/audit/writer.js';
 import { createAuditReader } from '../../../src/foundation/audit/reader.js';
 import type { AuditRecord } from '../../../src/foundation/audit/reader.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
@@ -132,5 +133,52 @@ describe('phase 1831: writer → reader 字段往返（真实 NodeFileSystem）'
     ]);
     expect(records[0]!.trace_id).toBeUndefined();
     expect(records[0]!.cols).toEqual(['a=1', 'b=x\ty']);
+  });
+
+  // @verifies AuditLog-TRACE-COLUMN
+  it('有值 trace_id 末列落盘往返提取与中列/缺席对照', async () => {
+    // 1. 有值 trace_id：末列落盘 → reader 单独提取，普通列完整保留
+    const tracedFile = 'traced-audit.tsv';
+    const tracedWriter = new AuditWriter(nfs, tracedFile);
+    tracedWriter.traceId = makeTraceId('trace-rt-001');
+    tracedWriter.write('evt_traced', 'a=1', 'b=hello\tworld');
+    tracedWriter.dispose();
+
+    const rawTraced = await fs.readFile(path.join(rootDir, tracedFile), 'utf-8');
+    const lines = rawTraced.trimEnd().split('\n');
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.split('\t').at(-1)).toBe('trace_id=trace-rt-001');
+
+    const tracedReader = createAuditReader(nfs, tracedFile);
+    try {
+      const tracedRecords: AuditRecord[] = [];
+      for await (const rec of tracedReader.read()) tracedRecords.push(rec);
+      expect(tracedRecords).toHaveLength(1);
+      expect(tracedRecords[0]!.type).toBe('evt_traced');
+      expect(tracedRecords[0]!.trace_id).toBe('trace-rt-001');
+      expect(tracedRecords[0]!.cols).toEqual(['a=1', 'b=hello\tworld']);
+    } finally {
+      tracedReader.close();
+    }
+
+    // 2. 中列与缺席对照：中列 trace_id=... 不提取，缺席则无 trace_id
+    const controlFile = 'control-audit.tsv';
+    const controlWriter = new AuditWriter(nfs, controlFile);
+    controlWriter.write('evt_mid', 'trace_id=middle-val', 'after=keep');
+    controlWriter.write('evt_none', 'k=v');
+    controlWriter.dispose();
+
+    const controlReader = createAuditReader(nfs, controlFile);
+    try {
+      const controlRecords: AuditRecord[] = [];
+      for await (const rec of controlReader.read()) controlRecords.push(rec);
+      expect(controlRecords).toHaveLength(2);
+      expect(controlRecords[0]!.trace_id).toBeUndefined();
+      expect(controlRecords[0]!.cols).toEqual(['trace_id=middle-val', 'after=keep']);
+      expect(controlRecords[1]!.trace_id).toBeUndefined();
+      expect(controlRecords[1]!.cols).toEqual(['k=v']);
+    } finally {
+      controlReader.close();
+    }
   });
 });

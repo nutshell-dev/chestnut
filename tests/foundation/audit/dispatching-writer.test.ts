@@ -12,6 +12,7 @@ import {
 import { DispatchingAuditWriter } from '../../../src/foundation/audit/dispatching-writer.js';
 import { AuditWriter } from '../../../src/foundation/audit/writer.js';
 import { _resetFallbackForTest } from '../../../src/foundation/audit/writer.js';
+import { createAuditReader, type AuditRecord } from '../../../src/foundation/audit/reader.js';
 
 describe('DispatchingAuditWriter (phase 159)', () => {
   let tmpDir: string;
@@ -183,6 +184,56 @@ describe('DispatchingAuditWriter (phase 159)', () => {
     const fs = new NodeFileSystem({ baseDir: tmpDir });
     const dw: AuditLog = new DispatchingAuditWriter(fs, tmpDir, makeTypeToFile());
     expect(dw.__brand).toBe('AuditLog');
+  });
+
+  // @verifies AuditLog-REOPEN-CONTINUITY
+  it('reopening same physical files preserves old rows and restarts per-instance seq', async () => {
+    const fs = new NodeFileSystem({ baseDir: tmpDir });
+    const auditPath = join(tmpDir, 'audit.tsv');
+    const tickPath = join(tmpDir, 'tick.tsv');
+
+    const dw1 = new DispatchingAuditWriter(fs, tmpDir, makeTypeToFile());
+    dw1.write('turn_start', 'phase=first');
+    dw1.write('turn_end', 'phase=first');
+    dw1.write('daemon_liveness_heartbeat', 'job=a');
+    dw1.write('daemon_liveness_heartbeat', 'job=b');
+    const auditBefore = readFileSync(auditPath);
+    const tickBefore = readFileSync(tickPath);
+    dw1.dispose();
+
+    const dw2 = new DispatchingAuditWriter(fs, tmpDir, makeTypeToFile());
+    dw2.write('turn_start', 'phase=second');
+    dw2.write('turn_end', 'phase=second');
+    dw2.write('daemon_liveness_heartbeat', 'job=c');
+    dw2.write('daemon_liveness_heartbeat', 'job=d');
+    dw2.dispose();
+
+    const auditAfter = readFileSync(auditPath);
+    const tickAfter = readFileSync(tickPath);
+    expect(auditAfter.subarray(0, auditBefore.length).equals(auditBefore)).toBe(true);
+    expect(tickAfter.subarray(0, tickBefore.length).equals(tickBefore)).toBe(true);
+
+    const cases: Array<[string, string[]]> = [
+      [auditPath, ['turn_start', 'turn_end', 'turn_start', 'turn_end']],
+      [tickPath, [
+        'daemon_liveness_heartbeat',
+        'daemon_liveness_heartbeat',
+        'daemon_liveness_heartbeat',
+        'daemon_liveness_heartbeat',
+      ]],
+    ];
+    for (const [file, expectedTypes] of cases) {
+      const reader = createAuditReader(fs, file);
+      try {
+        const records: AuditRecord[] = [];
+        for await (const rec of reader.read()) records.push(rec);
+        expect(records).toHaveLength(4);
+        expect(records.map(r => r.seq)).toEqual([1, 2, 1, 2]);
+        expect(records.map(r => r.type)).toEqual(expectedTypes);
+      } finally {
+        reader.close();
+      }
+    }
   });
 
   // @verifies AuditLog-FILE-ROUTING
