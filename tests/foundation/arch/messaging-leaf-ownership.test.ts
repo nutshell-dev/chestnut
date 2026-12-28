@@ -22,7 +22,7 @@ describe('Phase 2147 B2 Messaging leaf ownership ratchet', () => {
     expect(barrel).toMatch(/initializeMessagingLayout/);
   });
 
-  // @verifies Messaging-LEAF
+  // Consumer-side scan: non-Messaging modules do not reference Messaging leaf symbols.
   it('keeps legacy leaf APIs and leaf constants inside the Messaging owner', () => {
     const violations = sourceFiles(SRC)
       .filter(file => !file.startsWith(MESSAGING + path.sep))

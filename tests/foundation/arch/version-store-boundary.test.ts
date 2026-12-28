@@ -28,6 +28,19 @@ function relative(file: string): string {
 
 describe('Phase 2319 Step B: VersionStore ownership boundary', () => {
   // @verifies VersionStore-PUBLIC-SURFACE
+  it('VersionStore barrel exposes the independent directory version library surface', async () => {
+    const mod = await import('../../../src/foundation/version-store/index.js');
+    expect(Object.keys(mod).sort()).toEqual([
+      'VERSION_STORE_FILE_ROUTING',
+      'VERSION_STORE_SNAPSHOT_IGNORE',
+      'VersionStoreError',
+      'createVersionStore',
+      'deleteVersionStoreLibrary',
+      'inspectVersionRepository',
+    ]);
+  });
+
+  // Consumer import routing and retired Snapshot compatibility surface checks.
   it('production consumers use the independent barrel, never Snapshot compatibility exports', () => {
     const service = fs.readFileSync(path.join(EVOLUTION_SYSTEM, 'skill-pool.ts'), 'utf8');
     const assembly = fs.readFileSync(path.join(SRC, 'assembly', 'file-routing-aggregator.ts'), 'utf8');
@@ -53,16 +66,22 @@ describe('Phase 2319 Step B: VersionStore ownership boundary', () => {
   });
 
   // @verifies VersionStore-DEPENDENCIES
-  it('Snapshot and VersionStore have no direct dependency edge in either direction', () => {
+  it('VersionStore has no direct dependency edge to Snapshot', () => {
+    const offenders: string[] = [];
+    for (const file of tsFiles(VERSION_STORE)) {
+      for (const specifier of specifiers(file)) {
+        if (specifier.includes('snapshot')) offenders.push(`${relative(file)} -> ${specifier}`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  // Snapshot outbound boundary: Snapshot does not depend on VersionStore.
+  it('Snapshot has no direct dependency edge to VersionStore', () => {
     const offenders: string[] = [];
     for (const file of tsFiles(SNAPSHOT)) {
       for (const specifier of specifiers(file)) {
         if (specifier.includes('version-store')) offenders.push(`${relative(file)} -> ${specifier}`);
-      }
-    }
-    for (const file of tsFiles(VERSION_STORE)) {
-      for (const specifier of specifiers(file)) {
-        if (specifier.includes('snapshot')) offenders.push(`${relative(file)} -> ${specifier}`);
       }
     }
     expect(offenders).toEqual([]);
@@ -84,7 +103,7 @@ describe('Phase 2319 Step B: VersionStore ownership boundary', () => {
     expect(offenders).toEqual([]);
   });
 
-  // @verifies VersionStore-DEPENDENCIES
+  // @verifies SkillSystem-DEPENDENCIES
   it('SkillSystem no longer imports Snapshot', () => {
     const offenders: string[] = [];
     for (const file of tsFiles(SKILL_SYSTEM)) {

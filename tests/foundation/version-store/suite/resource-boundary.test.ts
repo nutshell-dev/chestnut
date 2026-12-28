@@ -27,7 +27,7 @@ function relative(file: string): string {
 }
 
 describe('VS-RESOURCE-BOUNDARY: unique Assembly and consumer joints', () => {
-  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
+  // Assembly composition check (VersionStore ignore declaration is verified independently in library-layout.test.ts).
   it('T: Assembly composes the owner-declared version-store ignore through the barrel', () => {
     expect(VERSION_STORE_SNAPSHOT_IGNORE).toEqual(['version-store/']);
 
@@ -40,7 +40,7 @@ describe('VS-RESOURCE-BOUNDARY: unique Assembly and consumer joints', () => {
     // Actual snapshot exclusion behavior belongs to Assembly tests; this is only the owner-to-Assembly joint.
   });
 
-  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
+  // Consumer boundary check: callers consuming VersionStore do not bypass it with process commands or private Git/journal protocols.
   it('T: public business consumers neither accept process commands nor decode private Git/journal protocols', () => {
     const consumers = tsFiles(SRC).filter(file => {
       if (file.startsWith(`${VERSION_STORE}${path.sep}`)) return false;

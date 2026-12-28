@@ -63,10 +63,12 @@ export const x = 1;`;
     expect(hits[0]).toContain("import type { CronJob } from '../cron/index.js';");
   });
 
+  // @verifies Cron-DEPENDENCIES
   it('src/foundation/cron contains 0 imports of src/foundation/audit', () => {
     expect(scanDir(cronSrc, CRON_TO_AUDIT_RE)).toEqual([]);
   });
 
+  // @verifies Cron-DEPENDENCIES
   it('reverse fixture: Cron file importing AuditLog is detected', () => {
     const fixture = `import type { AuditLog } from '../../foundation/audit/index.js';
 export function f(a: AuditLog) {}`;
