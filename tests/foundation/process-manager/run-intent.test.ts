@@ -1,9 +1,11 @@
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
-import { makeAudit } from '../../helpers/audit.js';
+import { createAuditWriter, type ConfirmedAuditLog } from '../../../src/foundation/audit/index.js';
 import { testClawDaemonDir } from '../../helpers/daemon-dir.js';
-import type { ProcessManagerContext } from '../../../src/foundation/process-manager/types.js';
+import type { ProcessManagerContext, SpawnOptions } from '../../../src/foundation/process-manager/types.js';
+import { ProcessRunIntentUnknownError } from '../../../src/foundation/process-manager/types.js';
+import { ProcessManager } from '../../../src/foundation/process-manager/index.js';
 import {
   readRunIntent,
   requestRunMode,
@@ -47,15 +49,18 @@ interface RunIntentEnv {
   readonly tempDir: string;
   readonly nodeFs: NodeFileSystem;
   readonly ctx: ProcessManagerContext;
+  readonly pm: ProcessManager;
   readonly daemonDir: ReturnType<typeof testClawDaemonDir>;
   writeActiveGeneration(generationId: string, pid: number): Promise<void>;
 }
 
 async function withRunIntentEnv<T>(run: (env: RunIntentEnv) => Promise<T>): Promise<T> {
-  const tempDir = await createTrackedTempDir('run-intent-');
+  const tempDir = await createTrackedTempDir('run-intent-data-');
+  const auditDir = await createTrackedTempDir('run-intent-audit-');
+  const audit: ConfirmedAuditLog = createAuditWriter(new NodeFileSystem({ baseDir: auditDir }), 'audit.tsv', null);
   try {
     const nodeFs = new NodeFileSystem({ baseDir: tempDir });
-    const { audit } = makeAudit();
+    const pm = new ProcessManager(nodeFs, audit);
     const ctx: ProcessManagerContext = { fs: nodeFs, audit };
     const daemonDir = testClawDaemonDir(tempDir, 'claw-intent');
     await nodeFs.ensureDir(daemonDir);
@@ -63,15 +68,27 @@ async function withRunIntentEnv<T>(run: (env: RunIntentEnv) => Promise<T>): Prom
       sourceEvidence: { suite: 'run-intent' },
     })).toMatchObject({ kind: 'ready' });
     return await run({
-      tempDir, nodeFs, ctx, daemonDir,
+      tempDir, nodeFs, ctx, pm, daemonDir,
       writeActiveGeneration: (generationId, pid) => writeActiveGeneration(nodeFs, daemonDir, generationId, pid),
     });
   } finally {
+    const outcome = audit.disposeWithOutcome();
+    expect(outcome.observations.every((o) => o.kind === 'completed')).toBe(true);
     await cleanupTempDir(tempDir);
+    await cleanupTempDir(auditDir);
   }
 }
 
+function spawnOptions(tempDir: string): SpawnOptions {
+  return {
+    command: process.execPath,
+    args: ['-e', 'process.exit(0)'],
+    logFile: path.join(tempDir, 'ensure-running.log'),
+  };
+}
+
 describe.concurrent('phase 2280 C01: PM run intent', () => {
+  // @verifies ProcessManager-RUN-INTENT
   it('commits explicit start/stop revisions and reads them back', async () => {
     await withRunIntentEnv(async ({ nodeFs, ctx, daemonDir }) => {
       const start = await requestRunMode(ctx, daemonDir, 'running');
@@ -85,9 +102,11 @@ describe.concurrent('phase 2280 C01: PM run intent', () => {
       expect(stop).toMatchObject({ kind: 'committed', intent: { revision: 2, mode: 'stopped' } });
       const third = await requestRunMode(ctx, daemonDir, 'running');
       expect(third).toMatchObject({ kind: 'committed', intent: { revision: 3, mode: 'running' } });
+      expect(nodeFs.existsSync(getRunIntentPath(daemonDir))).toBe(true);
     });
   });
 
+  // @verifies ProcessManager-RUN-INTENT
   it('initializes only never_requested and never overwrites an existing stopped intent', async () => {
     await withRunIntentEnv(async ({ ctx, daemonDir }) => {
       const initial = await requestRunMode(ctx, daemonDir, 'running', { onlyIf: 'never_requested' });
@@ -108,6 +127,7 @@ describe.concurrent('phase 2280 C01: PM run intent', () => {
     });
   });
 
+  // @verifies ProcessManager-RUN-INTENT
   it('does not bump the revision when the condition fails', async () => {
     await withRunIntentEnv(async ({ ctx, daemonDir }) => {
       await requestRunMode(ctx, daemonDir, 'stopped');
@@ -117,6 +137,7 @@ describe.concurrent('phase 2280 C01: PM run intent', () => {
     });
   });
 
+  // @verifies ProcessManager-RUN-INTENT
   it('blocks unknown intent state and leaves its bytes untouched', async () => {
     await withRunIntentEnv(async ({ nodeFs, ctx, daemonDir }) => {
       const intentPath = getRunIntentPath(daemonDir);
@@ -128,6 +149,39 @@ describe.concurrent('phase 2280 C01: PM run intent', () => {
       expect(receipt).toMatchObject({ kind: 'blocked' });
       expect(nodeFs.readSync(intentPath)).toBe(before);
       expect(readRunIntent(ctx, daemonDir)).toMatchObject({ kind: 'unknown' });
+    });
+  });
+
+  // @verifies ProcessManager-RUN-INTENT
+  it('ensureRunning suppresses background start under a stopped intent and leaves bytes untouched', async () => {
+    await withRunIntentEnv(async ({ nodeFs, pm, daemonDir, tempDir }) => {
+      const stopped = await pm.requestRunMode(daemonDir, 'stopped');
+      expect(stopped).toMatchObject({ kind: 'committed', intent: { revision: 1, mode: 'stopped' } });
+      const intentPath = getRunIntentPath(daemonDir);
+      const intentBytesBefore = nodeFs.readSync(intentPath);
+
+      const outcome = await pm.ensureRunning(daemonDir, spawnOptions(tempDir));
+      expect(outcome).toEqual({ kind: 'suppressed', revision: 1, reason: 'stopped' });
+      expect(nodeFs.readSync(intentPath)).toBe(intentBytesBefore);
+      expect(nodeFs.existsSync(getSpawningDir(daemonDir))).toBe(false);
+      expect(nodeFs.existsSync(getActiveDir(daemonDir))).toBe(false);
+    });
+  });
+
+  // @verifies ProcessManager-RUN-INTENT
+  it('ensureRunning throws ProcessRunIntentUnknownError on a corrupt intent and never overwrites bytes', async () => {
+    await withRunIntentEnv(async ({ nodeFs, pm, daemonDir }) => {
+      const intentPath = getRunIntentPath(daemonDir);
+      nodeFs.ensureDirSync(path.dirname(intentPath));
+      nodeFs.writeAtomicSync(intentPath, '{broken');
+      const intentBytesBefore = nodeFs.readSync(intentPath);
+
+      await expect(pm.ensureRunning(daemonDir, spawnOptions(path.dirname(intentPath)))).rejects.toBeInstanceOf(
+        ProcessRunIntentUnknownError,
+      );
+      expect(nodeFs.readSync(intentPath)).toBe(intentBytesBefore);
+      expect(nodeFs.existsSync(getSpawningDir(daemonDir))).toBe(false);
+      expect(nodeFs.existsSync(getActiveDir(daemonDir))).toBe(false);
     });
   });
 
@@ -175,6 +229,7 @@ describe.concurrent('phase 2280 C01: PM run intent', () => {
     });
   });
 
+  // @verifies ProcessManager-RUN-INTENT
   it('recovers the original request after the last completion failure (R4)', async () => {
     await withRunIntentEnv(async ({ tempDir, ctx, daemonDir }) => {
       class CompletionLinkFaultFs extends NodeFileSystem {
@@ -205,6 +260,7 @@ describe.concurrent('phase 2280 C01: PM run intent', () => {
     });
   });
 
+  // @verifies ProcessManager-RUN-INTENT
   it('recovers an intent whose durability was unknown without duplicating the revision (R4)', async () => {
     await withRunIntentEnv(async ({ tempDir, ctx, daemonDir }) => {
       class IntentUnknownFs extends NodeFileSystem {

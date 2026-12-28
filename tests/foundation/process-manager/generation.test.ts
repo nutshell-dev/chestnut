@@ -1,5 +1,5 @@
 /**
- * Process generation directory store tests (Phase 1204 Step A).
+ * Process generation directory store tests (Phase 1204 Step A; Phase 2467 real FS/audit).
  *
  * 反向覆盖（执行计划 §6）：
  *  - 双 candidate 单 spawning（commit collision → typed foreign outcome）
@@ -12,9 +12,10 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as path from 'path';
 import * as fs from 'fs/promises';
 
-import type { FileSystem } from '../../../src/foundation/fs/index.js';
-import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
-import { makeAudit } from '../../helpers/audit.js';
+import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createAuditWriter, type ConfirmedAuditLog } from '../../../src/foundation/audit/index.js';
+import { createAuditReader, type AuditReader } from '../../../src/foundation/audit/reader.js';
+import { captureOwnedProcessRef, type ProcessRef, type ProcessStartTime } from '../../../src/foundation/process-exec/index.js';
 import { testClawDaemonDir } from '../../helpers/daemon-dir.js';
 import type { ProcessManagerContext, DaemonDir } from '../../../src/foundation/process-manager/types.js';
 import {
@@ -42,27 +43,49 @@ import {
 } from '../../../src/foundation/process-manager/generation.js';
 import { PROCESS_MANAGER_AUDIT_EVENTS } from '../../../src/foundation/process-manager/audit-events.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { installLegacyProcessRefInspector } from '../../helpers/process-ref-inspector.js';
+
+const MISMATCH_PID = process.pid + 1;
 
 describe('process generation store (Phase 1204 Step A)', () => {
   let tempDir: string;
-  let nodeFs: FileSystem;
+  let auditDir: string;
+  let nodeFs: NodeFileSystem;
+  let auditFs: NodeFileSystem;
   let daemonDir: DaemonDir;
-  let audit: ReturnType<typeof makeAudit>['audit'];
-  let events: ReturnType<typeof makeAudit>['events'];
+  let audit: ConfirmedAuditLog;
+  let reader: AuditReader;
   let ctx: ProcessManagerContext;
+  let selfRef: ProcessRef;
+  let selfStartTime: ProcessStartTime | undefined;
 
   beforeEach(async () => {
-    tempDir = await createTrackedTempDir('generation-');
-    nodeFs = createNoFsyncFileSystem(tempDir);
+    tempDir = await createTrackedTempDir('generation-data-');
+    auditDir = await createTrackedTempDir('generation-audit-');
+    nodeFs = new NodeFileSystem({ baseDir: tempDir });
+    auditFs = new NodeFileSystem({ baseDir: auditDir });
     daemonDir = testClawDaemonDir(tempDir, 'gen-a');
-    ({ audit, events } = makeAudit());
-    ctx = installLegacyProcessRefInspector({ fs: nodeFs, audit, getProcessStartTime: () => undefined });
+    audit = createAuditWriter(auditFs, 'audit.tsv', null);
+    reader = createAuditReader(auditFs, 'audit.tsv');
+    ctx = { fs: nodeFs, audit };
+    const captured = captureOwnedProcessRef(process.pid);
+    if (captured.kind !== 'captured') throw new Error(`capture self failed: ${captured.kind}`);
+    selfRef = captured.value;
+    selfStartTime = captured.target.startTime;
   });
 
   afterEach(async () => {
+    reader.close();
+    const outcome = audit.disposeWithOutcome();
+    expect(outcome.observations.every((o) => o.kind === 'completed')).toBe(true);
     await cleanupTempDir(tempDir);
+    await cleanupTempDir(auditDir);
   });
+
+  async function readEvents(): Promise<Array<[string, ...string[]]>> {
+    const events: Array<[string, ...string[]]> = [];
+    for await (const rec of reader.read()) events.push([rec.type, ...rec.cols]);
+    return events;
+  }
 
   function makeRecord(id?: string): ProcessGenerationRecord {
     const record = newProcessGeneration(ctx, daemonDir);
@@ -70,17 +93,9 @@ describe('process generation store (Phase 1204 Step A)', () => {
     return record;
   }
 
-  async function exists(p: string): Promise<boolean> {
-    try {
-      await fs.stat(p);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   describe('prepare + commit', () => {
-    it('prepares candidate generation.json and commits candidate → spawning', () => {
+    // @verifies ProcessManager-GENERATION-SLOTS
+    it('prepares candidate generation.json and commits candidate → spawning', async () => {
       const record = makeRecord();
       prepareGeneration(ctx, record);
 
@@ -95,12 +110,14 @@ describe('process generation store (Phase 1204 Step A)', () => {
       const inspection = inspectSpawning(ctx, daemonDir);
       expect(inspection).toEqual({ status: 'ok', record });
 
+      const events = await readEvents();
       const eventTypes = events.map((e) => e[0]);
       expect(eventTypes).toContain(PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_PREPARED);
       expect(eventTypes).toContain(PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMITTED);
     });
 
-    it('double candidate yields single spawning (second commit gets typed foreign outcome)', () => {
+    // @verifies ProcessManager-GENERATION-SLOTS
+    it('double candidate yields single spawning (second commit gets typed foreign outcome)', async () => {
       const winner = makeRecord('gen-winner');
       const loser = makeRecord('gen-loser');
       prepareGeneration(ctx, winner);
@@ -114,9 +131,11 @@ describe('process generation store (Phase 1204 Step A)', () => {
       const inspection = inspectSpawning(ctx, daemonDir);
       expect(inspection).toEqual({ status: 'ok', record: winner });
       expect(nodeFs.existsSync(getCandidateDir(daemonDir, loser.generation_id))).toBe(true);
+      const events = await readEvents();
       expect(events.map((e) => e[0])).toContain(PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST);
     });
 
+    // @verifies ProcessManager-GENERATION-SLOTS
     it('re-commit of the same generation converges idempotently (already_committed)', () => {
       const record = makeRecord();
       prepareGeneration(ctx, record);
@@ -127,6 +146,7 @@ describe('process generation store (Phase 1204 Step A)', () => {
       expect(retry).toEqual({ kind: 'already_committed', record });
     });
 
+    // @verifies ProcessManager-GENERATION-SLOTS
     it('malformed spawning fails closed on commit (no overwrite, no winner guessing)', async () => {
       const spawningDir = getSpawningDir(daemonDir);
       await fs.mkdir(spawningDir, { recursive: true });
@@ -140,45 +160,57 @@ describe('process generation store (Phase 1204 Step A)', () => {
       // 畸形内容原样保留；candidate 未 move
       expect(nodeFs.readSync(path.join(spawningDir, GENERATION_FILE))).toBe('{not json');
       expect(nodeFs.existsSync(getCandidateDir(daemonDir, record.generation_id))).toBe(true);
+      const events = await readEvents();
       expect(events.map((e) => e[0])).toContain(PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_MALFORMED);
     });
   });
 
   describe('writeChildPid', () => {
-    it('writes pid.json into the spawning generation', async () => {
+    // @verifies ProcessManager-GENERATION-SLOTS
+    it('writes pid.json into the spawning generation and re-reads it from a fresh context', async () => {
       const record = makeRecord();
       prepareGeneration(ctx, record);
       commitSpawning(ctx, record);
 
-      const outcome = await writeChildPid(ctx, record, 4321);
+      const outcome = await writeChildPid(ctx, record, process.pid, selfStartTime, selfRef);
       expect(outcome).toEqual({ kind: 'written' });
 
       const pidContent = JSON.parse(nodeFs.readSync(path.join(getSpawningDir(daemonDir), PID_FILE)));
       expect(pidContent.generation_id).toBe(record.generation_id);
-      expect(pidContent.pid).toBe(4321);
+      expect(pidContent.pid).toBe(process.pid);
+      const events = await readEvents();
       expect(events.map((e) => e[0])).toContain(PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_PID_WROTE);
+
+      // 跨新 ProcessManagerContext 实例从磁盘重读同一事实
+      const freshFs = new NodeFileSystem({ baseDir: tempDir });
+      const freshCtx: ProcessManagerContext = { fs: freshFs, audit };
+      expect(inspectSpawning(freshCtx, daemonDir)).toEqual({ status: 'ok', record });
     });
 
+    // @verifies ProcessManager-GENERATION-SLOTS
     it('refuses to write when the generation has moved away (no directory resurrection)', async () => {
       const record = makeRecord();
       prepareGeneration(ctx, record);
       commitSpawning(ctx, record);
       // generation 已被 activate 移走
-      await writeChildPid(ctx, record, 4321);
+      await writeChildPid(ctx, record, process.pid, selfStartTime, selfRef);
       expect(
         activateGeneration(ctx, daemonDir, {
           generationId: record.generation_id,
-          pid: 4321,
+          pid: process.pid,
         }).kind,
       ).toBe('activated');
       expect(nodeFs.existsSync(getSpawningDir(daemonDir))).toBe(false);
 
-      const outcome = await writeChildPid(ctx, record, 4321);
+      const outcome = await writeChildPid(ctx, record, process.pid, selfStartTime, selfRef);
       expect(outcome).toEqual({ kind: 'generation_moved' });
       // existing-generation 语义：不得复活已移动的 spawning 目录
       expect(nodeFs.existsSync(getSpawningDir(daemonDir))).toBe(false);
+      const freshCtx: ProcessManagerContext = { fs: new NodeFileSystem({ baseDir: tempDir }), audit };
+      expect(inspectActive(freshCtx, daemonDir)).toEqual({ status: 'ok', record });
     });
 
+    // @verifies ProcessManager-GENERATION-SLOTS
     it('refuses to write when a foreign generation holds spawning', async () => {
       const mine = makeRecord('gen-mine');
       const foreign = makeRecord('gen-foreign');
@@ -186,76 +218,82 @@ describe('process generation store (Phase 1204 Step A)', () => {
       commitSpawning(ctx, foreign);
       prepareGeneration(ctx, mine);
 
-      const outcome = await writeChildPid(ctx, mine, 4321);
+      const outcome = await writeChildPid(ctx, mine, process.pid);
       expect(outcome).toEqual({ kind: 'generation_moved' });
       expect(nodeFs.existsSync(path.join(getSpawningDir(daemonDir), PID_FILE))).toBe(false);
     });
   });
 
   describe('activate', () => {
-    async function spawnCommitted(pid = 4321): Promise<ProcessGenerationRecord> {
+    async function spawnCommitted(pid = process.pid): Promise<ProcessGenerationRecord> {
       const record = makeRecord();
       prepareGeneration(ctx, record);
       commitSpawning(ctx, record);
-      await writeChildPid(ctx, record, pid);
+      await writeChildPid(ctx, record, pid, selfStartTime, selfRef);
       return record;
     }
 
+    // @verifies ProcessManager-GENERATION-SLOTS
     it('moves matching spawning generation to active', async () => {
       const record = await spawnCommitted();
       const outcome = activateGeneration(ctx, daemonDir, {
         generationId: record.generation_id,
-        pid: 4321,
+        pid: process.pid,
       });
       expect(outcome).toEqual({ kind: 'activated', record });
       expect(nodeFs.existsSync(getSpawningDir(daemonDir))).toBe(false);
       expect(inspectActive(ctx, daemonDir)).toEqual({ status: 'ok', record });
       // pid.json 随目录整体 move（单 SoT）
       const pidContent = JSON.parse(nodeFs.readSync(path.join(getActiveDir(daemonDir), PID_FILE)));
-      expect(pidContent.pid).toBe(4321);
+      expect(pidContent.pid).toBe(process.pid);
+      const events = await readEvents();
       expect(events.map((e) => e[0])).toContain(PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_ACTIVATED);
     });
 
+    // @verifies ProcessManager-GENERATION-SLOTS
     it('rejects activation with a foreign generation ID (spawning untouched)', async () => {
       const record = await spawnCommitted();
-      const outcome = activateGeneration(ctx, daemonDir, { generationId: 'gen-other', pid: 4321 });
+      const outcome = activateGeneration(ctx, daemonDir, { generationId: 'gen-other', pid: process.pid });
       expect(outcome).toEqual({ kind: 'identity_mismatch', record });
       expect(inspectSpawning(ctx, daemonDir)).toEqual({ status: 'ok', record });
     });
 
+    // @verifies ProcessManager-GENERATION-SLOTS
     it('rejects activation when pid.json identity does not match the child', async () => {
-      const record = await spawnCommitted(4321);
+      const record = await spawnCommitted(process.pid);
       const outcome = activateGeneration(ctx, daemonDir, {
         generationId: record.generation_id,
-        pid: 9999,
+        pid: MISMATCH_PID,
       });
       expect(outcome).toEqual({ kind: 'identity_mismatch', record });
       expect(inspectSpawning(ctx, daemonDir)).toEqual({ status: 'ok', record });
     });
 
+    // @verifies ProcessManager-GENERATION-SLOTS
     it('rejects activation before parent wrote the child PID', async () => {
       const record = makeRecord();
       prepareGeneration(ctx, record);
       commitSpawning(ctx, record);
       const outcome = activateGeneration(ctx, daemonDir, {
         generationId: record.generation_id,
-        pid: 4321,
+        pid: process.pid,
       });
       expect(outcome.kind).toBe('identity_mismatch');
       expect(inspectSpawning(ctx, daemonDir)).toEqual({ status: 'ok', record });
     });
 
+    // @verifies ProcessManager-GENERATION-SLOTS
     it('active collision re-reads the winner and loses without overwrite', async () => {
       const first = await spawnCommitted();
       expect(
-        activateGeneration(ctx, daemonDir, { generationId: first.generation_id, pid: 4321 }).kind,
+        activateGeneration(ctx, daemonDir, { generationId: first.generation_id, pid: process.pid }).kind,
       ).toBe('activated');
 
       // 第二个 generation 占住 spawning、尝试 activate → 撞 active（fresh generation 不动）
-      const second = await spawnCommitted(5555);
+      const second = await spawnCommitted(process.pid);
       const outcome = activateGeneration(ctx, daemonDir, {
         generationId: second.generation_id,
-        pid: 5555,
+        pid: process.pid,
       });
       expect(outcome).toEqual({ kind: 'collision', winner: first });
       expect(inspectActive(ctx, daemonDir)).toEqual({ status: 'ok', record: first });
@@ -263,9 +301,10 @@ describe('process generation store (Phase 1204 Step A)', () => {
       expect(inspectSpawning(ctx, daemonDir)).toEqual({ status: 'ok', record: second });
     });
 
+    // @verifies ProcessManager-GENERATION-SLOTS
     it('duplicate activate of the same generation converges (already_active)', async () => {
       const record = await spawnCommitted();
-      const identity = { generationId: record.generation_id, pid: 4321 };
+      const identity = { generationId: record.generation_id, pid: process.pid };
       expect(activateGeneration(ctx, daemonDir, identity).kind).toBe('activated');
       // 崩溃窗口重演：move 已成功、child 重试
       const retry = activateGeneration(ctx, daemonDir, identity);
@@ -274,26 +313,29 @@ describe('process generation store (Phase 1204 Step A)', () => {
   });
 
   describe('retire', () => {
+    // @verifies ProcessManager-GENERATION-SLOTS
     it('retires an active generation into retired/<generation-id>', async () => {
       const record = makeRecord('gen-retire');
       prepareGeneration(ctx, record);
       commitSpawning(ctx, record);
-      await writeChildPid(ctx, record, 4321);
-      activateGeneration(ctx, daemonDir, { generationId: record.generation_id, pid: 4321 });
+      await writeChildPid(ctx, record, process.pid, selfStartTime, selfRef);
+      activateGeneration(ctx, daemonDir, { generationId: record.generation_id, pid: process.pid });
 
       const outcome = retireGeneration(ctx, daemonDir, { generationId: record.generation_id }, 'shutdown', 'active');
       expect(outcome).toEqual({ kind: 'retired', record });
       expect(nodeFs.existsSync(getActiveDir(daemonDir))).toBe(false);
       expect(nodeFs.existsSync(path.join(getRetiredDirFor(daemonDir, record.generation_id), GENERATION_FILE))).toBe(true);
+      const events = await readEvents();
       expect(events.map((e) => e[0])).toContain(PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_RETIRED);
     });
 
+    // @verifies ProcessManager-GENERATION-SLOTS
     it('late retire does not touch a fresh generation (mismatch)', async () => {
       const fresh = makeRecord('gen-fresh');
       prepareGeneration(ctx, fresh);
       commitSpawning(ctx, fresh);
-      await writeChildPid(ctx, fresh, 4321);
-      activateGeneration(ctx, daemonDir, { generationId: fresh.generation_id, pid: 4321 });
+      await writeChildPid(ctx, fresh, process.pid, selfStartTime, selfRef);
+      activateGeneration(ctx, daemonDir, { generationId: fresh.generation_id, pid: process.pid });
 
       const outcome = retireGeneration(ctx, daemonDir, { generationId: 'gen-stale' }, 'shutdown', 'active');
       expect(outcome).toEqual({ kind: 'mismatch', record: fresh });
@@ -302,6 +344,7 @@ describe('process generation store (Phase 1204 Step A)', () => {
       expect(nodeFs.existsSync(getRetiredDirFor(daemonDir, 'gen-stale'))).toBe(false);
     });
 
+    // @verifies ProcessManager-GENERATION-SLOTS
     it('retire collision when another reclaimer already disposed the generation', async () => {
       const record = makeRecord('gen-collide');
       prepareGeneration(ctx, record);
@@ -323,6 +366,7 @@ describe('process generation store (Phase 1204 Step A)', () => {
       expect(inspectSpawning(ctx, daemonDir)).toEqual({ status: 'ok', record });
     });
 
+    // @verifies ProcessManager-GENERATION-SLOTS
     it('malformed source directory fails closed', async () => {
       const spawningDir = getSpawningDir(daemonDir);
       await fs.mkdir(spawningDir, { recursive: true });
@@ -336,6 +380,7 @@ describe('process generation store (Phase 1204 Step A)', () => {
   });
 
   describe('failure fact', () => {
+    // @verifies ProcessManager-GENERATION-SLOTS
     it('writes failure.json into spawning before retire', async () => {
       const record = makeRecord();
       prepareGeneration(ctx, record);
@@ -346,9 +391,11 @@ describe('process generation store (Phase 1204 Step A)', () => {
       const failure = JSON.parse(nodeFs.readSync(path.join(getSpawningDir(daemonDir), FAILURE_FILE)));
       expect(failure.generation_id).toBe(record.generation_id);
       expect(failure.reason).toBe('child died during boot');
+      const events = await readEvents();
       expect(events.map((e) => e[0])).toContain(PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_FAILED);
     });
 
+    // @verifies ProcessManager-GENERATION-SLOTS
     it('does not resurrect a moved generation when writing failure', async () => {
       const record = makeRecord();
       prepareGeneration(ctx, record);
@@ -362,6 +409,7 @@ describe('process generation store (Phase 1204 Step A)', () => {
   });
 
   describe('daemonDir isolation', () => {
+    // @verifies ProcessManager-GENERATION-SLOTS
     it('generations under different daemonDirs do not see each other', async () => {
       const otherDir = testClawDaemonDir(tempDir, 'gen-b');
       const recordA = newProcessGeneration(ctx, daemonDir);
@@ -375,12 +423,11 @@ describe('process generation store (Phase 1204 Step A)', () => {
 
       expect(inspectSpawning(ctx, daemonDir)).toEqual({ status: 'ok', record: recordA });
       expect(inspectSpawning(ctx, otherDir)).toEqual({ status: 'ok', record: recordB });
-      await Promise.resolve(); // 隔离断言纯 sync、无需 IO 等待
     });
   });
 
   describe('stop intents (Phase 1204 Step F)', () => {
-    it('writeStopIntent persists target_generation_id and observed_location', () => {
+    it('writeStopIntent persists target_generation_id and observed_location', async () => {
       const outcome = writeStopIntent(ctx, daemonDir, 'req-1', 'gen-a', 'spawning');
       expect(outcome.kind).toBe('written');
       if (outcome.kind !== 'written') return;
@@ -390,6 +437,7 @@ describe('process generation store (Phase 1204 Step A)', () => {
 
       const filePath = path.join(getStopIntentsDir(daemonDir), 'req-1.json');
       expect(nodeFs.existsSync(filePath)).toBe(true);
+      const events = await readEvents();
       expect(events.map((e) => e[0])).toContain(PROCESS_MANAGER_AUDIT_EVENTS.STOP_INTENT_RECORDED);
     });
 
@@ -419,6 +467,7 @@ describe('process generation store (Phase 1204 Step A)', () => {
 
       // hasStopIntentForGeneration must fail-closed (treat as present) and audit.
       expect(hasStopIntentForGeneration(ctx, daemonDir, 'gen-any')).toBe(true);
+      const events = await readEvents();
       const malformedEvents = events.filter((e) => e[0] === PROCESS_MANAGER_AUDIT_EVENTS.STOP_INTENT_MALFORMED);
       expect(malformedEvents.length).toBeGreaterThanOrEqual(1);
     });
