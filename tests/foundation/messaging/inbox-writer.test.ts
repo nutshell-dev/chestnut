@@ -11,14 +11,16 @@ import { randomUUID } from 'crypto';
 import { createInboxWriter, InboxWriter, MESSAGING_WRITER_LIMITS_DEFAULT } from '../../../src/foundation/messaging/index.js';
 
 
-import type { FileSystem } from '../../../src/foundation/fs/index.js';
-import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
+import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createAuditWriter, createAuditReader } from '../../../src/foundation/audit/index.js';
 import type { InboxMessage } from '../../../src/foundation/messaging/types.js';
 import { INBOX_PENDING_DIR } from '../../../src/foundation/messaging/dirs.js';
 import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import { decodeInbox } from '../../../src/foundation/messaging/codec-inbox.js';
 
 const UUID_V4_RE = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
+const DONE_DEDUP_WINDOW_MS = 60_000;
+const SHORT_DONE_DEDUP_WINDOW_MS = 1_000;
 
 function extractUuid(filename: string): string | undefined {
   const match = filename.match(new RegExp(`(${UUID_V4_RE})\\.md$`, 'i'));
@@ -27,8 +29,8 @@ function extractUuid(filename: string): string | undefined {
 
 describe('InboxWriter', () => {
   let testDir: string;
-  let nfs: FileSystem;
-  let auditCalls: string[];
+  let nfs: NodeFileSystem;
+  let auditFs: NodeFileSystem;
   let writer: InboxWriter;
 
   beforeEach(async () => {
@@ -36,15 +38,17 @@ describe('InboxWriter', () => {
     testDir = path.join(tmpdir(), `inbox-writer-${randomUUID()}`);
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(testDir, { recursive: true });
-    nfs = createNoFsyncFileSystem(testDir);
-    auditCalls = [];
-    const audit = {
-      write(type: string, ...cols: (string | number)[]) {
-        auditCalls.push(`${type}:${cols.join(',')}`);
-      },
-    };
+    nfs = new NodeFileSystem({ baseDir: testDir });
+    auditFs = new NodeFileSystem({ baseDir: path.join(testDir, '_audit') });
+    const audit = createAuditWriter(auditFs, 'audit.tsv');
     writer = createInboxWriter(nfs, '.', audit, MESSAGING_WRITER_LIMITS_DEFAULT);
   });
+
+  async function readAuditCalls(): Promise<string[]> {
+    const lines: string[] = [];
+    for await (const rec of createAuditReader(auditFs, 'audit.tsv').read()) lines.push(`${rec.type}:${rec.cols.join(',')}`);
+    return lines;
+  }
 
   afterEach(async () => {
     vi.restoreAllMocks();
@@ -53,6 +57,7 @@ describe('InboxWriter', () => {
 
   // ─── .write() ────────────────────────────────────────────────────────────
 
+  // @verifies Messaging-IN-ID
   it('write creates a file with correct frontmatter', async () => {
     const msg: InboxMessage = {
       id: `test-${randomUUID()}`,
@@ -71,6 +76,7 @@ describe('InboxWriter', () => {
     expect(files[0]).toMatch(new RegExp(`^sender-\\d{15}_high_${UUID_V4_RE}\\.md$`, 'i'));
   });
 
+  // @verifies Messaging-IN-ID
   it('write preserves caller-owned id and uses an independent UUID filename suffix', async () => {
     const callerId = `message-${randomUUID()}`;
     const msg: InboxMessage = {
@@ -96,6 +102,7 @@ describe('InboxWriter', () => {
     expect(decoded.id).toBe(callerId);
   });
 
+  // @verifies Messaging-IN-ID
   it('write does not mutate the input message object', async () => {
     const msg: InboxMessage = {
       id: 'legacy-caller-id',
@@ -118,19 +125,21 @@ describe('InboxWriter', () => {
     expect(decoded.id).toBe('legacy-caller-id');
   });
 
+  // @verifies Messaging-IN-EVENT
   it('write audits INBOX_WRITTEN on success', async () => {
     const msg: InboxMessage = {
       id: `test-${randomUUID()}`, type: 'message', from: 'sender', to: 'claw',
       content: 'Hello', priority: 'normal', timestamp: new Date().toISOString(),
     };
     await writer.write(msg);
-    const written = auditCalls.find(c => c.startsWith('inbox_written:'));
+    const written = (await readAuditCalls()).find(c => c.startsWith('inbox_written:'));
     expect(written).toBeDefined();
     // phase 1851 Step B: messaging events record message identity only
     expect(written).toContain(`id=${msg.id}`);
     expect(written).toContain('type=message');
   });
 
+  // @verifies Messaging-IN-EVENT
   it('write audits INBOX_WRITE_FAILED and throws on failure', async () => {
     // Make directory read-only to force write failure
     const pendingDir = path.join(testDir, 'inbox', 'pending');
@@ -144,7 +153,7 @@ describe('InboxWriter', () => {
 
     try {
       await expect(writer.write(msg)).rejects.toThrow();
-      const failed = auditCalls.find(c => c.startsWith('inbox_write_failed:'));
+      const failed = (await readAuditCalls()).find(c => c.startsWith('inbox_write_failed:'));
       expect(failed).toBeDefined();
       expect(failed).toContain(`id=${msg.id}`);
       expect(failed).toContain('type=message');
@@ -153,6 +162,7 @@ describe('InboxWriter', () => {
     }
   });
 
+  // @verifies Messaging-IN-ID
   it('concurrent async writes with frozen timestamp produce distinct files and no overwrites', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(1234567890123);
 
@@ -189,6 +199,7 @@ describe('InboxWriter', () => {
 
   // ─── .writeSync() ────────────────────────────────────────────────────────
 
+  // @verifies Messaging-IN-ID
   it('writeSync creates a file with correct frontmatter', () => {
     writer.writeSync({
       type: 'ping',
@@ -202,6 +213,7 @@ describe('InboxWriter', () => {
     expect(files[0]).toMatch(new RegExp(`^motion-\\d{15}_high_${UUID_V4_RE}\\.md$`, 'i'));
   });
 
+  // @verifies Messaging-IN-ID
   it('writeSync reuses a single UUID for envelope id and filename suffix', () => {
     writer.writeSync({
       type: 'ping',
@@ -220,16 +232,18 @@ describe('InboxWriter', () => {
     expect(decoded.id).toBe(`ping-${suffix}`);
   });
 
-  it('writeSync audits INBOX_WRITTEN on success', () => {
+  // @verifies Messaging-IN-EVENT
+  it('writeSync audits INBOX_WRITTEN on success', async () => {
     writer.writeSync({ type: 'ping', source: 'motion', priority: 'normal', body: 'test' });
-    const written = auditCalls.find(c => c.startsWith('inbox_written:'));
+    const written = (await readAuditCalls()).find(c => c.startsWith('inbox_written:'));
     expect(written).toBeDefined();
     // phase 1851 Step B: messaging events record message identity only
     expect(written).toMatch(/id=ping-[0-9a-f-]+/);
     expect(written).toContain('type=ping');
   });
 
-  it('writeSync includes metadata in the written message', () => {
+  // @verifies Messaging-IN-EVENT
+  it('writeSync includes metadata in the written message', async () => {
     writer.writeSync({
       type: 'ping',
       source: 'motion',
@@ -243,10 +257,11 @@ describe('InboxWriter', () => {
     const content = fsSync.readFileSync(path.join(testDir, 'inbox', 'pending', files[0]), 'utf-8');
     expect(content).toContain('contract_id: "c1"');
     // phase 1851 Step B: metadata stays opaque — audit events never echo it
-    expect(auditCalls.some(c => c.includes('contract_id'))).toBe(false);
+    expect((await readAuditCalls()).some(c => c.includes('contract_id'))).toBe(false);
   });
 
-  it('audits INBOX_WRITE_FAILED when ensureDir fails', () => {
+  // @verifies Messaging-IN-EVENT
+  it('audits INBOX_WRITE_FAILED when ensureDir fails', async () => {
     vi.spyOn(nfs, 'ensureDirSync').mockImplementation(() => {
       throw new Error('ENOSPC');
     });
@@ -260,14 +275,15 @@ describe('InboxWriter', () => {
         metadata: { contract_id: 'c1' },
       }),
     ).toThrow();
-    const failed = auditCalls.find(c => c.startsWith('inbox_write_failed:'));
+    const failed = (await readAuditCalls()).find(c => c.startsWith('inbox_write_failed:'));
     expect(failed).toBeDefined();
     expect(failed).toContain('type=ping');
     // phase 1851 Step B: metadata stays opaque — audit events never echo it
     expect(failed).not.toContain('contract_id');
   });
 
-  it('audits INBOX_WRITE_FAILED and rethrows reserved extraFields encode errors', () => {
+  // @verifies Messaging-IN-EVENT
+  it('audits INBOX_WRITE_FAILED and rethrows reserved extraFields encode errors', async () => {
     expect(() => writer.writeSync({
       type: 'ping',
       source: 'motion',
@@ -275,13 +291,14 @@ describe('InboxWriter', () => {
       extraFields: { id: 'override' },
     })).toThrow(/conflicts with reserved frontmatter field/);
 
-    const failed = auditCalls.find(c => c.startsWith('inbox_write_failed:'));
+    const failed = (await readAuditCalls()).find(c => c.startsWith('inbox_write_failed:'));
     expect(failed).toBeDefined();
     expect(failed).toContain('type=ping');
     expect(fsSync.existsSync(path.join(testDir, INBOX_PENDING_DIR))).toBe(false);
   });
 
-  it('audits INBOX_WRITE_FAILED and rethrows unsafe metadata key errors', () => {
+  // @verifies Messaging-IN-EVENT
+  it('audits INBOX_WRITE_FAILED and rethrows unsafe metadata key errors', async () => {
     expect(() => writer.writeSync({
       type: 'ping',
       source: 'motion',
@@ -289,11 +306,12 @@ describe('InboxWriter', () => {
       metadata: { 'bad\nkey': 'value' },
     })).toThrow();
 
-    expect(auditCalls.some(c => c.startsWith('inbox_write_failed:'))).toBe(true);
+    expect((await readAuditCalls()).some(c => c.startsWith('inbox_write_failed:'))).toBe(true);
     expect(fsSync.existsSync(path.join(testDir, INBOX_PENDING_DIR))).toBe(false);
   });
 
-  it('audits INBOX_WRITE_FAILED and rethrows non-ENOENT dedup list errors', () => {
+  // @verifies Messaging-IN-EVENT
+  it('audits INBOX_WRITE_FAILED and rethrows non-ENOENT dedup list errors', async () => {
     vi.spyOn(nfs, 'listSync').mockImplementation(() => {
       throw Object.assign(new Error('dedup list failed'), { code: 'EIO' });
     });
@@ -305,13 +323,14 @@ describe('InboxWriter', () => {
       messageId: 'stable-1',
     })).toThrow('dedup list failed');
 
-    const failed = auditCalls.find(c => c.startsWith('inbox_write_failed:'));
+    const failed = (await readAuditCalls()).find(c => c.startsWith('inbox_write_failed:'));
     expect(failed).toBeDefined();
     expect(failed).toContain('id=stable-1');
     expect(failed).toContain('type=ping');
   });
 
-  it('rejects unsafe stable ids with INBOX_WRITE_FAILED and no wire file', () => {
+  // @verifies Messaging-IN-EVENT
+  it('rejects unsafe stable ids with INBOX_WRITE_FAILED and no wire file', async () => {
     expect(() => writer.writeSync({
       type: 'ping',
       source: 'motion',
@@ -319,11 +338,12 @@ describe('InboxWriter', () => {
       messageId: 'bad\n---',
     })).toThrow(/unsafe id/);
 
-    expect(auditCalls.some(c => c.startsWith('inbox_write_failed:'))).toBe(true);
+    expect((await readAuditCalls()).some(c => c.startsWith('inbox_write_failed:'))).toBe(true);
     expect(fsSync.existsSync(path.join(testDir, INBOX_PENDING_DIR))).toBe(false);
   });
 
-  it.each(['pending', 'inflight'] as const)('writeSync dedupes a stable messageId in %s', (state) => {
+  // @verifies Messaging-DEDUP
+  it.each(['pending', 'inflight'] as const)('writeSync dedupes a stable messageId in %s', async (state) => {
     const opts = { type: 'ping', source: 'motion', body: 'test', messageId: 'stable-state' };
     const original = writer.writeSync(opts);
     let existing = original;
@@ -340,22 +360,24 @@ describe('InboxWriter', () => {
     if (state === 'inflight') {
       expect(fsSync.readdirSync(path.join(testDir, 'inbox', 'inflight'))).toEqual([existing]);
     }
-    expect(auditCalls.filter(c => c.startsWith('inbox_deduped:'))).toHaveLength(1);
+    expect((await readAuditCalls()).filter(c => c.startsWith('inbox_deduped:'))).toHaveLength(1);
   });
 
-  it('writeSync dedupes a stable messageId inside the explicit done window', () => {
+  // @verifies Messaging-DEDUP
+  it('writeSync dedupes a stable messageId inside the explicit done window', async () => {
     const opts = { type: 'ping', source: 'motion', body: 'test', messageId: 'stable-done' };
     const original = writer.writeSync(opts);
     const doneDir = path.join(testDir, 'inbox', 'done');
     fsSync.mkdirSync(doneDir, { recursive: true });
     fsSync.renameSync(path.join(testDir, INBOX_PENDING_DIR, original), path.join(doneDir, original));
 
-    expect(writer.writeSync({ ...opts, includeDoneWithinMs: 60_000 })).toBe(original);
+    expect(writer.writeSync({ ...opts, includeDoneWithinMs: DONE_DEDUP_WINDOW_MS })).toBe(original);
     expect(fsSync.readdirSync(path.join(testDir, INBOX_PENDING_DIR))).toHaveLength(0);
-    expect(auditCalls.filter(c => c.startsWith('inbox_deduped:'))).toHaveLength(1);
+    expect((await readAuditCalls()).filter(c => c.startsWith('inbox_deduped:'))).toHaveLength(1);
   });
 
-  it('writeSync allows a new write when the done message is outside the window', () => {
+  // @verifies Messaging-DEDUP
+  it('writeSync allows a new write when the done message is outside the window', async () => {
     const opts = { type: 'ping', source: 'motion', body: 'test', messageId: 'old-done' };
     const original = writer.writeSync(opts);
     const doneDir = path.join(testDir, 'inbox', 'done');
@@ -365,11 +387,12 @@ describe('InboxWriter', () => {
     const old = new Date(Date.now() - SUBAGENT_DEFAULT_TIMEOUT_MS * 2);
     fsSync.utimesSync(doneFile, old, old);
 
-    expect(writer.writeSync({ ...opts, includeDoneWithinMs: 1_000 })).not.toBe(original);
+    expect(writer.writeSync({ ...opts, includeDoneWithinMs: SHORT_DONE_DEDUP_WINDOW_MS })).not.toBe(original);
     expect(fsSync.readdirSync(path.join(testDir, INBOX_PENDING_DIR))).toHaveLength(1);
-    expect(auditCalls.some(c => c.startsWith('inbox_deduped:'))).toBe(false);
+    expect((await readAuditCalls()).some(c => c.startsWith('inbox_deduped:'))).toBe(false);
   });
 
+  // @verifies Messaging-DEDUP
   it('async write dedupes by messageId only when explicitly enabled', async () => {
     const msg: InboxMessage = {
       id: 'async-stable', type: 'message', from: 'sender', to: 'claw',
@@ -381,9 +404,10 @@ describe('InboxWriter', () => {
 
     await writer.write(msg, undefined, { dedupeByMessageId: true });
     expect(await fs.readdir(path.join(testDir, INBOX_PENDING_DIR))).toHaveLength(2);
-    expect(auditCalls.filter(c => c.startsWith('inbox_deduped:'))).toHaveLength(1);
+    expect((await readAuditCalls()).filter(c => c.startsWith('inbox_deduped:'))).toHaveLength(1);
   });
 
+  // @verifies Messaging-DEDUP
   it.each(['inflight', 'done'] as const)('async opt-in dedupes a messageId in %s', async (state) => {
     const msg: InboxMessage = {
       id: `async-${state}`, type: 'message', from: 'sender', to: 'claw',
@@ -398,15 +422,16 @@ describe('InboxWriter', () => {
 
     await writer.write(msg, undefined, {
       dedupeByMessageId: true,
-      ...(state === 'done' ? { includeDoneWithinMs: 60_000 } : {}),
+      ...(state === 'done' ? { includeDoneWithinMs: DONE_DEDUP_WINDOW_MS } : {}),
     });
 
     expect(await fs.readdir(path.join(testDir, INBOX_PENDING_DIR))).toHaveLength(0);
     expect(await fs.readdir(stateDir)).toEqual([existing]);
-    expect(auditCalls.filter(c => c.startsWith('inbox_deduped:'))).toHaveLength(1);
+    expect((await readAuditCalls()).filter(c => c.startsWith('inbox_deduped:'))).toHaveLength(1);
   });
 
-  it('dedup scan rethrows non-ENOENT read failures instead of writing a duplicate', () => {
+  // @verifies Messaging-DEDUP
+  it('dedup scan rethrows non-ENOENT read failures instead of writing a duplicate', async () => {
     const opts = { type: 'ping', source: 'motion', body: 'test', messageId: 'stable-read' };
     writer.writeSync(opts);
     vi.spyOn(nfs, 'readSync').mockImplementation(() => {
@@ -415,18 +440,20 @@ describe('InboxWriter', () => {
 
     expect(() => writer.writeSync(opts)).toThrow('identity read failed');
     expect(fsSync.readdirSync(path.join(testDir, INBOX_PENDING_DIR))).toHaveLength(1);
-    expect(auditCalls.some(c => c.startsWith('inbox_write_failed:'))).toBe(true);
+    expect((await readAuditCalls()).some(c => c.startsWith('inbox_write_failed:'))).toBe(true);
   });
 
-  it('writeSync validates type before returning a stable-id dedup hit', () => {
+  // @verifies Messaging-DEDUP
+  it('writeSync validates type before returning a stable-id dedup hit', async () => {
     const opts = { type: 'ping', source: 'motion', body: 'test', messageId: 'stable-replay' };
     writer.writeSync(opts);
 
     expect(() => writer.writeSync({ ...opts, type: 'bad\n---' })).toThrow(/unsafe type/);
-    expect(auditCalls.some(c => c.startsWith('inbox_deduped:'))).toBe(false);
-    expect(auditCalls.some(c => c.startsWith('inbox_write_failed:'))).toBe(true);
+    expect((await readAuditCalls()).some(c => c.startsWith('inbox_deduped:'))).toBe(false);
+    expect((await readAuditCalls()).some(c => c.startsWith('inbox_write_failed:'))).toBe(true);
   });
 
+  // @verifies Messaging-DEDUP
   it('async opt-in validates type before returning a dedup hit', async () => {
     const msg: InboxMessage = {
       id: 'async-replay', type: 'message', from: 'sender', to: 'claw',
@@ -439,8 +466,8 @@ describe('InboxWriter', () => {
       undefined,
       { dedupeByMessageId: true },
     )).rejects.toThrow(/unsafe type/);
-    expect(auditCalls.some(c => c.startsWith('inbox_deduped:'))).toBe(false);
-    expect(auditCalls.some(c => c.startsWith('inbox_write_failed:'))).toBe(true);
+    expect((await readAuditCalls()).some(c => c.startsWith('inbox_deduped:'))).toBe(false);
+    expect((await readAuditCalls()).some(c => c.startsWith('inbox_write_failed:'))).toBe(true);
   });
 
   // ─── .readMeta() ─────────────────────────────────────────────────────────
@@ -484,7 +511,7 @@ describe('InboxWriter', () => {
 
 describe('InboxWriter boundary safety (phase 910)', () => {
   let testDir: string;
-  let nfs: FileSystem;
+  let nfs: NodeFileSystem;
   let writer: InboxWriter;
 
   beforeEach(async () => {
@@ -492,8 +519,9 @@ describe('InboxWriter boundary safety (phase 910)', () => {
     testDir = path.join(tmpdir(), `inbox-writer-${randomUUID()}`);
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(testDir, { recursive: true });
-    nfs = createNoFsyncFileSystem(testDir);
-    const audit = { write() { /* noop */ } };
+    nfs = new NodeFileSystem({ baseDir: testDir });
+    const auditFs = new NodeFileSystem({ baseDir: path.join(testDir, '_audit') });
+    const audit = createAuditWriter(auditFs, 'audit.tsv');
     writer = createInboxWriter(nfs, '.', audit, MESSAGING_WRITER_LIMITS_DEFAULT);
   });
 

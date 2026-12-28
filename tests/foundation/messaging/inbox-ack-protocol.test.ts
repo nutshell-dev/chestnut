@@ -10,16 +10,16 @@ import { randomUUID } from 'crypto';
 import { createInboxWriter, createInboxReader, InboxReader, InboxWriter, MESSAGING_WRITER_LIMITS_DEFAULT } from '../../../src/foundation/messaging/index.js';
 
 
-import type { FileSystem } from '../../../src/foundation/fs/index.js';
-import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
+import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createAuditWriter, createAuditReader, type AuditRecord } from '../../../src/foundation/audit/index.js';
 import { MESSAGING_AUDIT_EVENTS } from '../../../src/foundation/messaging/audit-events.js';
 import { CLAIM_STALE_THRESHOLD_MS } from '../../../src/foundation/messaging/claim-observation-store.js';
 
 
 describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
   let testDir: string;
-  let nfs: FileSystem;
-  let auditCalls: Array<{ type: string; cols: string[] }>;
+  let nfs: NodeFileSystem;
+  let readMainAudit: () => Promise<AuditRecord[]>;
   let reader: InboxReader;
   let writer: InboxWriter;
 
@@ -28,17 +28,31 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
     testDir = path.join(tmpdir(), `inbox-ack-${randomUUID()}`);
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(testDir, { recursive: true });
-    nfs = createNoFsyncFileSystem(testDir);
-    auditCalls = [];
-    const audit = {
-      write(type: string, ...cols: (string | number)[]) {
-        auditCalls.push({ type, cols: cols.map(String) });
-      },
-    };
-    writer = createInboxWriter(nfs, '.', audit, MESSAGING_WRITER_LIMITS_DEFAULT);
-    reader = createInboxReader(nfs, audit, testDir);
+    nfs = new NodeFileSystem({ baseDir: testDir });
+    const mainAudit = createAuditBundle('main');
+    readMainAudit = mainAudit.read;
+    writer = createInboxWriter(nfs, '.', mainAudit.audit, MESSAGING_WRITER_LIMITS_DEFAULT);
+    reader = createInboxReader(nfs, mainAudit.audit, testDir);
     await reader.init();
   });
+
+  function createAuditBundle(name: string) {
+    const auditFs = new NodeFileSystem({ baseDir: path.join(testDir, '_audit', name) });
+    const audit = createAuditWriter(auditFs, 'audit.tsv');
+    return {
+      audit,
+      read: async (): Promise<AuditRecord[]> => {
+        const rows: AuditRecord[] = [];
+        for await (const rec of createAuditReader(auditFs, 'audit.tsv').read()) rows.push(rec);
+        return rows;
+      },
+    };
+  }
+
+  function makeFreshReader(name: string): { reader: InboxReader; readCalls: () => Promise<AuditRecord[]> } {
+    const bundle = createAuditBundle(`fresh-${name}`);
+    return { reader: createInboxReader(nfs, bundle.audit, testDir), readCalls: bundle.read };
+  }
 
   afterEach(async () => {
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
@@ -57,6 +71,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
   }
 
   // ─── Case 1: drainAndDeliver moves files to inflight ──────────────────────
+  // @verifies Messaging-CLAIM
   it('drainAndDeliver moves pending files to inflight/', async () => {
     await writeMsg('msg-1', 'hello');
 
@@ -75,6 +90,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
   });
 
   // ─── Case 2: ack moves inflight to done ───────────────────────────────────
+  // @verifies Messaging-CLAIM
   it('ack moves inflight file to done/', async () => {
     await writeMsg('msg-1', 'hello');
     const { handles } = await reader.drainAndDeliver();
@@ -88,6 +104,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
     expect(doneFiles).toHaveLength(1);
     expect(doneFiles[0]).toMatch(/^\d+_[a-f0-9]{8}_.+\.md$/);
 
+    const auditCalls = await readMainAudit();
     expect(auditCalls.filter(
       event => event.type === MESSAGING_AUDIT_EVENTS.INBOX_DONE,
     )).toHaveLength(1);
@@ -97,6 +114,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
   });
 
   // ─── Case 3: nack moves inflight back to pending ──────────────────────────
+  // @verifies Messaging-CLAIM
   it('nack moves inflight file back to pending/', async () => {
     await writeMsg('msg-1', 'hello');
     const { handles } = await reader.drainAndDeliver();
@@ -109,11 +127,13 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
     const pendingFiles = await fs.readdir(path.join(testDir, 'inbox', 'pending'));
     expect(pendingFiles.filter(f => f.endsWith('.md'))).toHaveLength(1);
 
+    const auditCalls = await readMainAudit();
     const nackAudit = auditCalls.filter(c => c.type === MESSAGING_AUDIT_EVENTS.INBOX_NACK);
     expect(nackAudit).toHaveLength(1);
     expect(nackAudit[0].cols.some(c => c.includes('reason=user_interrupt'))).toBe(true);
   });
 
+  // @verifies Messaging-CLAIM
   it('nack on a vanished inflight file audits and throws instead of succeeding silently', async () => {
     await writeMsg('msg-nack-vanished', 'hello');
     const { handles } = await reader.drainAndDeliver();
@@ -124,6 +144,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
       op: 'nack_pending',
     });
 
+    const auditCalls = await readMainAudit();
     const failures = auditCalls.filter(c => c.type === MESSAGING_AUDIT_EVENTS.INBOX_MOVE_FAILED);
     expect(failures).toHaveLength(1);
     expect(failures[0].cols).toContain('op=nack_vanished');
@@ -131,6 +152,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
     expect(auditCalls.some(c => c.type === MESSAGING_AUDIT_EVENTS.INBOX_NACK)).toBe(false);
   });
 
+  // @verifies Messaging-CLAIM
   it('defer on a vanished inflight file audits and throws instead of succeeding silently', async () => {
     await writeMsg('msg-defer-vanished', 'hello');
     const { handles } = await reader.drainAndDeliver();
@@ -141,6 +163,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
       op: 'defer_pending',
     });
 
+    const auditCalls = await readMainAudit();
     const failures = auditCalls.filter(c => c.type === MESSAGING_AUDIT_EVENTS.INBOX_MOVE_FAILED);
     expect(failures).toHaveLength(1);
     expect(failures[0].cols).toContain('op=defer_vanished');
@@ -165,14 +188,9 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
     }
 
     // create new reader → init() should reconcile
-    const freshAuditCalls: Array<{ type: string; cols: string[] }> = [];
-    const freshAudit = {
-      write(type: string, ...cols: (string | number)[]) {
-        freshAuditCalls.push({ type, cols: cols.map(String) });
-      },
-    };
-    const freshReader = createInboxReader(nfs, freshAudit, testDir);
+    const { reader: freshReader, readCalls } = makeFreshReader('reconcile');
     await freshReader.init();
+    const freshAuditCalls = await readCalls();
 
     const pendingFiles = await fs.readdir(path.join(testDir, 'inbox', 'pending'));
     expect(pendingFiles.filter(f => f.endsWith('.md'))).toHaveLength(1);
@@ -186,6 +204,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
   });
 
   // ─── Case 5: drainAndDeliver on empty inbox returns empty ─────────────────
+  // @verifies Messaging-CLAIM
   it('drainAndDeliver on empty pending returns empty', async () => {
     const { entries, handles } = await reader.drainAndDeliver();
     expect(entries).toHaveLength(0);
@@ -212,28 +231,17 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
       await fs.utimes(inflightPath, oldMtime, oldMtime);
     }
 
-    function makeFreshReader(): { reader: InboxReader; calls: Array<{ type: string; cols: string[] }> } {
-      const calls: Array<{ type: string; cols: string[] }> = [];
-      const audit = {
-        write(type: string, ...cols: (string | number)[]) {
-          calls.push({ type, cols: cols.map(String) });
-        },
-      };
-      return {
-        reader: createInboxReader(nfs, audit, testDir),
-        calls,
-      };
-    }
-
     // ─── 反向测试 1: reconcile 同名同内容 → dedupe 归档 done ────────────────
+    // @verifies Messaging-CONFLICT
     it('reconcile: stale inflight + same-name same-content pending → archive to done, pending kept', async () => {
       await writeMsg('msg-recon-dup', 'hello dup');
       const [name] = await mdFiles(pendingDir());
       const content = await fs.readFile(path.join(pendingDir(), name), 'utf-8');
       await plantStaleInflight(name, content);
 
-      const { reader: freshReader, calls } = makeFreshReader();
+      const { reader: freshReader, readCalls } = makeFreshReader('recon-fresh');
       await freshReader.init();
+      const calls = await readCalls();
 
       // pending 保留原文件、内容未被覆盖
       expect(await mdFiles(pendingDir())).toEqual([name]);
@@ -248,6 +256,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
     });
 
     // ─── 反向测试 2: reconcile 同名异内容 → 入 failed/DLQ ───────────────────
+    // @verifies Messaging-CONFLICT
     it('reconcile: stale inflight + same-name different-content pending → inflight copy to failed, pending kept', async () => {
       await writeMsg('msg-recon-conflict', 'hello conflict');
       const [name] = await mdFiles(pendingDir());
@@ -255,8 +264,9 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
       const inflightContent = pendingContent + '\n<!-- diverged -->\n';
       await plantStaleInflight(name, inflightContent);
 
-      const { reader: freshReader, calls } = makeFreshReader();
+      const { reader: freshReader, readCalls } = makeFreshReader('recon-fresh');
       await freshReader.init();
+      const calls = await readCalls();
 
       // pending 保留原内容
       expect(await mdFiles(pendingDir())).toEqual([name]);
@@ -275,6 +285,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
     });
 
     // ─── 反向测试 3: nack 同名同内容 → dedupe 归档 done ─────────────────────
+    // @verifies Messaging-CONFLICT
     it('nack: pending already has same-name same-content file → archive to done, pending kept', async () => {
       await writeMsg('msg-nack-dup', 'hello nack dup');
       const { handles } = await reader.drainAndDeliver();
@@ -294,11 +305,13 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
       expect(await mdFiles(doneDir())).toHaveLength(1);
       expect(await mdFiles(failedDir())).toHaveLength(0);
       // audit: INBOX_DEDUPED；dedupe 路径不再 emit INBOX_NACK
+      const auditCalls = await readMainAudit();
       expect(auditCalls.some(c => c.type === MESSAGING_AUDIT_EVENTS.INBOX_DEDUPED)).toBe(true);
       expect(auditCalls.some(c => c.type === MESSAGING_AUDIT_EVENTS.INBOX_NACK)).toBe(false);
     });
 
     // ─── 反向测试 4: nack 同名异内容 → 入 failed/DLQ ────────────────────────
+    // @verifies Messaging-CONFLICT
     it('nack: pending already has same-name different-content file → inflight copy to failed, pending kept', async () => {
       await writeMsg('msg-nack-conflict', 'hello nack conflict');
       const { handles } = await reader.drainAndDeliver();
@@ -321,6 +334,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
       expect(await fs.readFile(path.join(failedDir(), failedFiles[0]), 'utf-8')).toBe(inflightContent);
       expect(await mdFiles(doneDir())).toHaveLength(0);
       // audit: INBOX_RESTORE_CONFLICT op=nack、无 INBOX_DEDUPED / INBOX_NACK
+      const auditCalls = await readMainAudit();
       const conflict = auditCalls.filter(c => c.type === MESSAGING_AUDIT_EVENTS.INBOX_RESTORE_CONFLICT);
       expect(conflict).toHaveLength(1);
       expect(conflict[0].cols.some(c => c === 'op=nack')).toBe(true);
@@ -334,6 +348,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
     const pendingDir = () => path.join(testDir, 'inbox', 'pending');
 
     // ─── 反向测试 1: drainInbox 防御纵深跳过 .tmp_ 前缀 .md 文件 ────────────
+    // @verifies Messaging-STAGE
     it('drainInbox defense-in-depth still skips .tmp_ .md files (recovery already handled in init)', async () => {
       await writeMsg('msg-normal', 'legit message');
       // 模拟旧版 stage 遗留（.md 结尾的 temp 文件）—— 内容合法、若被读取会被投递
@@ -353,6 +368,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
     });
 
     // ─── 反向测试 2: init() 恢复崩溃遗留 .staging 文件 ──────────────────────
+    // @verifies Messaging-STAGE
     it('init() recovers crash-leftover .staging file to its original name', async () => {
       const originalName = '1700000000000_message_1_abcd1234.md';
       const stageName = `.tmp_abc12345_${originalName}.staging`;
@@ -360,14 +376,9 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
       await fs.writeFile(path.join(pendingDir(), stageName), stageContent);
 
       // 新 reader → init() 应恢复遗留 stage
-      const calls: Array<{ type: string; cols: string[] }> = [];
-      const audit = {
-        write(type: string, ...cols: (string | number)[]) {
-          calls.push({ type, cols: cols.map(String) });
-        },
-      };
-      const freshReader = createInboxReader(nfs, audit, testDir);
+      const { reader: freshReader, readCalls } = makeFreshReader('stage-1');
       await freshReader.init();
+      const calls = await readCalls();
 
       // target 恢复、stage 删除
       expect(await fs.readFile(path.join(pendingDir(), originalName), 'utf-8')).toBe(stageContent);
@@ -381,20 +392,16 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
     });
 
     // ─── 反向测试 3: init() 恢复旧版 .tmp_<uuid>_<original>.md stage ────────
+    // @verifies Messaging-STAGE
     it('init() recovers old-format .tmp_<uuid>_<original>.md stage file', async () => {
       const originalName = '1700000000000_message_1_abcd1234.md';
       const oldStageName = `.tmp_abc12345_${originalName}`;  // 旧格式：以 .md 结尾
       const stageContent = '---\nid: msg-old-stage\n---\nold stage body\n';
       await fs.writeFile(path.join(pendingDir(), oldStageName), stageContent);
 
-      const calls: Array<{ type: string; cols: string[] }> = [];
-      const audit = {
-        write(type: string, ...cols: (string | number)[]) {
-          calls.push({ type, cols: cols.map(String) });
-        },
-      };
-      const freshReader = createInboxReader(nfs, audit, testDir);
+      const { reader: freshReader, readCalls } = makeFreshReader('stage-2');
       await freshReader.init();
+      const calls = await readCalls();
 
       // target 已恢复、旧 stage 已删除
       expect(await fs.readFile(path.join(pendingDir(), originalName), 'utf-8')).toBe(stageContent);
@@ -407,6 +414,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
     });
 
     // ─── 反向测试 4: init() 同内容 dedupe 旧版 stage ─────────────────────────
+    // @verifies Messaging-STAGE
     it('init() dedupes old-format stage when target exists with same content', async () => {
       const originalName = '1700000000000_msg_dup_test.md';
       const oldStageName = `.tmp_abc12345_${originalName}`;
@@ -416,14 +424,9 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
       // 再写旧格式 stage（同内容）
       await fs.writeFile(path.join(pendingDir(), oldStageName), content);
 
-      const calls: Array<{ type: string; cols: string[] }> = [];
-      const audit = {
-        write(type: string, ...cols: (string | number)[]) {
-          calls.push({ type, cols: cols.map(String) });
-        },
-      };
-      const freshReader = createInboxReader(nfs, audit, testDir);
+      const { reader: freshReader, readCalls } = makeFreshReader('stage-3');
       await freshReader.init();
+      const calls = await readCalls();
 
       // target 保留、stage 删除
       expect(await fs.readFile(path.join(pendingDir(), originalName), 'utf-8')).toBe(content);
@@ -437,6 +440,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
     });
 
     // ─── 反向测试 5: init() 异内容 DLQ 旧版 stage ────────────────────────────
+    // @verifies Messaging-STAGE
     it('init() DLQs old-format stage when target exists with different content', async () => {
       const originalName = '1700000000000_msg_conflict_test.md';
       const oldStageName = `.tmp_abc12345_${originalName}`;
@@ -445,14 +449,9 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
       await fs.writeFile(path.join(pendingDir(), originalName), targetContent);
       await fs.writeFile(path.join(pendingDir(), oldStageName), stageContent);
 
-      const calls: Array<{ type: string; cols: string[] }> = [];
-      const audit = {
-        write(type: string, ...cols: (string | number)[]) {
-          calls.push({ type, cols: cols.map(String) });
-        },
-      };
-      const freshReader = createInboxReader(nfs, audit, testDir);
+      const { reader: freshReader, readCalls } = makeFreshReader('stage-4');
       await freshReader.init();
+      const calls = await readCalls();
 
       // target 保留原内容
       expect(await fs.readFile(path.join(pendingDir(), originalName), 'utf-8')).toBe(targetContent);
@@ -471,20 +470,16 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
     });
 
     // ─── 反向测试 6: init() 无法解析的旧版 stage 入 quarantine ───────────────
+    // @verifies Messaging-STAGE
     it('init() quarantines unparseable old-format .tmp_ file', async () => {
       // 格式不符合 OLD_STAGE_RE（uuid 段不是 8 位 hex）
       const weirdName = '.tmp_badformat_no_separator.md';
       const content = '---\nid: weird\n---\nweird body\n';
       await fs.writeFile(path.join(pendingDir(), weirdName), content);
 
-      const calls: Array<{ type: string; cols: string[] }> = [];
-      const audit = {
-        write(type: string, ...cols: (string | number)[]) {
-          calls.push({ type, cols: cols.map(String) });
-        },
-      };
-      const freshReader = createInboxReader(nfs, audit, testDir);
+      const { reader: freshReader, readCalls } = makeFreshReader('stage-5');
       await freshReader.init();
+      const calls = await readCalls();
 
       // pending 中旧文件已移除
       const remaining = await fs.readdir(pendingDir());
@@ -500,6 +495,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
     });
 
     // ─── 反向测试: EEXIST 竞态恢复（并发写入出现 target）─────────────────
+    // @verifies Messaging-STAGE
     it('init() handles EEXIST race during stage recovery — concurrent target appears', async () => {
       const originalName = '1700000000000_msg_race_target.md';
       const stageName = `.tmp_abc12345_${originalName}.staging`;
@@ -512,14 +508,9 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
       // （EEXIST 路径的最终行为与 target-already-exists 一致）
       await fs.writeFile(path.join(pendingDir(), originalName), racedContent);
 
-      const calls: Array<{ type: string; cols: string[] }> = [];
-      const audit = {
-        write(type: string, ...cols: (string | number)[]) {
-          calls.push({ type, cols: cols.map(String) });
-        },
-      };
-      const freshReader = createInboxReader(nfs, audit, testDir);
+      const { reader: freshReader, readCalls } = makeFreshReader('stage-6');
       await freshReader.init();
+      const calls = await readCalls();
 
       // target 保留原内容（未覆盖）
       expect(await fs.readFile(path.join(pendingDir(), originalName), 'utf-8')).toBe(racedContent);
@@ -533,6 +524,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
     });
 
     // ─── 反向测试: EEXIST 竞态恢复（并发写入同内容 → dedupe）────────────
+    // @verifies Messaging-STAGE
     it('init() handles EEXIST race — concurrent target with same content → dedupe', async () => {
       const originalName = '1700000000000_msg_race_same.md';
       const stageName = `.tmp_abc12345_${originalName}.staging`;
@@ -541,14 +533,9 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
       // target 存在且同内容（模拟 EEXIST 后重读发现的场景）
       await fs.writeFile(path.join(pendingDir(), originalName), content);
 
-      const calls: Array<{ type: string; cols: string[] }> = [];
-      const audit = {
-        write(type: string, ...cols: (string | number)[]) {
-          calls.push({ type, cols: cols.map(String) });
-        },
-      };
-      const freshReader = createInboxReader(nfs, audit, testDir);
+      const { reader: freshReader, readCalls } = makeFreshReader('stage-7');
       await freshReader.init();
+      const calls = await readCalls();
 
       // target 保留
       expect(await fs.readFile(path.join(pendingDir(), originalName), 'utf-8')).toBe(content);
@@ -562,20 +549,16 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
     });
 
     // ─── 反向测试: 不符合 STAGE_RE 的 .staging 文件入 quarantine ────────
+    // @verifies Messaging-STAGE
     it('init() quarantines unparseable .staging file (does not match STAGE_RE)', async () => {
       // 文件名不含有效的 uuid + original 结构 → STAGE_RE 不匹配
       const weirdStaging = '.tmp_broken_no_original.staging';
       const content = '---\nid: weird-staging\n---\nmalformed staging\n';
       await fs.writeFile(path.join(pendingDir(), weirdStaging), content);
 
-      const calls: Array<{ type: string; cols: string[] }> = [];
-      const audit = {
-        write(type: string, ...cols: (string | number)[]) {
-          calls.push({ type, cols: cols.map(String) });
-        },
-      };
-      const freshReader = createInboxReader(nfs, audit, testDir);
+      const { reader: freshReader, readCalls } = makeFreshReader('stage-8');
       await freshReader.init();
+      const calls = await readCalls();
 
       // pending 中旧文件已移除
       const remaining = await fs.readdir(pendingDir());

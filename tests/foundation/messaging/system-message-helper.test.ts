@@ -14,6 +14,7 @@ describe('SYSTEM_MESSAGE_PREFIX', () => {
 });
 
 describe('isSystemMessage', () => {
+  // @verifies Messaging-ORIGIN
   it('returns true for user role + origin=system', () => {
     const msg: Message = {
       role: 'user',
@@ -24,6 +25,7 @@ describe('isSystemMessage', () => {
     expect(isSystemMessage(msg)).toBe(true);
   });
 
+  // @verifies Messaging-ORIGIN
   it('returns false for user role + origin=user', () => {
     const msg: Message = {
       role: 'user',
@@ -33,6 +35,7 @@ describe('isSystemMessage', () => {
     expect(isSystemMessage(msg)).toBe(false);
   });
 
+  // @verifies Messaging-ORIGIN
   it('returns false for assistant role', () => {
     const msg: Message = {
       role: 'assistant',
@@ -49,6 +52,7 @@ describe('isSystemMessage', () => {
     expect(isSystemMessage(msg)).toBe(false);
   });
 
+  // @verifies Messaging-ORIGIN
   it('returns false for tool_result user message (origin not set)', () => {
     const msg: Message = {
       role: 'user',
@@ -60,16 +64,19 @@ describe('isSystemMessage', () => {
 });
 
 describe('isUserMessage', () => {
+  // @verifies Messaging-ORIGIN
   it('returns true for user role + origin=user', () => {
     const msg: Message = { role: 'user', content: 'hi', origin: 'user' };
     expect(isUserMessage(msg)).toBe(true);
   });
 
+  // @verifies Messaging-ORIGIN
   it('returns false for origin=system', () => {
     const msg: Message = { role: 'user', content: 'sys', origin: 'system' };
     expect(isUserMessage(msg)).toBe(false);
   });
 
+  // @verifies Messaging-ORIGIN
   it('returns false for tool_result without origin', () => {
     const msg: Message = {
       role: 'user',

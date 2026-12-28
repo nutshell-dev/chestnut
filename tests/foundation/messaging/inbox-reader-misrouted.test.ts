@@ -11,6 +11,7 @@ import { randomUUID } from 'crypto';
 import { createInboxWriter, createInboxReader, InboxReader, InboxWriter, MESSAGING_WRITER_LIMITS_DEFAULT } from '../../../src/foundation/messaging/index.js';
 
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createAuditWriter, createAuditReader, type AuditRecord } from '../../../src/foundation/audit/index.js';
 import { MESSAGING_AUDIT_EVENTS } from '../../../src/foundation/messaging/audit-events.js';
 
 import { InboxMoveFailed } from '../../../src/foundation/messaging/errors.js';
@@ -18,7 +19,7 @@ import { InboxMoveFailed } from '../../../src/foundation/messaging/errors.js';
 describe('InboxReader markMisrouted (phase 442)', () => {
   let testDir: string;
   let nfs: NodeFileSystem;
-  let auditCalls: Array<{ type: string; cols: string[] }>;
+  let auditFs: NodeFileSystem;
   let reader: InboxReader;
   let writer: InboxWriter;
 
@@ -28,16 +29,18 @@ describe('InboxReader markMisrouted (phase 442)', () => {
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(testDir, { recursive: true });
     nfs = new NodeFileSystem({ baseDir: testDir });
-    auditCalls = [];
-    const audit = {
-      write(type: string, ...cols: (string | number)[]) {
-        auditCalls.push({ type, cols: cols.map(String) });
-      },
-    };
+    auditFs = new NodeFileSystem({ baseDir: path.join(testDir, '_audit') });
+    const audit = createAuditWriter(auditFs, 'audit.tsv');
     writer = createInboxWriter(nfs, '.', audit, MESSAGING_WRITER_LIMITS_DEFAULT);
     reader = createInboxReader(nfs, audit, testDir);
     await reader.init();
   });
+
+  async function readAudit(): Promise<AuditRecord[]> {
+    const rows: AuditRecord[] = [];
+    for await (const rec of createAuditReader(auditFs, 'audit.tsv').read()) rows.push(rec);
+    return rows;
+  }
 
   afterEach(async () => {
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
@@ -56,6 +59,7 @@ describe('InboxReader markMisrouted (phase 442)', () => {
   }
 
   // ─── Case 1: init creates misrouted/ subdir ──────────────────────────────
+  // @verifies Messaging-MISROUTE
   it('init() creates misrouted/ subdirectory', async () => {
     const misroutedStat = await fs.stat(path.join(testDir, 'inbox', 'misrouted')).catch(() => null);
     expect(misroutedStat).not.toBeNull();
@@ -63,6 +67,7 @@ describe('InboxReader markMisrouted (phase 442)', () => {
   });
 
   // ─── Case 2: markMisrouted moves inflight → misrouted + audit ───────────
+  // @verifies Messaging-MISROUTE
   it('markMisrouted moves inflight file to misrouted/ and emits INBOX_MISROUTED', async () => {
     await writeMsg('msg-1', 'other-claw', 'hello');
     const { handles } = await reader.drainAndDeliver();
@@ -77,12 +82,13 @@ describe('InboxReader markMisrouted (phase 442)', () => {
     expect(misroutedFiles).toHaveLength(1);
     expect(misroutedFiles[0]).toMatch(/^\d+_[a-f0-9]{8}_.+\.md$/);
 
-    const misroutedAudit = auditCalls.filter(c => c.type === MESSAGING_AUDIT_EVENTS.INBOX_MISROUTED);
+    const misroutedAudit = (await readAudit()).filter(c => c.type === MESSAGING_AUDIT_EVENTS.INBOX_MISROUTED);
     expect(misroutedAudit).toHaveLength(1);
     expect(misroutedAudit[0].cols.some(c => c.startsWith('file='))).toBe(true);
   });
 
   // ─── Case 3: markMisrouted move failure throws InboxMoveFailed + audit ──
+  // @verifies Messaging-MISROUTE
   it('markMisrouted throws InboxMoveFailed when fs.move fails, emits INBOX_MOVE_FAILED with op=misrouted', async () => {
     await writeMsg('msg-1', 'other-claw', 'hello');
     const { handles } = await reader.drainAndDeliver();
@@ -94,7 +100,7 @@ describe('InboxReader markMisrouted (phase 442)', () => {
 
     await expect(reader.markMisrouted(handles[0])).rejects.toBeInstanceOf(InboxMoveFailed);
 
-    const moveFailedAudit = auditCalls.filter(c => c.type === MESSAGING_AUDIT_EVENTS.INBOX_MOVE_FAILED);
+    const moveFailedAudit = (await readAudit()).filter(c => c.type === MESSAGING_AUDIT_EVENTS.INBOX_MOVE_FAILED);
     expect(moveFailedAudit.length).toBeGreaterThanOrEqual(1);
     const misroutedOp = moveFailedAudit.find(c => c.cols.some(col => col === 'op=misrouted'));
     expect(misroutedOp).toBeDefined();

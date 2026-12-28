@@ -14,6 +14,7 @@ import { makeClawId } from '../../../src/foundation/claw-identity/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import type { FileEntry } from '../../../src/foundation/fs/index.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { createAuditWriter, createAuditReader } from '../../../src/foundation/audit/index.js';
 
 type SinkRow = [string, ...(string | number)[]];
 
@@ -50,6 +51,7 @@ describe('Messaging accepts only the audit write capability', () => {
     await cleanupTempDir(root);
   });
 
+  // @verifies Messaging-AUDIT
   it('persists and reads messages with an unbranded write-only sink', async () => {
     const rows: SinkRow[] = [];
     const sink = makeSink(rows);
@@ -88,6 +90,7 @@ describe('Messaging accepts only the audit write capability', () => {
     ]);
   });
 
+  // @verifies Messaging-AUDIT
   it('reports outbox list failure with error identity and audit through the sink', async () => {
     const rows: SinkRow[] = [];
     const sink = makeSink(rows);
@@ -112,6 +115,7 @@ describe('Messaging accepts only the audit write capability', () => {
     ]]);
   });
 
+  // @verifies Messaging-AUDIT
   it('accepts a write-only sink through direct writer construction', async () => {
     const rows: SinkRow[] = [];
     const sink = makeSink(rows);
@@ -132,6 +136,7 @@ describe('Messaging accepts only the audit write capability', () => {
     expect(rows.filter(r => r[0] === MESSAGING_AUDIT_EVENTS.INBOX_WRITTEN)).toHaveLength(2);
   });
 
+  // @verifies Messaging-AUDIT
   it('keeps invariants chain auditing through the sink without blocking the write', async () => {
     const rows: SinkRow[] = [];
     const sink = makeSink(rows);
@@ -156,5 +161,41 @@ describe('Messaging accepts only the audit write capability', () => {
       'actual=urgent',
     ]);
     expect(rows.filter(r => r[0] === MESSAGING_AUDIT_EVENTS.INBOX_WRITTEN)).toHaveLength(1);
+  });
+
+  // @verifies Messaging-AUDIT
+  it('persists consistent event types and key fields via a real AuditWriter on disk', async () => {
+    const auditFs = new NodeFileSystem({ baseDir: path.join(root, '_audit') });
+    const realAudit = createAuditWriter(auditFs, 'audit.tsv');
+
+    const inboxWriter = createInboxWriter(fs, root, realAudit, MESSAGING_WRITER_LIMITS_DEFAULT);
+    await inboxWriter.write({
+      id: 'real-audit-1', type: 'text', from: 'a', to: 'b', content: 'inbox-body',
+      timestamp: new Date().toISOString(), priority: 'normal',
+    });
+    const reader = createInboxReader(fs, realAudit, root);
+    expect((await reader.init()).kind).toBe('ready');
+    const batch = await reader.drainAndDeliver();
+    expect(batch.kind).toBe('complete');
+    for (const handle of batch.handles) await reader.ack(handle);
+
+    const outWriter = createOutboxWriter(makeClawId('claw-a'), root, fs, realAudit, MESSAGING_WRITER_LIMITS_DEFAULT);
+    await outWriter.write({ type: 'report', to: 'motion', content: 'outbox-body' });
+    notifyClaw(fs, root, undefined, { type: 'text', source: 'claw-x', to: 'b', body: 'notify-body' }, realAudit);
+
+    const persisted: Array<[string, ...string[]]> = [];
+    for await (const rec of createAuditReader(auditFs, 'audit.tsv').read()) persisted.push([rec.type, ...rec.cols]);
+    const written = persisted.filter(r => r[0] === MESSAGING_AUDIT_EVENTS.INBOX_WRITTEN);
+    expect(written).toHaveLength(2);
+    expect(written[0]).toContain('id=real-audit-1');
+    expect(written[0]).toContain('type=text');
+    expect(written[0]).toContain('to=b');
+    expect(persisted.filter(r => r[0] === MESSAGING_AUDIT_EVENTS.INBOX_DONE)).toHaveLength(1);
+    const sent = persisted.find(r => r[0] === MESSAGING_AUDIT_EVENTS.OUTBOX_SENT);
+    expect(sent).toBeDefined();
+    expect(sent).toContain('from=claw-a');
+    expect(sent).toContain('to=motion');
+    expect(sent).toContain('type=report');
+    expect(sent!.some(c => c.startsWith('id='))).toBe(true);
   });
 });

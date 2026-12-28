@@ -11,7 +11,8 @@ import * as fsSync from 'fs';
 import * as path from 'path';
 import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
-import { notifyClaw } from '../../../src/foundation/messaging/notify.js';
+import { notifyClaw, notifyInbox, writeInboxAsync } from '../../../src/foundation/messaging/notify.js';
+import { createAuditWriter, createAuditReader, type AuditRecord } from '../../../src/foundation/audit/index.js';
 import { createClawNotifier } from '../../../src/foundation/messaging/claw-notify.js';
 import { CLAWS_DIR } from '../../../src/foundation/claw-identity/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
@@ -33,15 +34,8 @@ function makeNotifyArgs(chestnutRoot: string, targetClawId: string) {
 describe('notifyClaw API', () => {
   let chestnutRoot: string;
   let nodeFs: NodeFileSystem;
-  const auditEvents: Array<[string, ...(string | number)[]]> = [];
-  const audit = {
-    write: (type: string, ...cols: (string | number)[]) => {
-      auditEvents.push([type, ...cols]);
-    },
-    preview: (s: string) => s,
-    message: (s: string) => s,
-    summary: (s: string) => s,
-  };
+  let auditFs: NodeFileSystem;
+  let audit: ReturnType<typeof createAuditWriter>;
 
   beforeEach(async () => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
@@ -51,8 +45,15 @@ describe('notifyClaw API', () => {
     // phase 1170: motion root is owned by topology/lifecycle, not Messaging.
     await fs.mkdir(path.join(chestnutRoot, MOTION_CLAW_ID), { recursive: true });
     nodeFs = new NodeFileSystem({ baseDir: chestnutRoot });
-    auditEvents.length = 0;
+    auditFs = new NodeFileSystem({ baseDir: path.join(chestnutRoot, '_audit') });
+    audit = createAuditWriter(auditFs, 'audit.tsv');
   });
+
+  async function readAudit(): Promise<AuditRecord[]> {
+    const rows: AuditRecord[] = [];
+    for await (const rec of createAuditReader(auditFs, 'audit.tsv').read()) rows.push(rec);
+    return rows;
+  }
 
   afterEach(async () => {
     await fs.rm(chestnutRoot, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
@@ -101,7 +102,8 @@ describe('notifyClaw API', () => {
     expect(content).toMatch(/hello worker/);
   });
 
-  it('emits INBOX_WRITTEN audit on happy path', () => {
+  // @verifies Messaging-NOTIFY
+  it('emits INBOX_WRITTEN audit on happy path', async () => {
     const { targetClawRoot, dlqClawRoot } = makeNotifyArgs(chestnutRoot, MOTION_CLAW_ID);
     notifyClaw(nodeFs, targetClawRoot, dlqClawRoot, {
       type: 'audit_test',
@@ -109,11 +111,12 @@ describe('notifyClaw API', () => {
       body: 'audit me',
     }, audit);
 
-    const writtenEvents = auditEvents.filter(e => e[0] === MESSAGING_AUDIT_EVENTS.INBOX_WRITTEN);
+    const writtenEvents = (await readAudit()).filter(e => e.type === MESSAGING_AUDIT_EVENTS.INBOX_WRITTEN);
     expect(writtenEvents.length).toBe(1);
   });
 
-  it('keeps best-effort delivery while preserving early write failure audit', () => {
+  // @verifies Messaging-NOTIFY
+  it('keeps best-effort delivery while preserving early write failure audit', async () => {
     const { targetClawRoot, dlqClawRoot } = makeNotifyArgs(chestnutRoot, MOTION_CLAW_ID);
 
     expect(() => notifyClaw(nodeFs, targetClawRoot, dlqClawRoot, {
@@ -123,9 +126,30 @@ describe('notifyClaw API', () => {
       extraFields: { type: 'override' },
     }, audit)).not.toThrow();
 
-    const failedEvents = auditEvents.filter(e => e[0] === MESSAGING_AUDIT_EVENTS.INBOX_WRITE_FAILED);
+    const failedEvents = (await readAudit()).filter(e => e.type === MESSAGING_AUDIT_EVENTS.INBOX_WRITE_FAILED);
     expect(failedEvents).toHaveLength(1);
-    expect(failedEvents[0]).toContain('type=audit_test');
+    expect(failedEvents[0].cols).toContain('type=audit_test');
+  });
+
+  // @verifies Messaging-NOTIFY
+  it('notifyClaw/notifyInbox absorb write failures after audit while writeInboxAsync propagates', async () => {
+    const { targetClawRoot, dlqClawRoot } = makeNotifyArgs(chestnutRoot, MOTION_CLAW_ID);
+
+    expect(() => notifyClaw(nodeFs, targetClawRoot, dlqClawRoot, {
+      type: 'bad\n---', source: 'system', body: 'fail',
+    }, audit)).not.toThrow();
+    expect(() => notifyInbox(nodeFs, {
+      clawRoot: targetClawRoot, type: 'bad\n---', source: 'system', body: 'fail',
+    }, audit)).not.toThrow();
+    await expect(writeInboxAsync(nodeFs, targetClawRoot, {
+      id: 'propagate-1', type: 'bad\n---', from: 'system', to: 'motion', content: 'fail',
+      timestamp: new Date().toISOString(), priority: 'normal',
+    }, audit)).rejects.toThrow();
+
+    const failedEvents = (await readAudit()).filter(e => e.type === MESSAGING_AUDIT_EVENTS.INBOX_WRITE_FAILED);
+    expect(failedEvents).toHaveLength(3);
+    for (const event of failedEvents) expect(event.cols).toContain('type=bad\n---');
+    expect(fsSync.existsSync(path.join(targetClawRoot, 'inbox', 'pending'))).toBe(false);
   });
 
   it('uses priority + filename convention via InboxWriter codec', () => {
@@ -160,6 +184,7 @@ describe('notifyClaw API', () => {
     expect(files.length).toBe(3);
   });
 
+  // @verifies Messaging-PATH
   it('root/leaf mismatch cannot redirect delivery through a legacy resolver leaf', async () => {
     const { targetClawRoot } = makeNotifyArgs(chestnutRoot, MOTION_CLAW_ID);
     const wrongLeaf = path.join(chestnutRoot, 'other', 'inbox', 'pending');
@@ -179,6 +204,7 @@ describe('notifyClaw API', () => {
     expect(fsSync.existsSync(wrongLeaf)).toBe(false);
   });
 
+  // @verifies Messaging-PATH
   it('path traversal fails in the resolver without creating an orphan directory', async () => {
     const notifier = createClawNotifier({
       fs: nodeFs,
@@ -195,6 +221,7 @@ describe('notifyClaw API', () => {
     expect(fsSync.existsSync(path.join(chestnutRoot, 'claws'))).toBe(false);
   });
 
+  // @verifies Messaging-PATH
   it('resolver failure does not create the target root or any messaging leaf', async () => {
     const { targetClawRoot } = makeNotifyArgs(chestnutRoot, 'worker-1');
     const notifier = createClawNotifier({
