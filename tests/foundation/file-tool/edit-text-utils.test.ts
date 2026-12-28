@@ -33,6 +33,7 @@ describe('phase 1434: findFirstMatchLine', () => {
 describe('phase 1434: formatEditDiff', () => {
   const file = ['line1', 'line2', 'TARGET', 'line4', 'line5', 'line6', 'line7'].join('\n');
 
+  // @verifies FileTool-EDIT-SINGLE
   it('mid-file replace shows ±3 lines context with - / + markers', () => {
     const diff = formatEditDiff(file, 'TARGET', 'NEW');
     expect(diff).toContain('@@ around line 3 @@');
@@ -45,6 +46,7 @@ describe('phase 1434: formatEditDiff', () => {
     expect(diff).toContain('  line6');
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('first-line replace handles before-context underflow gracefully', () => {
     const f = 'FIRST\nl2\nl3\nl4\nl5\n';
     const diff = formatEditDiff(f, 'FIRST', 'CHANGED');
@@ -54,6 +56,7 @@ describe('phase 1434: formatEditDiff', () => {
     expect(diff).toContain('  l2');
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('last-line replace handles after-context overflow gracefully', () => {
     const f = 'l1\nl2\nLAST';
     const diff = formatEditDiff(f, 'LAST', 'CHANGED');
@@ -64,6 +67,7 @@ describe('phase 1434: formatEditDiff', () => {
     expect(diff).toContain('+ CHANGED');
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('delete (empty newText) shows only - lines for removed range', () => {
     const f = 'a\nb\nDEL\nc\nd';
     const diff = formatEditDiff(f, 'DEL', '');
@@ -71,6 +75,7 @@ describe('phase 1434: formatEditDiff', () => {
     expect(diff).not.toContain('+ ');
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('multi-line replace marks all old and new lines individually', () => {
     const f = ['header', 'old1', 'old2', 'footer'].join('\n');
     const diff = formatEditDiff(f, 'old1\nold2', 'new1\nnew2\nnew3');
@@ -83,6 +88,7 @@ describe('phase 1434: formatEditDiff', () => {
     expect(diff).toContain('  footer');
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('returns empty string when oldText not found', () => {
     expect(formatEditDiff('abc', 'z', 'y')).toBe('');
   });
@@ -110,6 +116,7 @@ describe('phase 1434: lineDelta', () => {
 import { findNearMatches, findAllMatchLines } from '../../../src/foundation/file-tool/edit-text-utils.js';
 
 describe('phase 1456: findNearMatches', () => {
+  // @verifies FileTool-EDIT-SINGLE
   it('exact-prefix: detects line containing first 20 chars of needle', () => {
     const content = 'header\nexport function foo(x: number)\nfooter';
     const matches = findNearMatches(content, 'export function foo(x: number, y: string)');
@@ -118,6 +125,7 @@ describe('phase 1456: findNearMatches', () => {
     expect(matches[0].score).toBe('exact-prefix');
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('whitespace-diff: detects line matching after whitespace normalization', () => {
     const content = 'header\n  const  x  =  1\nfooter';
     const matches = findNearMatches(content, 'const x = 1');
@@ -125,20 +133,24 @@ describe('phase 1456: findNearMatches', () => {
     expect(matches[0].score).toBe('whitespace-diff');
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('returns empty array when no near matches', () => {
     expect(findNearMatches('completely unrelated content here', 'foo bar baz qux')).toEqual([]);
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('returns empty array for empty needle', () => {
     expect(findNearMatches('any content', '')).toEqual([]);
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('respects limit option', () => {
     const content = ['foo line 1', 'foo line 2', 'foo line 3', 'foo line 4', 'foo line 5'].join('\n');
     const matches = findNearMatches(content, 'foo line', { limit: 2 });
     expect(matches.length).toBe(2);
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('clips long line text to keep diagnostics token-bounded', () => {
     // needle prefix that the long line actually starts with → triggers exact-prefix
     const longLine = 'export function foo(x) ' + 'x'.repeat(500);
@@ -150,26 +162,31 @@ describe('phase 1456: findNearMatches', () => {
 });
 
 describe('phase 1456: findAllMatchLines', () => {
+  // @verifies FileTool-EDIT-SINGLE
   it('returns 1-based line numbers of all matches up to limit', () => {
     const content = ['foo', 'bar', 'foo', 'baz', 'foo'].join('\n');
     expect(findAllMatchLines(content, 'foo', 5)).toEqual([1, 3, 5]);
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('respects limit (returns first N only)', () => {
     const content = Array.from({ length: 10 }, () => 'match').join('\n');
     expect(findAllMatchLines(content, 'match', 3)).toEqual([1, 2, 3]);
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('returns empty array for no matches', () => {
     expect(findAllMatchLines('abc def', 'xyz')).toEqual([]);
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('returns empty array for empty needle', () => {
     expect(findAllMatchLines('abc', '')).toEqual([]);
   });
 });
 
 describe('phase 1456: formatEditDiff last-line edge case', () => {
+  // @verifies FileTool-EDIT-SINGLE
   it('handles oldText at very last line without crash', () => {
     const content = 'a\nb\nLAST';
     const diff = formatEditDiff(content, 'LAST', 'CHANGED');

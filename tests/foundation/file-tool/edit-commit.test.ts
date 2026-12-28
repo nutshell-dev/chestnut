@@ -10,31 +10,53 @@ import { editCommit } from '../../../src/foundation/file-tool/edit-commit.js';
 import { backupToSync } from '../../../src/foundation/file-tool/sync-backup.js';
 import { computeContentHash } from '../../../src/foundation/file-tool/file-hash.js';
 import { createClawPermissionChecker } from '../../../src/core/permissions/claw-permissions.js';
-import { makeMockAudit } from '../../helpers/audit.js';
+import {
+  createAuditWriter,
+  createAuditReader,
+  type AuditRecord,
+  type AuditLog,
+} from '../../../src/foundation/audit/index.js';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 
-function createAuditWriter() {
+function createRealAudit(baseTempDir: string, name = 'audit'): {
+  audit: AuditLog;
+  readRecords: () => Promise<AuditRecord[]>;
+} {
+  const auditFs = new NodeFileSystem({ baseDir: path.join(baseTempDir, name) });
+  const audit = createAuditWriter(auditFs, 'audit.tsv');
+  const reader = createAuditReader(auditFs, 'audit.tsv');
   return {
-    __brand: 'AuditLog' as const,
-    write: vi.fn(),
-    preview: vi.fn(),
-    message: vi.fn(),
-    summary: vi.fn(),
+    audit,
+    readRecords: async () => {
+      const records: AuditRecord[] = [];
+      for await (const record of reader.read()) records.push(record);
+      return records;
+    },
   };
+}
+
+function forwardNodeFileSystemProperty(target: NodeFileSystem, prop: string | symbol): unknown {
+  const value = Reflect.get(target, prop, target);
+  return typeof value === 'function' ? value.bind(target) : value;
 }
 
 describe('edit-commit coordinator', () => {
   let tempDir: string;
   let mockFs: NodeFileSystem;
   let ctx: ExecContextImpl;
+  let audit: AuditLog;
+  let readAuditRecords: () => Promise<AuditRecord[]>;
 
   beforeEach(async () => {
     tempDir = await createTempDir();
     mockFs = new NodeFileSystem({ baseDir: tempDir });
+    const realAudit = createRealAudit(tempDir);
+    audit = realAudit.audit;
+    readAuditRecords = realAudit.readRecords;
     ctx = new ExecContextImpl({
       access: makeTestAgentAccess(),
       clawId: 'test-claw',
@@ -43,7 +65,8 @@ describe('edit-commit coordinator', () => {
       syncDir: path.join(tempDir, 'tasks', 'sync'),
       profile: 'subagent',
       fs: mockFs,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: mockFs }),
+      permissionChecker: createClawPermissionChecker({ audit, clawDir: tempDir, strict: true, fs: mockFs }),
+      auditWriter: audit,
     });
   });
 
@@ -84,6 +107,7 @@ describe('edit-commit coordinator', () => {
     expect(content).toBe('hi world');
   });
 
+  // @verifies FileTool-EDIT-KNOWLEDGE-INHERIT
   it.each([
     ['same-version full read', 'full-current', true],
     ['same-version partial read', 'partial-current', false],
@@ -101,9 +125,6 @@ describe('edit-commit coordinator', () => {
         isFullRead: mode !== 'partial-current',
       });
     }
-    const auditWriter = createAuditWriter();
-    ctx.auditWriter = auditWriter;
-
     const result = await editCommit({
       ctx,
       tool: 'edit',
@@ -124,13 +145,17 @@ describe('edit-commit coordinator', () => {
       hash: computeContentHash(candidate),
       isFullRead: expectedFull,
     });
-    const recorded = auditWriter.write.mock.calls.find((call: string[]) =>
-      call[0] === 'read_file_state_recorded' && call.includes('op=edit')
+    const records = await readAuditRecords();
+    const recorded = records.find((record) =>
+      record.type === 'read_file_state_recorded' && record.cols.includes('op=edit')
     );
     expect(recorded).toBeDefined();
-    expect(recorded).toContain(`before_hash=${beforeHash}`);
-    expect(recorded).toContain(`hash=${result.afterHash}`);
-    expect(recorded).toContain(`isFullRead=${expectedFull}`);
+    expect(recorded!.cols).toEqual(expect.arrayContaining([
+      'op=edit',
+      `before_hash=${beforeHash}`,
+      `hash=${result.afterHash}`,
+      `isFullRead=${expectedFull}`,
+    ]));
   });
 
   it('Phase 2281 C11: committed edit succeeds from verified text when target stat throws', async () => {
@@ -138,16 +163,17 @@ describe('edit-commit coordinator', () => {
     await mockFs.writeAtomic('clawspace/file.txt', 'hello world');
     let statCalls = 0;
     const noStatFs = new Proxy(mockFs, {
-      get(target, prop, receiver) {
+      get(target, prop) {
         if (prop === 'stat') {
           return async () => {
             statCalls++;
             throw Object.assign(new Error('synthetic stat EIO'), { code: 'EIO' });
           };
         }
-        return Reflect.get(target, prop, receiver);
+        return forwardNodeFileSystemProperty(target, prop);
       },
     }) as FileSystem;
+    const { audit } = createRealAudit(tempDir);
     const testCtx = new ExecContextImpl({
       access: makeTestAgentAccess(),
       clawId: 'test-claw',
@@ -156,7 +182,8 @@ describe('edit-commit coordinator', () => {
       syncDir: path.join(tempDir, 'tasks', 'sync'),
       profile: 'subagent',
       fs: noStatFs,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: mockFs }),
+      permissionChecker: createClawPermissionChecker({ audit, clawDir: tempDir, strict: true, fs: mockFs }),
+      auditWriter: audit,
     });
 
     const result = await editCommit({
@@ -180,6 +207,8 @@ describe('edit-commit coordinator', () => {
     }
   });
 
+  // @verifies FileTool-EDIT-CONFLICT
+  // @verifies FileTool-EDIT-FAILURE-EVENTS
   it('detects content-hash conflict and writes nothing', async () => {
     await mockFs.ensureDir('clawspace');
     await mockFs.writeAtomic('clawspace/file.txt', 'hello world');
@@ -187,7 +216,7 @@ describe('edit-commit coordinator', () => {
     // Coordinator reads current after the tool already read original; simulate external edit.
     let readCount = 0;
     const racedFs: FileSystem = new Proxy(mockFs, {
-      get(target, prop, receiver) {
+      get(target, prop) {
         if (prop === 'read') {
           return async (p: string): Promise<string> => {
             readCount++;
@@ -197,11 +226,11 @@ describe('edit-commit coordinator', () => {
             return target.read(p);
           };
         }
-        return Reflect.get(target, prop, receiver);
+        return forwardNodeFileSystemProperty(target, prop);
       },
     }) as FileSystem;
 
-    const auditWriter = createAuditWriter();
+    const { audit, readRecords } = createRealAudit(tempDir);
     const racedCtx = new ExecContextImpl({
       access: makeTestAgentAccess(),
       clawId: 'test-claw',
@@ -210,20 +239,29 @@ describe('edit-commit coordinator', () => {
       syncDir: path.join(tempDir, 'tasks', 'sync'),
       profile: 'subagent',
       fs: racedFs,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: mockFs }),
-      auditWriter,
+      permissionChecker: createClawPermissionChecker({ audit, clawDir: tempDir, strict: true, fs: mockFs }),
+      auditWriter: audit,
     });
 
     racedCtx.readFileState.set('clawspace/file.txt', {
       hash: computeContentHash('hello world'),
       isFullRead: true,
     });
+    const guardedWrite = await racedCtx.permissionChecker!.prepareWrite('clawspace/file.txt');
+    let targetWrites = 0;
     const result = await editCommit({
       ctx: racedCtx,
       tool: 'edit',
       path: 'file.txt',
       resolved: 'clawspace/file.txt',
-      guardedWrite: await racedCtx.permissionChecker!.prepareWrite('clawspace/file.txt'),
+      guardedWrite: {
+        target: guardedWrite.target,
+        write: async (content: string) => {
+          targetWrites++;
+          return guardedWrite.write(content);
+        },
+        append: guardedWrite.append.bind(guardedWrite),
+      },
       original: 'hello world',
       candidate: 'hi world',
       backupSource: 'edit_backup',
@@ -231,9 +269,9 @@ describe('edit-commit coordinator', () => {
       editCount: 1,
     });
 
-    expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ ok: false, reason: 'conflict' });
     if (result.ok) return;
-    expect(result.reason).toBe('conflict');
+    expect(targetWrites).toBe(0);
 
     const content = await mockFs.read('clawspace/file.txt');
     expect(content).toBe('hello world');
@@ -242,12 +280,16 @@ describe('edit-commit coordinator', () => {
       isFullRead: true,
     });
 
-    expect(auditWriter.write).toHaveBeenCalled();
-    const conflictCall = auditWriter.write.mock.calls.find((call: string[]) =>
-      call[0] === 'file_edit_conflict'
-    );
-    expect(conflictCall).toBeDefined();
-    expect(conflictCall!.slice(1).join(' ')).toContain('stage=precommit');
+    const records = await readRecords();
+    const conflict = records.find((record) => record.type === 'file_edit_conflict');
+    expect(conflict).toBeDefined();
+    expect(conflict!.cols).toEqual(expect.arrayContaining([
+      'tool=edit',
+      'path=file.txt',
+      `before_hash=${computeContentHash('hello world')}`,
+      `current_hash=${computeContentHash('hello CHANGED world')}`,
+      'stage=precommit',
+    ]));
   });
 
   it('fails closed when backup fails and does not write target', async () => {
@@ -264,7 +306,7 @@ describe('edit-commit coordinator', () => {
       return originalWriteAtomic(...args);
     });
 
-    const auditWriter = createAuditWriter();
+    const { audit, readRecords } = createRealAudit(tempDir);
     const testCtx = new ExecContextImpl({
       access: makeTestAgentAccess(),
       clawId: 'test-claw',
@@ -273,8 +315,8 @@ describe('edit-commit coordinator', () => {
       syncDir: path.join(tempDir, 'tasks', 'sync'),
       profile: 'subagent',
       fs: mockFs,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: mockFs }),
-      auditWriter,
+      permissionChecker: createClawPermissionChecker({ audit, clawDir: tempDir, strict: true, fs: mockFs }),
+      auditWriter: audit,
     });
 
     testCtx.readFileState.set('clawspace/file.txt', {
@@ -308,21 +350,22 @@ describe('edit-commit coordinator', () => {
     const targetWrites = writeSpy.mock.calls.filter(([p]) => p === 'clawspace/file.txt');
     expect(targetWrites.length).toBe(0);
 
-    const backupFailedCall = auditWriter.write.mock.calls.find((call: string[]) =>
-      call[0] === 'file_edit_backup_failed'
-    );
-    expect(backupFailedCall).toBeDefined();
+    const records = await readRecords();
+    const backupFailed = records.find((record) => record.type === 'file_edit_backup_failed');
+    expect(backupFailed).toBeDefined();
 
     writeSpy.mockRestore();
   });
 
+  // @verifies FileTool-EDIT-POST-VERIFY
+  // @verifies FileTool-EDIT-FAILURE-EVENTS
   it('detects post-write verification failure and keeps backup', async () => {
     await mockFs.ensureDir('clawspace');
     await mockFs.writeAtomic('clawspace/file.txt', 'hello world');
 
     let readCount = 0;
     const racedFs: FileSystem = new Proxy(mockFs, {
-      get(target, prop, receiver) {
+      get(target, prop) {
         if (prop === 'read') {
           return async (p: string): Promise<string> => {
             readCount++;
@@ -333,11 +376,11 @@ describe('edit-commit coordinator', () => {
             return target.read(p);
           };
         }
-        return Reflect.get(target, prop, receiver);
+        return forwardNodeFileSystemProperty(target, prop);
       },
     }) as FileSystem;
 
-    const auditWriter = createAuditWriter();
+    const { audit, readRecords } = createRealAudit(tempDir);
     const testCtx = new ExecContextImpl({
       access: makeTestAgentAccess(),
       clawId: 'test-claw',
@@ -346,8 +389,8 @@ describe('edit-commit coordinator', () => {
       syncDir: path.join(tempDir, 'tasks', 'sync'),
       profile: 'subagent',
       fs: racedFs,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: mockFs }),
-      auditWriter,
+      permissionChecker: createClawPermissionChecker({ audit, clawDir: tempDir, strict: true, fs: mockFs }),
+      auditWriter: audit,
     });
 
     testCtx.readFileState.set('clawspace/file.txt', {
@@ -367,9 +410,8 @@ describe('edit-commit coordinator', () => {
       editCount: 1,
     });
 
-    expect(result.ok).toBe(false);
+    expect(result).toMatchObject({ ok: false, reason: 'verification-failed' });
     if (result.ok) return;
-    expect(result.reason).toBe('verification-failed');
     expect(testCtx.readFileState.get('clawspace/file.txt')).toEqual({
       hash: computeContentHash('hello world'),
       isFullRead: true,
@@ -379,14 +421,29 @@ describe('edit-commit coordinator', () => {
     const backupFiles = await mockFs.list('tasks/sync/write');
     expect(backupFiles.length).toBeGreaterThan(0);
 
-    const verifyFailedCall = auditWriter.write.mock.calls.find((call: string[]) =>
-      call[0] === 'file_edit_verification_failed'
+    const records = await readRecords();
+    const verificationFailed = records.find((record) => record.type === 'file_edit_verification_failed');
+    expect(verificationFailed).toBeDefined();
+    expect(verificationFailed!.cols).toEqual(expect.arrayContaining([
+      'tool=edit',
+      'path=file.txt',
+      `expected_hash=${computeContentHash('hi world')}`,
+      `actual_hash=${computeContentHash('verification tampered')}`,
+    ]));
+    const backupPath = verificationFailed!.cols
+      .find((col) => col.startsWith('backup_path='))
+      ?.slice('backup_path='.length);
+    expect(backupPath).toBeTruthy();
+    const backupRelativePath = path.relative(
+      tempDir,
+      path.resolve(testCtx.workspaceDir, backupPath!),
     );
-    expect(verifyFailedCall).toBeDefined();
-    expect(verifyFailedCall!.slice(1).join(' ')).toContain('expected_hash=');
-    expect(verifyFailedCall!.slice(1).join(' ')).toContain('actual_hash=');
+    expect(await mockFs.read(backupRelativePath)).toContain('hello world');
+    expect(records.some((record) => record.type === 'file_edit_committed')).toBe(false);
   });
 
+  // @verifies FileTool-EDIT-CONFLICT
+  // @verifies FileTool-EDIT-FAILURE-EVENTS
   it('sequential second commit with stale original returns conflict and 0 target write', async () => {
     await mockFs.ensureDir('clawspace');
     await mockFs.writeAtomic('clawspace/file.txt', 'hello world');
@@ -404,8 +461,9 @@ describe('edit-commit coordinator', () => {
       editCount: 1,
     });
     expect(first.ok).toBe(true);
+    if (!first.ok) return;
 
-    const auditWriter = createAuditWriter();
+    const { audit, readRecords } = createRealAudit(tempDir, 'second-audit');
     const testCtx = new ExecContextImpl({
       access: makeTestAgentAccess(),
       clawId: 'test-claw',
@@ -414,18 +472,31 @@ describe('edit-commit coordinator', () => {
       syncDir: path.join(tempDir, 'tasks', 'sync'),
       profile: 'subagent',
       fs: mockFs,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: mockFs }),
-      auditWriter,
+      permissionChecker: createClawPermissionChecker({ audit, clawDir: tempDir, strict: true, fs: mockFs }),
+      auditWriter: audit,
+    });
+    testCtx.readFileState.set('clawspace/file.txt', {
+      hash: first.afterHash,
+      isFullRead: false,
     });
 
     // Second commit still carries the original content from before the first edit;
     // precommit hash check must detect the drift and write nothing.
+    const guardedWrite = await testCtx.permissionChecker!.prepareWrite('clawspace/file.txt');
+    let targetWrites = 0;
     const second = await editCommit({
       ctx: testCtx,
       tool: 'edit',
       path: 'file.txt',
       resolved: 'clawspace/file.txt',
-      guardedWrite: await testCtx.permissionChecker!.prepareWrite('clawspace/file.txt'),
+      guardedWrite: {
+        target: guardedWrite.target,
+        write: async (content: string) => {
+          targetWrites++;
+          return guardedWrite.write(content);
+        },
+        append: guardedWrite.append.bind(guardedWrite),
+      },
       original: 'hello world',
       candidate: 'hey world',
       backupSource: 'edit_backup',
@@ -433,25 +504,35 @@ describe('edit-commit coordinator', () => {
       editCount: 1,
     });
 
-    expect(second.ok).toBe(false);
+    expect(second).toMatchObject({ ok: false, reason: 'conflict' });
     if (second.ok) return;
-    expect(second.reason).toBe('conflict');
+    expect(targetWrites).toBe(0);
 
     const content = await mockFs.read('clawspace/file.txt');
     expect(content).toBe('hi world');
+    expect(testCtx.readFileState.get('clawspace/file.txt')).toEqual({
+      hash: first.afterHash,
+      isFullRead: false,
+    });
 
-    const conflictCall = auditWriter.write.mock.calls.find((call: string[]) =>
-      call[0] === 'file_edit_conflict'
-    );
-    expect(conflictCall).toBeDefined();
-    expect(conflictCall!.slice(1).join(' ')).toContain('stage=precommit');
+    const records = await readRecords();
+    const conflict = records.find((record) => record.type === 'file_edit_conflict');
+    expect(conflict).toBeDefined();
+    expect(conflict!.cols).toEqual(expect.arrayContaining([
+      'tool=edit',
+      'path=file.txt',
+      `before_hash=${computeContentHash('hello world')}`,
+      `current_hash=${computeContentHash('hi world')}`,
+      'stage=precommit',
+    ]));
   });
 
+  // @verifies FileTool-EDIT-COMMIT-EVENT
   it('emits committed audit with hash metadata', async () => {
     await mockFs.ensureDir('clawspace');
     await mockFs.writeAtomic('clawspace/file.txt', 'hello world');
 
-    const auditWriter = createAuditWriter();
+    const { audit, readRecords } = createRealAudit(tempDir);
     const testCtx = new ExecContextImpl({
       access: makeTestAgentAccess(),
       clawId: 'test-claw',
@@ -460,8 +541,8 @@ describe('edit-commit coordinator', () => {
       syncDir: path.join(tempDir, 'tasks', 'sync'),
       profile: 'subagent',
       fs: mockFs,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: mockFs }),
-      auditWriter,
+      permissionChecker: createClawPermissionChecker({ audit, clawDir: tempDir, strict: true, fs: mockFs }),
+      auditWriter: audit,
     });
 
     const result = await editCommit({
@@ -478,19 +559,24 @@ describe('edit-commit coordinator', () => {
     });
 
     expect(result.ok).toBe(true);
+    if (!result.ok) return;
 
-    const committedCall = auditWriter.write.mock.calls.find((call: string[]) =>
-      call[0] === 'file_edit_committed'
-    );
-    expect(committedCall).toBeDefined();
-    const payload = committedCall!.slice(1).join(' ');
-    expect(payload).toContain('tool=edit');
-    expect(payload).toContain('path=file.txt');
-    expect(payload).toContain('before_hash=');
-    expect(payload).toContain('after_hash=');
-    expect(payload).toContain('backup_path=');
-    expect(payload).toContain('replaced=1');
-    expect(payload).toContain('edit_count=1');
+    const records = await readRecords();
+    const committedRecords = records.filter((record) => record.type === 'file_edit_committed');
+    expect(committedRecords).toHaveLength(1);
+    const committed = committedRecords[0]!;
+    expect(committed.cols).toEqual(expect.arrayContaining([
+      'tool=edit',
+      'path=file.txt',
+      `before_hash=${computeContentHash('hello world')}`,
+      `after_hash=${computeContentHash('hi world')}`,
+      `backup_path=${result.backupPath}`,
+      'replaced=1',
+      'edit_count=1',
+    ]));
+    const payload = committed.cols.join(' ');
+    expect(payload).not.toContain('hello world');
+    expect(payload).not.toContain('hi world');
   });
 });
 
@@ -513,7 +599,7 @@ describe('phase 2093 Step B: backup result union consumption', () => {
     await cleanupTempDir(tempDir);
   });
 
-  function makeCtx(fsImpl: NodeFileSystem, auditWriter = createAuditWriter()): ExecContextImpl {
+  function makeCtx(fsImpl: NodeFileSystem, auditWriter: AuditLog): ExecContextImpl {
     return new ExecContextImpl({
       access: makeTestAgentAccess(),
       clawId: 'test-claw',
@@ -522,14 +608,15 @@ describe('phase 2093 Step B: backup result union consumption', () => {
       syncDir: path.join(tempDir, 'tasks', 'sync'),
       profile: 'subagent',
       fs: fsImpl,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: syncFs }),
+      permissionChecker: createClawPermissionChecker({ audit: auditWriter, clawDir: tempDir, strict: true, fs: syncFs }),
       auditWriter,
     });
   }
 
   it('helper 返回 absent：目标确定不存在时不产生备份文件', async () => {
     await syncFs.ensureDir('clawspace');
-    const ctx = makeCtx(syncFs);
+    const { audit } = createRealAudit(tempDir);
+    const ctx = makeCtx(syncFs, audit);
 
     const result = await backupToSync(ctx, 'clawspace/missing.txt', 'file_backup');
 
@@ -540,7 +627,8 @@ describe('phase 2093 Step B: backup result union consumption', () => {
   it('helper 返回 created：备份含旧全文，path 相对 workspaceDir', async () => {
     await syncFs.ensureDir('clawspace');
     await syncFs.writeAtomic('clawspace/file.txt', 'hello world');
-    const ctx = makeCtx(syncFs);
+    const { audit } = createRealAudit(tempDir);
+    const ctx = makeCtx(syncFs, audit);
 
     const result = await backupToSync(ctx, 'clawspace/file.txt', 'edit_backup');
 
@@ -563,7 +651,7 @@ describe('phase 2093 Step B: backup result union consumption', () => {
     const error = Object.assign(new Error(`synthetic ${code} after rename`), { code });
     let backupWrites = 0;
     const committedFs = new Proxy(syncFs, {
-      get(target, prop, receiver) {
+      get(target, prop) {
         if (prop === 'writeAtomic') {
           return async (p: string, content: string) => {
             if (!p.includes('tasks/sync/write/')) return target.writeAtomic(p, content);
@@ -572,11 +660,11 @@ describe('phase 2093 Step B: backup result union consumption', () => {
             return { kind, error };
           };
         }
-        return Reflect.get(target, prop, receiver);
+        return forwardNodeFileSystemProperty(target, prop);
       },
     }) as unknown as NodeFileSystem;
-    const auditWriter = createAuditWriter();
-    const ctx = makeCtx(committedFs, auditWriter);
+    const { audit, readRecords } = createRealAudit(tempDir);
+    const ctx = makeCtx(committedFs, audit);
 
     const result = await backupToSync(ctx, 'clawspace/file.txt', 'edit_backup');
 
@@ -588,39 +676,38 @@ describe('phase 2093 Step B: backup result union consumption', () => {
     expect(backupWrites).toBe(1);
     const backupPath = path.relative(tempDir, path.resolve(ctx.workspaceDir, result.path));
     expect(await syncFs.read(backupPath)).toContain('hello world');
-    const event = auditWriter.write.mock.calls.find((call: string[]) =>
-      call[0] === 'file_tool_backup_durability_degraded'
-    );
+    const records = await readRecords();
+    const event = records.find((record) => record.type === 'file_tool_backup_durability_degraded');
     expect(event).toBeDefined();
-    expect(event).toContain(`commit=${kind}`);
-    expect(event).toContain(`backup_path=${result.path}`);
-    expect(event?.join(' ')).toContain(code);
+    expect(event!.cols).toContain(`commit=${kind}`);
+    expect(event!.cols).toContain(`backup_path=${result.path}`);
+    expect(event!.cols.join(' ')).toContain(code);
   });
 
   it('helper 返回 failed 且 error 可读：备份写失败不吞成 absent', async () => {
     await syncFs.ensureDir('clawspace');
     await syncFs.writeAtomic('clawspace/file.txt', 'hello world');
     const failingFs = new Proxy(syncFs, {
-      get(target, prop, receiver) {
+      get(target, prop) {
         if (prop === 'writeAtomic') {
           return async (p: string, content: string) => {
             if (p.includes('tasks/sync/write/')) throw new Error('[EIO] synthetic backup EIO');
             return target.writeAtomic(p, content);
           };
         }
-        return Reflect.get(target, prop, receiver);
+        return forwardNodeFileSystemProperty(target, prop);
       },
     }) as unknown as NodeFileSystem;
-    const auditWriter = createAuditWriter();
-    const ctx = makeCtx(failingFs, auditWriter);
+    const { audit, readRecords } = createRealAudit(tempDir);
+    const ctx = makeCtx(failingFs, audit);
 
     const result = await backupToSync(ctx, 'clawspace/file.txt', 'file_backup');
 
     expect(result.kind).toBe('failed');
     if (result.kind !== 'failed') return;
     expect(result.error).toContain('EIO');
-    const failedCall = auditWriter.write.mock.calls.find((call: string[]) => call[0] === 'file_tool_backup_failed');
-    expect(failedCall).toBeDefined();
+    const records = await readRecords();
+    expect(records.some((record) => record.type === 'file_tool_backup_failed')).toBe(true);
   });
 
   it.each([
@@ -633,7 +720,7 @@ describe('phase 2093 Step B: backup result union consumption', () => {
     const error = Object.assign(new Error(`synthetic ${kind} after rename`), { code: 'EIO' });
     let backupWrites = 0;
     const committedFs = new Proxy(syncFs, {
-      get(target, prop, receiver) {
+      get(target, prop) {
         if (prop === 'writeAtomic') {
           return async (p: string, content: string) => {
             if (!p.includes('tasks/sync/write/')) return target.writeAtomic(p, content);
@@ -645,11 +732,11 @@ describe('phase 2093 Step B: backup result union consumption', () => {
             return result;
           };
         }
-        return Reflect.get(target, prop, receiver);
+        return forwardNodeFileSystemProperty(target, prop);
       },
     }) as unknown as NodeFileSystem;
-    const auditWriter = createAuditWriter();
-    const ctx = makeCtx(committedFs, auditWriter);
+    const { audit, readRecords } = createRealAudit(tempDir);
+    const ctx = makeCtx(committedFs, audit);
     const guarded = await ctx.permissionChecker!.prepareWrite('clawspace/file.txt');
     let targetWrites = 0;
 
@@ -685,14 +772,25 @@ describe('phase 2093 Step B: backup result union consumption', () => {
     expect(await syncFs.read('clawspace/file.txt')).toBe('hi world');
     const backupPath = path.relative(tempDir, path.resolve(ctx.workspaceDir, result.backupPath));
     expect(await syncFs.read(backupPath)).toContain('hello world');
-    const committed = auditWriter.write.mock.calls.find((call: string[]) => call[0] === 'file_edit_committed');
-    expect(committed).toContain(`backup_durability=${durability}`);
-    expect(committed).toContain(`backup_path=${result.backupPath}`);
+    const records = await readRecords();
+    const committed = records.find((record) => record.type === 'file_edit_committed');
+    expect(committed).toBeDefined();
+    expect(committed!.cols).toEqual(expect.arrayContaining([
+      'tool=edit',
+      'path=file.txt',
+      `before_hash=${computeContentHash('hello world')}`,
+      `after_hash=${computeContentHash('hi world')}`,
+      `backup_path=${result.backupPath}`,
+      `backup_durability=${durability}`,
+      'replaced=1',
+      'edit_count=1',
+    ]));
+    const payload = committed!.cols.join(' ');
+    expect(payload).not.toContain('hello world');
+    expect(payload).not.toContain('hi world');
     if (durability !== 'durable') {
-      expect(committed?.join(' ')).toContain('backup_durability_error=');
-      expect(auditWriter.write.mock.calls.some((call: string[]) =>
-        call[0] === 'file_tool_backup_durability_degraded'
-      )).toBe(true);
+      expect(payload).toContain('backup_durability_error=');
+      expect(records.some((record) => record.type === 'file_tool_backup_durability_degraded')).toBe(true);
     }
   });
 
@@ -702,7 +800,7 @@ describe('phase 2093 Step B: backup result union consumption', () => {
 
     let existsCalls = 0;
     const vanishingFs = new Proxy(syncFs, {
-      get(target, prop, receiver) {
+      get(target, prop) {
         if (prop === 'exists') {
           return async (p: string) => {
             existsCalls++;
@@ -714,12 +812,12 @@ describe('phase 2093 Step B: backup result union consumption', () => {
             return target.exists(p);
           };
         }
-        return Reflect.get(target, prop, receiver);
+        return forwardNodeFileSystemProperty(target, prop);
       },
     }) as unknown as NodeFileSystem;
 
-    const auditWriter = createAuditWriter();
-    const ctx = makeCtx(vanishingFs, auditWriter);
+    const { audit, readRecords } = createRealAudit(tempDir);
+    const ctx = makeCtx(vanishingFs, audit);
 
     const guardedWrite = await ctx.permissionChecker!.prepareWrite('clawspace/file.txt');
     let targetWrites = 0;
@@ -750,8 +848,8 @@ describe('phase 2093 Step B: backup result union consumption', () => {
     expect(result.reason).toBe('backup-failed');
     expect(targetWrites).toBe(0);
     await expect(syncFs.stat('clawspace/file.txt')).rejects.toMatchObject({ code: 'FS_NOT_FOUND' });
-    const backupFailedCall = auditWriter.write.mock.calls.find((call: string[]) => call[0] === 'file_edit_backup_failed');
-    expect(backupFailedCall).toBeDefined();
+    const records = await readRecords();
+    expect(records.some((record) => record.type === 'file_edit_backup_failed')).toBe(true);
   });
 
   it('editCommit 消费 failed：备份写失败 → backup-failed，原文件保持（与既有用例互补）', async () => {
@@ -761,7 +859,7 @@ describe('phase 2093 Step B: backup result union consumption', () => {
 
     let backupWriteAttempts = 0;
     const failingFs = new Proxy(syncFs, {
-      get(target, prop, receiver) {
+      get(target, prop) {
         if (prop === 'writeAtomic') {
           return async (p: string, content: string) => {
             if (p.includes('tasks/sync/write/')) {
@@ -771,12 +869,12 @@ describe('phase 2093 Step B: backup result union consumption', () => {
             return target.writeAtomic(p, content);
           };
         }
-        return Reflect.get(target, prop, receiver);
+        return forwardNodeFileSystemProperty(target, prop);
       },
     }) as unknown as NodeFileSystem;
 
-    const auditWriter = createAuditWriter();
-    const ctx = makeCtx(failingFs, auditWriter);
+    const { audit, readRecords } = createRealAudit(tempDir);
+    const ctx = makeCtx(failingFs, audit);
 
     const result = await editCommit({
       ctx,
@@ -796,6 +894,7 @@ describe('phase 2093 Step B: backup result union consumption', () => {
     expect(result.reason).toBe('backup-failed');
     expect(backupWriteAttempts).toBe(1);
     expect(await syncFs.read('clawspace/file.txt')).toBe('hello world');
-    expect(auditWriter.write.mock.calls.some((call: string[]) => call[0] === 'file_edit_backup_failed')).toBe(true);
+    const records = await readRecords();
+    expect(records.some((record) => record.type === 'file_edit_backup_failed')).toBe(true);
   });
 });

@@ -11,7 +11,7 @@ import { editTool } from '../../../src/foundation/file-tool/edit.js';
 import { readTool } from '../../../src/foundation/file-tool/read.js';
 import { computeContentHash } from '../../../src/foundation/file-tool/file-hash.js';
 import { createClawPermissionChecker } from '../../../src/core/permissions/claw-permissions.js';
-import { makeMockAudit } from '../../helpers/audit.js';
+import { createAuditWriter, createAuditReader, type AuditRecord } from '../../../src/foundation/audit/index.js';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
 
@@ -22,12 +22,16 @@ const MTIME_ADVANCE_OFFSET_MS = 5_000;
 describe('edit tool', () => {
   let tempDir: string;
   let mockFs: NodeFileSystem;
+  let auditFs: NodeFileSystem;
   let ctx: ExecContextImpl;
 
   beforeEach(async () => {
     vi.restoreAllMocks();
     tempDir = await createTempDir();
     mockFs = new NodeFileSystem({ baseDir: tempDir });
+    const auditDir = path.join(tempDir, 'audit');
+    auditFs = new NodeFileSystem({ baseDir: auditDir });
+    const audit = createAuditWriter(auditFs, 'audit.tsv');
     ctx = new ExecContextImpl({
       access: makeTestAgentAccess(),
       clawId: 'test-claw',
@@ -36,7 +40,8 @@ describe('edit tool', () => {
       syncDir: path.join(tempDir, 'tasks', 'sync'),
       profile: 'subagent',
       fs: mockFs,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: mockFs }),
+      permissionChecker: createClawPermissionChecker({ audit, clawDir: tempDir, strict: true, fs: mockFs }),
+      auditWriter: audit,
     });
 
   });
@@ -45,6 +50,16 @@ describe('edit tool', () => {
     await cleanupTempDir(tempDir);
   });
 
+  async function readAuditRecords(): Promise<AuditRecord[]> {
+    const records: AuditRecord[] = [];
+    const reader = createAuditReader(auditFs, 'audit.tsv');
+    for await (const record of reader.read()) records.push(record);
+    reader.close();
+    return records;
+  }
+
+  // @verifies FileTool-EDIT-SINGLE
+  // @verifies FileTool-EDIT-COMMIT-EVENT
   it('should replace unique match', async () => {
     await mockFs.ensureDir('clawspace');
     await mockFs.writeAtomic('clawspace/file.txt', 'hello world');
@@ -70,8 +85,25 @@ describe('edit tool', () => {
       hash: computeContentHash('hi world'),
       isFullRead: false,
     });
+
+    const backupPath = /\(backup: ([^)]+)\)/.exec(result.content)?.[1];
+    expect(backupPath).toBeDefined();
+    const committed = (await readAuditRecords()).find((record) => record.type === 'file_edit_committed');
+    expect(committed).toBeDefined();
+    expect(committed!.cols).toEqual(expect.arrayContaining([
+      'tool=edit',
+      'path=file.txt',
+      `before_hash=${computeContentHash('hello world')}`,
+      `after_hash=${computeContentHash('hi world')}`,
+      `backup_path=${backupPath}`,
+      'replaced=1',
+      'edit_count=1',
+    ]));
+    expect(committed!.cols.join(' ')).not.toContain('hello world');
+    expect(committed!.cols.join(' ')).not.toContain('hi world');
   });
 
+  // @verifies FileTool-EDIT-KNOWLEDGE-INHERIT
   it.each([
     ['full-current', true],
     ['partial-current', false],
@@ -118,6 +150,7 @@ describe('edit tool', () => {
     });
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('should replace all matches with replaceAll=true (requires prior full read — phase 1447)', async () => {
     await mockFs.ensureDir('clawspace');
     await mockFs.writeAtomic('clawspace/file.txt', 'foo bar foo baz foo');
@@ -140,6 +173,7 @@ describe('edit tool', () => {
     expect(content).toBe('qux bar qux baz qux');
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('should fail loud on 0 match', async () => {
     await mockFs.ensureDir('clawspace');
     await mockFs.writeAtomic('clawspace/file.txt', 'hello world');
@@ -158,6 +192,7 @@ describe('edit tool', () => {
     expect(content).toBe('hello world');
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('should fail loud on multiple matches without replaceAll', async () => {
     await mockFs.ensureDir('clawspace');
     await mockFs.writeAtomic('clawspace/file.txt', 'foo bar foo');
@@ -178,6 +213,7 @@ describe('edit tool', () => {
     expect(content).toBe('foo bar foo');
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('should reject when file does not exist', async () => {
     const result = await editTool.execute({
       path: 'nonexistent.txt',
@@ -190,6 +226,7 @@ describe('edit tool', () => {
     expect(result.content).toContain('use write to create');
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('should backup to syncDir with frontmatter', async () => {
     await mockFs.ensureDir('clawspace');
     await mockFs.writeAtomic('clawspace/versioned.txt', 'original content');
@@ -213,6 +250,7 @@ describe('edit tool', () => {
     expect(backupContent).toContain('original content');
   });
 
+  // @verifies FileTool-EDIT-SINGLE
   it('should use atomic write', async () => {
     await mockFs.ensureDir('clawspace');
     await mockFs.writeAtomic('clawspace/atomic.txt', 'hello');
@@ -242,24 +280,11 @@ describe('edit tool', () => {
       return originalWriteAtomic(...args);
     });
 
-    const auditWriter = { __brand: 'AuditLog' as const, write: vi.fn(), preview: vi.fn(), message: vi.fn(), summary: vi.fn() };
-    const testCtx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-      clawId: 'test-claw',
-      clawDir: tempDir,
-      workspaceDir: path.join(tempDir, 'clawspace'),
-      syncDir: path.join(tempDir, 'tasks', 'sync'),
-      profile: 'subagent',
-      fs: mockFs,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: mockFs }),
-      auditWriter,
-    });
-
     const result = await editTool.execute({
       path: 'file.txt',
       oldText: 'hello',
       newText: 'hi',
-    }, testCtx);
+    }, ctx);
 
     expect(result.success).toBe(false);
     expect(result.content).toContain('backup could not be created');
@@ -269,11 +294,13 @@ describe('edit tool', () => {
     expect(writeSpy.mock.calls.filter(([p]) => p.includes('tasks/sync/write/'))).toHaveLength(1);
     expect(writeSpy.mock.calls.filter(([p]) => p === 'clawspace/file.txt')).toHaveLength(0);
     expect(await fs.readdir(path.join(tempDir, 'tasks', 'sync', 'write')).catch(() => [])).toEqual([]);
-    expect(auditWriter.write.mock.calls.some((call: string[]) => call[0] === 'file_tool_backup_failed')).toBe(true);
-    expect(auditWriter.write.mock.calls.some((call: string[]) => call[0] === 'file_edit_backup_failed')).toBe(true);
+    const auditRecords = await readAuditRecords();
+    expect(auditRecords.some((record) => record.type === 'file_tool_backup_failed')).toBe(true);
+    expect(auditRecords.some((record) => record.type === 'file_edit_backup_failed')).toBe(true);
     writeSpy.mockRestore();
   });
 
+  // @verifies FileTool-EDIT-COMMIT-EVENT
   it.each([
     ['durable', 'durable'],
     ['committed_platform_limited', 'platform_limited'],
@@ -291,20 +318,7 @@ describe('edit tool', () => {
         : { kind, error };
       return override;
     });
-    const auditWriter = makeMockAudit();
-    const testCtx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-      clawId: 'test-claw',
-      clawDir: tempDir,
-      workspaceDir: path.join(tempDir, 'clawspace'),
-      syncDir: path.join(tempDir, 'tasks', 'sync'),
-      profile: 'subagent',
-      fs: mockFs,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: mockFs }),
-      auditWriter,
-    });
-
-    const result = await editTool.execute({ path: 'file.txt', oldText: 'hello', newText: 'hi' }, testCtx);
+    const result = await editTool.execute({ path: 'file.txt', oldText: 'hello', newText: 'hi' }, ctx);
 
     expect(result.success).toBe(true);
     expect(await mockFs.read('clawspace/file.txt')).toBe('hi world');
@@ -314,27 +328,41 @@ describe('edit tool', () => {
     expect(backupPath).toBeDefined();
     expect(path.isAbsolute(backupPath!)).toBe(false);
     expect(backupPath).not.toContain('durability');
-    expect(await fs.readFile(path.resolve(testCtx.workspaceDir, backupPath!), 'utf8')).toContain('hello world');
-    const committed = auditWriter.write.mock.calls.find((call: string[]) => call[0] === 'file_edit_committed');
-    expect(committed).toContain(`backup_durability=${durability}`);
-    expect(committed).toContain(`backup_path=${backupPath}`);
+    expect(await fs.readFile(path.resolve(ctx.workspaceDir, backupPath!), 'utf8')).toContain('hello world');
+    const auditRecords = await readAuditRecords();
+    const committed = auditRecords.find((record) => record.type === 'file_edit_committed');
+    const degraded = auditRecords.find((record) => record.type === 'file_tool_backup_durability_degraded');
+    expect(committed).toBeDefined();
+    expect(committed!.cols).toEqual(expect.arrayContaining([
+      'tool=edit',
+      'path=file.txt',
+      `before_hash=${computeContentHash('hello world')}`,
+      `after_hash=${computeContentHash('hi world')}`,
+      `backup_path=${backupPath}`,
+      `backup_durability=${durability}`,
+      'replaced=1',
+      'edit_count=1',
+    ]));
+    expect(committed!.cols.join(' ')).not.toContain('hello world');
+    expect(committed!.cols.join(' ')).not.toContain('hi world');
     if (durability === 'durable') {
       expect(result.metadata).toEqual({ replaced: 1 });
-      expect(auditWriter.write.mock.calls.some((call: string[]) => call[0] === 'file_tool_backup_durability_degraded')).toBe(false);
+      expect(degraded).toBeUndefined();
     } else {
       expect(result.content).toContain(`[backup committed; durability ${durability}]`);
       expect(result.metadata).toEqual({
         replaced: 1,
         backup_notice: { durability, error: expect.stringContaining('EIO') },
       });
-      expect(committed?.join(' ')).toContain('backup_durability_error=');
-      expect(auditWriter.write.mock.calls.some((call: string[]) => call[0] === 'file_tool_backup_durability_degraded')).toBe(true);
+      expect(committed!.cols.join(' ')).toContain('backup_durability_error=');
+      expect(degraded).toBeDefined();
     }
     writeSpy.mockRestore();
   });
 
   // phase 1447: replaceAll fullread + stale gate (asymmetry fix vs write overwrite)
   describe('phase 1447: replaceAll fullread + stale gate', () => {
+    // @verifies FileTool-EDIT-SINGLE
     it('rejects replaceAll when file has never been read', async () => {
       await mockFs.ensureDir('clawspace');
       await mockFs.writeAtomic('clawspace/r.txt', 'foo bar foo');
@@ -355,6 +383,7 @@ describe('edit tool', () => {
       expect(content).toBe('foo bar foo');
     });
 
+    // @verifies FileTool-EDIT-SINGLE
     it('rejects replaceAll after partial read (limit smaller than totalLines)', async () => {
       await mockFs.ensureDir('clawspace');
       const lines = Array.from({ length: 50 }, (_, i) => `Line ${i + 1} foo`).join('\n');
@@ -375,6 +404,7 @@ describe('edit tool', () => {
       expect(result.content).not.toContain('replaceAll=true rewrites every match');
     });
 
+    // @verifies FileTool-EDIT-SINGLE
     it('allows replaceAll after full read', async () => {
       await mockFs.ensureDir('clawspace');
       await mockFs.writeAtomic('clawspace/f.txt', 'foo bar foo');
@@ -393,6 +423,7 @@ describe('edit tool', () => {
       expect(content).toBe('qux bar qux');
     });
 
+    // @verifies FileTool-EDIT-SINGLE
     it('rejects replaceAll when file modified externally since last read (stale)', async () => {
       await mockFs.ensureDir('clawspace');
       await mockFs.writeAtomic('clawspace/s.txt', 'foo bar foo');
@@ -420,6 +451,7 @@ describe('edit tool', () => {
       expect(content).toBe('foo CHANGED foo');
     });
 
+    // @verifies FileTool-EDIT-SINGLE
     it('allows replaceAll=false (default) without read prerequisite', async () => {
       await mockFs.ensureDir('clawspace');
       await mockFs.writeAtomic('clawspace/d.txt', 'unique-pattern content');
@@ -437,6 +469,7 @@ describe('edit tool', () => {
 
   // phase 1456: error diagnostic + edge case polish
   describe('phase 1456: error diagnostics + edge cases', () => {
+    // @verifies FileTool-EDIT-SINGLE
     it('0 match error includes near-miss hint when similar line exists', async () => {
       await mockFs.ensureDir('clawspace');
       await mockFs.writeAtomic('clawspace/n.txt', 'header\nexport function foo(x: number)\nfooter');
@@ -454,6 +487,7 @@ describe('edit tool', () => {
       expect(result.content).toContain('export function foo(x: number)');
     });
 
+    // @verifies FileTool-EDIT-SINGLE
     it('multi match error includes line numbers list (first 5 + overflow indicator)', async () => {
       await mockFs.ensureDir('clawspace');
       const lines = Array.from({ length: 8 }, (_, i) => `line ${i + 1} target`).join('\n');
@@ -470,6 +504,7 @@ describe('edit tool', () => {
       expect(result.content).toContain('at lines: 1, 2, 3, 4, 5, +3 more');
     });
 
+    // @verifies FileTool-EDIT-SINGLE
     it('rejects no-op edit (oldText === newText) without touching file', async () => {
       await mockFs.ensureDir('clawspace');
       await mockFs.writeAtomic('clawspace/nop.txt', 'unique content');
@@ -537,6 +572,7 @@ describe('edit tool', () => {
       });
     });
 
+    // @verifies FileTool-EDIT-SINGLE
     it('rejects empty oldText immediately', async () => {
       await mockFs.ensureDir('clawspace');
       await mockFs.writeAtomic('clawspace/e.txt', 'content');

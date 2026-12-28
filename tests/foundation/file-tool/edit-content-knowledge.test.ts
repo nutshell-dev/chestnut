@@ -11,8 +11,8 @@ import {
   loadReadFileState,
   persistReadFileState,
 } from '../../../src/foundation/file-tool/file-state-persist.js';
-import type { FileSystem } from '../../../src/foundation/fs/index.js';
-import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
+import { NodeFileSystem, type FileSystem } from '../../../src/foundation/fs/index.js';
+import { createAuditWriter } from '../../../src/foundation/audit/index.js';
 import { createClawPermissionChecker } from '../../../src/core/permissions/claw-permissions.js';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
 import {
@@ -21,12 +21,12 @@ import {
   type ExecContext,
   type IToolExecutor,
 } from '../../../src/foundation/tools/index.js';
-import { makeAudit, makeMockAudit } from '../../helpers/audit.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 
 type EditKind = 'edit' | 'multi_edit';
 type PublicTool = EditKind | 'read' | 'write';
 
+const EXECUTOR_TIMEOUT_MS = 60_000;
 const EDIT_TOOLS: readonly EditKind[] = ['edit', 'multi_edit'];
 const TARGET = 'clawspace/data.txt';
 const C_M01 = 'Error: This operation did not modify "data.txt". Read the whole file with read before retrying; for local changes, use edit or multi_edit without replaceAll.';
@@ -64,7 +64,7 @@ describe('Phase 2281 Step D: edit content knowledge survives recovery without wi
     workspaceDir = path.join(tempDir, 'clawspace');
     targetPath = path.join(workspaceDir, 'data.txt');
     await fs.mkdir(workspaceDir, { recursive: true });
-    nfs = createNoFsyncFileSystem(tempDir);
+    nfs = new NodeFileSystem({ baseDir: tempDir });
   });
 
   afterEach(async () => {
@@ -85,7 +85,9 @@ describe('Phase 2281 Step D: edit content knowledge survives recovery without wi
           : value;
       },
     }) as FileSystem;
-    const audit = makeAudit();
+    const auditDir = path.join(tempDir, 'audit');
+    const auditFs = new NodeFileSystem({ baseDir: auditDir });
+    const audit = createAuditWriter(auditFs, 'audit.tsv');
     const ctx = new ExecContextImpl({
       access: makeTestAgentAccess(),
       clawId: 'test-claw',
@@ -95,17 +97,17 @@ describe('Phase 2281 Step D: edit content knowledge survives recovery without wi
       profile: 'full',
       fs: instrumented,
       permissionChecker: createClawPermissionChecker({
-        audit: makeMockAudit(),
+        audit,
         clawDir: tempDir,
         strict: true,
         fs: instrumented,
       }),
-      auditWriter: audit.audit,
+      auditWriter: audit,
       persistReadFileState: true,
     });
     const registry = createToolRegistry();
     for (const tool of [readTool, writeTool, editTool, multiEditTool]) registry.register(tool);
-    return { ctx, executor: createToolExecutor(registry, 60_000), control };
+    return { ctx, executor: createToolExecutor(registry, EXECUTOR_TIMEOUT_MS), control };
   }
 
   async function execute(
@@ -123,6 +125,7 @@ describe('Phase 2281 Step D: edit content knowledge survives recovery without wi
     return restarted;
   }
 
+  // @verifies FileTool-EDIT-KNOWLEDGE-INHERIT
   it.each(EDIT_TOOLS)('D01: full read -> %s -> persist/load preserves inherited full knowledge and permits write', async (tool) => {
     const original = 'local-old\nremote\n';
     const committed = 'local-new\nremote\n';
@@ -155,6 +158,7 @@ describe('Phase 2281 Step D: edit content knowledge survives recovery without wi
     expect(await fs.readFile(targetPath, 'utf8')).toBe('RECOVERED FULL KNOWLEDGE\n');
   });
 
+  // @verifies FileTool-EDIT-KNOWLEDGE-INHERIT
   it.each(EDIT_TOOLS.flatMap((tool) => [
     [tool, 'missing'] as const,
     [tool, 'partial'] as const,
@@ -192,6 +196,7 @@ describe('Phase 2281 Step D: edit content knowledge survives recovery without wi
     expect(await fs.readFile(targetPath, 'utf8')).toBe(committed);
   });
 
+  // @verifies FileTool-EDIT-KNOWLEDGE-INHERIT
   it.each(EDIT_TOOLS)('D03 + D05/C13: %s does not expose or inherit an out-of-preview external difference; full reread recovers write', async (tool) => {
     const externallyChanged = REMOTE_ORIGINAL.replace('remote-original', REMOTE_MARKER);
     const committed = externallyChanged.replace('local-old', 'local-new');
