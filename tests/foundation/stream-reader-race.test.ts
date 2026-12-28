@@ -1,247 +1,284 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { createStreamReader } from '../../src/foundation/stream/reader.js';
-import { makeAudit } from '../helpers/audit.js';
-import type { FileSystem, StatInfo } from '../../src/foundation/fs/types.js';
-import type { WatchEvent } from '../../src/foundation/file-watcher/index.js';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import {
+  appendFileSync as nativeAppend,
+  writeFileSync as nativeWrite,
+  unlinkSync as nativeUnlink,
+} from 'node:fs';
+import { join as nativeJoin } from 'node:path';
+
+import {
+  createStreamReader,
+  STREAM_FILE,
+  type StreamReader,
+  type StreamEvent,
+} from '../../src/foundation/stream/index.js';
+import { NodeFileSystem, type FileSystem } from '../../src/foundation/fs/index.js';
+import { createAuditWriter, type ConfirmedAuditLog } from '../../src/foundation/audit/index.js';
+import { createAuditReader } from '../../src/foundation/audit/reader.js';
 import { STREAM_AUDIT_EVENTS } from '../../src/foundation/stream/audit-events.js';
+import type { WatchEvent, WatcherFactory } from '../../src/foundation/file-watcher/index.js';
+import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 
-import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
-/**
- * Promise.race anti-hang deadline (2s): assertion 永不应到此 / hang detector.
- * Derivation: >>> typical reader stop budget (≤ 100ms) / ×20 safety / test runner < 5s 内退出.
- */
+type AuditTuple = [string, ...string[]];
 
-// Capture watcher callback for manual trigger
-let capturedCallback: ((ev: WatchEvent) => void) | null = null;
+function createControlledWatcher() {
+  let callback: ((ev: WatchEvent) => void) | null = null;
+  let closeCalls = 0;
 
-function createMockWatcher(createWatcher: ReturnType<typeof vi.fn>) {
-  createWatcher.mockImplementation((_path: string, callback: (ev: WatchEvent) => void) => {
-    capturedCallback = callback;
+  const factory: WatcherFactory = (watchedPath, cb) => {
+    callback = cb;
     return {
-      close: vi.fn().mockResolvedValue(undefined),
+      close: async () => {
+        closeCalls++;
+      },
       isActive: () => true,
-      getPath: () => _path,
+      getPath: () => watchedPath,
     };
-  });
-}
+  };
 
-function createMockFs(opts: {
-  sizes: number[];
-  readBytes?: Buffer;
-  readBytesSequence?: Buffer[];
-}): FileSystem {
-  let statCallIdx = 0;
-  let readCallIdx = 0;
-  const readBytesSpy = vi.fn(() => {
-    if (opts.readBytesSequence) {
-      const index = Math.min(readCallIdx, opts.readBytesSequence.length - 1);
-      readCallIdx++;
-      return opts.readBytesSequence[index];
-    }
-    return opts.readBytes ?? Buffer.from('badjson\n', 'utf-8');
-  });
-
-  const fs = {
-    existsSync: vi.fn(() => true),
-    statSync: vi.fn((): StatInfo => {
-      const size = opts.sizes[Math.min(statCallIdx, opts.sizes.length - 1)];
-      statCallIdx++;
-      return {
-        size,
-        mtime: new Date(),
-        ctime: new Date(),
-        isDirectory: false,
-        isFile: true,
-        mode: 0o100644,
-      };
-    }),
-    readBytesSync: readBytesSpy,
-    resolve: vi.fn((p: string) => p),
-    // stubs for unused FileSystem methods
-    read: vi.fn(),
-    writeAtomic: vi.fn(),
-    append: vi.fn(),
-    delete: vi.fn(),
-    move: vi.fn(),
-    ensureDir: vi.fn(),
-    removeDir: vi.fn(),
-    list: vi.fn(),
-    exists: vi.fn(),
-    isDirectory: vi.fn(),
-    stat: vi.fn(),
-    writeAtomicSync: vi.fn(),
-    writeExclusiveSync: vi.fn(),
-    readSync: vi.fn(),
-    appendSync: vi.fn(),
-    moveSync: vi.fn(),
-    ensureDirSync: vi.fn(),
-    listSync: vi.fn(),
-    deleteSync: vi.fn(),
-  } as unknown as FileSystem;
-
-  return fs;
+  return {
+    factory,
+    get closeCalls() {
+      return closeCalls;
+    },
+    async notify(ev: WatchEvent): Promise<void> {
+      if (!callback) throw new Error('watcher callback not registered');
+      await callback(ev);
+    },
+  };
 }
 
 describe('StreamReader readIncrement async race (phase 876 new.P1.4)', () => {
-  let createWatcher: ReturnType<typeof vi.fn>;
+  let dataDir: string;
+  let auditDir: string;
+  let baseFs: NodeFileSystem;
+  let auditFs: NodeFileSystem;
+  let audit: ConfirmedAuditLog;
+  let reader: StreamReader | null = null;
 
-  beforeEach(() => {
-    capturedCallback = null;
-    createWatcher = vi.fn();
-    createMockWatcher(createWatcher);
-    vi.clearAllMocks();
+  beforeEach(async () => {
+    dataDir = await createTrackedTempDir('stream-race-data-');
+    auditDir = await createTrackedTempDir('stream-race-audit-');
+    baseFs = new NodeFileSystem({ baseDir: dataDir });
+    auditFs = new NodeFileSystem({ baseDir: auditDir });
+    audit = createAuditWriter(auditFs, 'audit.tsv', null);
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
+  afterEach(async () => {
+    try {
+      if (reader) {
+        await reader.stop();
+        reader = null;
+      }
+    } finally {
+      try {
+        const outcome = await audit.disposeWithOutcome();
+        expect(outcome.observations.every(o => o.kind === 'completed')).toBe(true);
+      } finally {
+        await cleanupTempDir(dataDir);
+        await cleanupTempDir(auditDir);
+      }
+    }
   });
 
-  it('in-flight guard skips concurrent invocations + pendingNotify triggers drain', async () => {
-    // Strategy: simulate two near-simultaneous change events where the first
-    // enters parse-fail path (await checkEscalation yields) and the second
-    // arrives while readingInFlight is true.
-    //
-    // Without guard: both invocations run concurrently → double read of same
-    // range or boundary corruption.
-    // With guard: second invocation is skipped (pendingNotify=true) and the
-    // drain loop picks it up after the first finishes.
+  async function readAudit(): Promise<AuditTuple[]> {
+    const auditReader = createAuditReader(auditFs, 'audit.tsv');
+    try {
+      const rows: AuditTuple[] = [];
+      for await (const rec of auditReader.read()) {
+        rows.push([rec.type, ...rec.cols]);
+      }
+      return rows;
+    } finally {
+      auditReader.close();
+    }
+  }
 
-    const fs = createMockFs({
-      // start() calls statSync once → size 0
-      // readIncrement iter 1 → size 8
-      // readIncrement iter 2 (drain) → size 16
-      sizes: [0, 8, 16],
-      readBytes: Buffer.from('badjson\n', 'utf-8'),
+  function streamAbsPath(): string {
+    return nativeJoin(dataDir, STREAM_FILE);
+  }
+
+  function createReadTracker() {
+    let activeReads = 0;
+    let maxActiveReads = 0;
+    let readCalls = 0;
+
+    const fs: FileSystem = Object.assign(Object.create(baseFs) as NodeFileSystem, {
+      readBytesSync: (rel: string, start: number, end: number): Uint8Array => {
+        activeReads++;
+        maxActiveReads = Math.max(maxActiveReads, activeReads);
+        readCalls++;
+        try {
+          return baseFs.readBytesSync(rel, start, end);
+        } finally {
+          activeReads--;
+        }
+      },
     });
 
-    const { audit } = makeAudit();
-    const reader = createStreamReader(fs, 'stream.jsonl', vi.fn(), audit, { createWatcher });
+    return {
+      fs,
+      get maxActiveReads() {
+        return maxActiveReads;
+      },
+      get readCalls() {
+        return readCalls;
+      },
+    };
+  }
 
-    // start() sets offset = file size = 0
-    reader.start();
+  function appendJsonLines(events: StreamEvent[]): void {
+    nativeAppend(
+      streamAbsPath(),
+      events.map(e => JSON.stringify(e)).join('\n') + '\n',
+      'utf-8',
+    );
+  }
 
-    expect(fs.statSync).toHaveBeenCalledTimes(1);
+  it('有效事件处理中并发通知合并与读取串行，按序精确各交付一次', async () => {
+    // @verifies Stream-DRAIN-SERIAL
+    // @verifies Stream-SUBSCRIPTION-DELIVERY
+    baseFs.writeAtomicSync(STREAM_FILE, '');
+    const tracker = createReadTracker();
+    const ctl = createControlledWatcher();
+    const delivered: StreamEvent[] = [];
+    const nestedPromises: Promise<void>[] = [];
 
-    // Simulate two concurrent change callbacks
-    const p1 = capturedCallback!({ type: 'change', path: 'stream.jsonl' });
-    const p2 = capturedCallback!({ type: 'change', path: 'stream.jsonl' });
+    const evt1: StreamEvent = { ts: 1, type: 'first' };
+    const evt2: StreamEvent = { ts: 2, type: 'second' };
+    const evt3: StreamEvent = { ts: 3, type: 'third' };
 
-    await Promise.all([p1, p2]);
+    const r = createStreamReader(tracker.fs, STREAM_FILE, (ev) => {
+      delivered.push(ev);
+      if (ev.ts === evt1.ts && nestedPromises.length === 0) {
+        appendJsonLines([evt2, evt3]);
+        for (let i = 0; i < 3; i++) {
+          nestedPromises.push(ctl.notify({ type: 'change', path: STREAM_FILE }));
+        }
+      }
+    }, audit, { createWatcher: ctl.factory });
+    reader = r;
+    r.start();
 
-    // With in-flight guard:
-    // - 1st invocation: reads 8 bytes (offset 0→8), parse fail, await checkEscalation yields
-    // - 2nd invocation: readingInFlight=true → pendingNotify=true → return (NO readBytesSync)
-    // - 1st resumes: drain loop sees pendingNotify → 2nd iteration reads another 8 bytes (offset 8→16)
-    // Total readBytesSync calls = 2
-    expect(fs.readBytesSync).toHaveBeenCalledTimes(2);
+    appendJsonLines([evt1]);
+    const firstPromise = ctl.notify({ type: 'change', path: STREAM_FILE });
+    await Promise.all([firstPromise, ...nestedPromises]);
 
-    // Verify read order: first [0,8), then [8,16)
-    expect(fs.readBytesSync).toHaveBeenNthCalledWith(1, 'stream.jsonl', 0, 8);
-    expect(fs.readBytesSync).toHaveBeenNthCalledWith(2, 'stream.jsonl', 8, 16);
+    expect(nestedPromises).toHaveLength(3);
+    expect(tracker.maxActiveReads).toBe(1);
+    expect(delivered).toEqual([evt1, evt2, evt3]);
+    expect((await readAudit()).filter(e => e[0] === STREAM_AUDIT_EVENTS.READER_PARSE_FAILED)).toHaveLength(0);
+  });
+
+  it('解析失败 await 挂起点期间并发通知合并，合并后一次 drain 读完追加事件', async () => {
+    // @verifies Stream-DRAIN-SERIAL
+    // @verifies Stream-SUBSCRIPTION-DELIVERY
+    baseFs.writeAtomicSync(STREAM_FILE, '');
+    const tracker = createReadTracker();
+    const ctl = createControlledWatcher();
+    const delivered: StreamEvent[] = [];
+    const r = createStreamReader(tracker.fs, STREAM_FILE, e => delivered.push(e), audit, {
+      createWatcher: ctl.factory,
+    });
+    reader = r;
+    r.start();
+
+    nativeAppend(streamAbsPath(), '{bad\n', 'utf-8');
+    const p1 = ctl.notify({ type: 'change', path: STREAM_FILE });
+
+    const evtA: StreamEvent = { ts: 10, type: 'valid_a' };
+    const evtB: StreamEvent = { ts: 11, type: 'valid_b' };
+    appendJsonLines([evtA, evtB]);
+    const p2 = ctl.notify({ type: 'change', path: STREAM_FILE });
+    const p3 = ctl.notify({ type: 'change', path: STREAM_FILE });
+
+    await Promise.all([p1, p2, p3]);
+
+    expect(tracker.maxActiveReads).toBe(1);
+    expect(tracker.readCalls).toBe(2);
+    expect(delivered).toEqual([evtA, evtB]);
+    expect((await readAudit()).filter(e => e[0] === STREAM_AUDIT_EVENTS.READER_PARSE_FAILED)).toHaveLength(1);
   });
 
   it('drain loop terminates when no pendingNotify', async () => {
-    // Single change event → one iteration only
-    const fs = createMockFs({
-      sizes: [0, 8],
-      readBytes: Buffer.from(JSON.stringify({ ts: 1, type: 'ok' }) + '\n', 'utf-8'),
+    // @verifies Stream-DRAIN-SERIAL
+    baseFs.writeAtomicSync(STREAM_FILE, '');
+    const tracker = createReadTracker();
+    const ctl = createControlledWatcher();
+    const delivered: StreamEvent[] = [];
+    const r = createStreamReader(tracker.fs, STREAM_FILE, e => delivered.push(e), audit, {
+      createWatcher: ctl.factory,
     });
+    reader = r;
+    r.start();
 
-    const { audit } = makeAudit();
-    const events: unknown[] = [];
-    const reader = createStreamReader(fs, 'stream.jsonl', (ev) => events.push(ev), audit, { createWatcher });
+    const ev: StreamEvent = { ts: 1, type: 'ok' };
+    appendJsonLines([ev]);
+    await ctl.notify({ type: 'change', path: STREAM_FILE });
 
-    reader.start();
-
-    await capturedCallback!({ type: 'change', path: 'stream.jsonl' });
-
-    // Single valid event → one read, one onEvent, no drain loop 2nd iteration
-    expect(fs.readBytesSync).toHaveBeenCalledTimes(1);
-    expect(events).toHaveLength(1);
+    expect(tracker.readCalls).toBe(1);
+    expect(tracker.maxActiveReads).toBe(1);
+    expect(delivered).toEqual([ev]);
   });
 
-  it('drain loop terminates on !active (stop during read)', async () => {
-    // Use parse-fail path so readIncrement yields at checkEscalation.
-    // Trigger stop() while in-flight to verify drain loop exits cleanly.
-
-    const fs = createMockFs({
-      sizes: [0, 8],
-      readBytes: Buffer.from('badjson\n', 'utf-8'),
+  it('drain loop terminates on !active (stop during read) without reading appended events', async () => {
+    // @verifies Stream-DRAIN-SERIAL
+    baseFs.writeAtomicSync(STREAM_FILE, '');
+    const tracker = createReadTracker();
+    const ctl = createControlledWatcher();
+    const delivered: StreamEvent[] = [];
+    const r = createStreamReader(tracker.fs, STREAM_FILE, e => delivered.push(e), audit, {
+      createWatcher: ctl.factory,
     });
+    reader = r;
+    r.start();
 
-    const { audit } = makeAudit();
-    const reader = createStreamReader(fs, 'stream.jsonl', vi.fn(), audit, { createWatcher });
+    nativeAppend(streamAbsPath(), '{bad\n', 'utf-8');
+    const p1 = ctl.notify({ type: 'change', path: STREAM_FILE });
+    const stopPromise = r.stop();
 
-    reader.start();
+    appendJsonLines([{ ts: 2, type: 'after_stop' }]);
+    const p2 = ctl.notify({ type: 'change', path: STREAM_FILE });
 
-    // Fire change event but DO NOT await it yet
-    const readPromise = capturedCallback!({ type: 'change', path: 'stream.jsonl' });
+    await Promise.all([p1, p2, stopPromise]);
 
-    // Immediately stop while readIncrement is likely in-flight
-    // (the sync part is done, it may be awaiting checkEscalation)
-    const stopPromise = reader.stop();
-
-    // Both should resolve without hanging
-    await expect(Promise.race([
-      Promise.all([readPromise, stopPromise]),
-      new Promise((_resolve, reject) => setTimeout(() => reject(new Error('hang')), WAIT_FOR_DEFAULT_BUDGET_MS)),
-    ])).resolves.toBeDefined();
+    expect(r.isActive()).toBe(false);
+    expect(delivered).toEqual([]);
+    expect(tracker.readCalls).toBe(1);
+    expect(ctl.closeCalls).toBe(1);
   });
-
-
-
-
-
-
 
   it('unlink resets decoder bytes before reading replacement file', async () => {
+    // @verifies Stream-UTF8-RESET
+    baseFs.writeAtomicSync(STREAM_FILE, '');
+    const ctl = createControlledWatcher();
+    const delivered: StreamEvent[] = [];
+    const r = createStreamReader(baseFs, STREAM_FILE, e => delivered.push(e), audit, {
+      createWatcher: ctl.factory,
+    });
+    reader = r;
+    r.start();
+
     const partialOldFile = Buffer.concat([
       Buffer.from('{"ts":1,"type":"old","text":"', 'utf-8'),
       Buffer.from([0xe4]),
     ]);
-    const replacementEvent = { ts: 2, type: 'replacement', text: '新文件' };
-    const replacementFile = Buffer.from(
-      `${JSON.stringify(replacementEvent)}\n`,
-      'utf-8',
-    );
+    nativeAppend(streamAbsPath(), partialOldFile);
+    await ctl.notify({ type: 'change', path: STREAM_FILE });
+    expect(delivered).toEqual([]);
 
-    const fs = createMockFs({
-      sizes: [0, partialOldFile.length, replacementFile.length],
-      readBytesSequence: [partialOldFile, replacementFile],
-    });
-    const auditRec = makeAudit();
-    const events: unknown[] = [];
-    const reader = createStreamReader(
-      fs,
-      'stream.jsonl',
-      event => events.push(event),
-      auditRec.audit,
-      { createWatcher },
-    );
+    nativeUnlink(streamAbsPath());
+    await ctl.notify({ type: 'unlink', path: STREAM_FILE });
 
-    try {
-      reader.start();
+    const replacementEvent: StreamEvent = { ts: 2, type: 'replacement', text: '新文件' };
+    nativeWrite(streamAbsPath(), JSON.stringify(replacementEvent) + '\n', 'utf-8');
+    await ctl.notify({ type: 'add', path: STREAM_FILE });
 
-      await capturedCallback!({ type: 'change', path: 'stream.jsonl' });
-      expect(events).toHaveLength(0);
-
-      await capturedCallback!({ type: 'unlink', path: 'stream.jsonl' });
-      await capturedCallback!({ type: 'add', path: 'stream.jsonl' });
-
-      expect(events).toEqual([replacementEvent]);
-      expect(
-        auditRec.events.filter(
-          ([type]) => type === STREAM_AUDIT_EVENTS.READER_PARSE_FAILED,
-        ),
-      ).toHaveLength(0);
-      expect(fs.readBytesSync).toHaveBeenNthCalledWith(
-        2,
-        'stream.jsonl',
-        0,
-        replacementFile.length,
-      );
-    } finally {
-      await reader.stop();
-    }
+    expect(delivered).toEqual([replacementEvent]);
+    const rows = await readAudit();
+    expect(rows.filter(e => e[0] === STREAM_AUDIT_EVENTS.READER_UNLINKED)).toEqual([
+      [STREAM_AUDIT_EVENTS.READER_UNLINKED, 'path=stream.jsonl'],
+    ]);
+    expect(rows.filter(e => e[0] === STREAM_AUDIT_EVENTS.READER_PARSE_FAILED)).toHaveLength(0);
   });
 });
