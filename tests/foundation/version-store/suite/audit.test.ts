@@ -161,7 +161,7 @@ describe('VS-AUDIT: stable event schema and real business wiring', () => {
     ]);
   });
 
-  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
+  // @verifies VersionStore-AUDIT-FAILURE
   it('D: diagnostics remain readable, independent, and dual failure keeps applied commits', async () => {
     const f = await layout('version-suite-audit-diagnostics-');
     const { audit } = f.createAudit();
@@ -237,7 +237,7 @@ describe('VS-AUDIT: stable event schema and real business wiring', () => {
     expect(injected.hits()).toBe(3);
   });
 
-  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
+  // @verifies VersionStore-AUDIT-FAILURE
   it('L: business, audit and diagnostic-media failures are all retained in order', async () => {
     const f = await layout('version-suite-audit-aggregate-');
     const business = new VersionStoreError('engine_failure', 'original business failure', {

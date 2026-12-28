@@ -75,6 +75,10 @@ function inspect(layout: RealLayout) {
 }
 
 describe('VersionStore real L1 physical integration closure', () => {
+  // @verifies VersionStore-FIXED-READ-AND-EXPORT
+  // @verifies VersionStore-EXPORT-SUBTREE
+  // @verifies VersionStore-PUBLICATION-HISTORY
+  // @verifies VersionStore-OPERATION-OBSERVATION
   // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
   it('closes the complete lifecycle with fixed bytes, operation facts and real audit events', async () => {
     const layout = await makeLayout('vs-real-lifecycle-');
@@ -134,7 +138,7 @@ describe('VersionStore real L1 physical integration closure', () => {
     ]));
   });
 
-  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
+  // @verifies VersionStore-OPEN-LIBRARY
   it('coordinates two real create-if-absent callers into one initialized library', async () => {
     const layout = await makeLayout('vs-real-init-');
     const [first, second] = await Promise.all([
@@ -153,7 +157,8 @@ describe('VersionStore real L1 physical integration closure', () => {
     expect(await second.readPublished()).toBe(await first.readPublished());
   });
 
-  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
+  // @verifies VersionStore-ROOT-PUBLICATION-CAS
+  // @verifies VersionStore-CANDIDATE-RETENTION
   it('enforces real concurrent publish CAS and retains the conflict candidate through maintain', async () => {
     const layout = await makeLayout('vs-real-cas-');
     const first = await open(layout, 'create-if-absent');
@@ -197,7 +202,7 @@ describe('VersionStore real L1 physical integration closure', () => {
     expect(await first.readPublished()).toBe(winner.version);
   });
 
-  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
+  // @verifies VersionStore-OPERATION-RECOVERY
   it('replays the exact applied version after a real post-CAS receipt failure', async () => {
     const layout = await makeLayout('vs-real-recovery-');
     const setup = await open(layout, 'create-if-absent');
@@ -254,7 +259,7 @@ describe('VersionStore real L1 physical integration closure', () => {
     });
   });
 
-  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
+  // @verifies VersionStore-LIBRARY-LIFECYCLE
   it('deletes the real library, its L1 store and all ordinary workspaces', async () => {
     const layout = await makeLayout('vs-real-delete-');
     const store = await open(layout, 'create-if-absent');

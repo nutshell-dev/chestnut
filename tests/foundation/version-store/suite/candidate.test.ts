@@ -15,7 +15,7 @@ describe('VS-CANDIDATE', () => {
     await fixture.cleanup();
   });
 
-  // @verifies VersionStore-WORKSPACE-AND-CANDIDATE
+  // @verifies VersionStore-SAVE-CANDIDATE
   it('keeps confirmed candidate bytes immutable after later edits and reopen', async () => {
     const beginInput = { operationId: 'candidate-begin', base: fixture.published };
     const workspace = await fixture.store.begin(beginInput);
@@ -45,7 +45,7 @@ describe('VS-CANDIDATE', () => {
     });
   });
 
-  // @verifies VersionStore-WORKSPACE-AND-CANDIDATE
+  // @verifies VersionStore-SAVE-CANDIDATE
   it('renders a two-party capture barrier and lets only one save advance the workspace', async () => {
     const workspace = await fixture.store.begin({ operationId: 'race-begin', base: fixture.published });
     fsSync.writeFileSync(path.join(workspace.path, 'race.txt'), 'shared captured bytes\n');

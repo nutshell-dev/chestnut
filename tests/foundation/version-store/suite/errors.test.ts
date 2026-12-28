@@ -1,5 +1,7 @@
+import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  createVersionStore,
   VersionStoreError,
   type PublishInput,
   type VersionStoreErrorKind,
@@ -18,7 +20,7 @@ async function withRepository(run: (fixture: RepositoryFixture) => Promise<void>
 }
 
 describe('VS-ERRORS: stable public failures', () => {
-  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
+  // @verifies VersionStore-FAILURE-PROTOCOL
   it('L: every public kind retains the supplied cause and complete structured context', () => {
     const kinds = [
       'invalid_input', 'repository_absent', 'repository_incompatible', 'init_failed',
@@ -41,7 +43,7 @@ describe('VS-ERRORS: stable public failures', () => {
     expect(applied).toMatchObject({ outcome: 'applied', appliedId: 'v' });
   });
 
-  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
+  // @verifies VersionStore-FAILURE-PROTOCOL
   it('G: argument validation is stable and does not classify from backend text', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;
@@ -68,7 +70,7 @@ describe('VS-ERRORS: stable public failures', () => {
     });
   });
 
-  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
+  // @verifies VersionStore-FAILURE-PROTOCOL
   it('D: an L1 publish boundary retains its original cause, id and unknown commit', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;
@@ -91,7 +93,7 @@ describe('VS-ERRORS: stable public failures', () => {
     });
   });
 
-  // @verifies VersionStore-AUDIT-AND-REAL-ENGINE
+  // @verifies VersionStore-AUDIT-FAILURE
   it('D: a post-save audit failure reports applied(version), not a false rollback', async () => {
     await withRepository(async fixture => {
       const auditError = new Error('saved event medium unavailable');
@@ -114,6 +116,46 @@ describe('VS-ERRORS: stable public failures', () => {
           stage: 'audit', operationId: 'errors-applied-save', commit: { kind: 'applied', version: fact.version },
         },
       });
+    });
+  });
+
+  // @verifies VersionStore-FAILURE-PROTOCOL
+  it('G: public operations surface typed failures without leaking backend storage details', async () => {
+    await withRepository(async fixture => {
+      const expectPublicFailure = async (
+        operation: () => Promise<unknown>,
+        kind: VersionStoreErrorKind,
+      ): Promise<void> => {
+        const error = await operation().catch((caught: unknown) => caught);
+        expect(error).toBeInstanceOf(VersionStoreError);
+        if (!(error instanceof VersionStoreError)) throw new Error('VersionStoreError required');
+        expect(error).toMatchObject({ kind, context: { commit: { kind: 'not_applied' } } });
+        expect(error.message).not.toMatch(/\bgit\b|refs\/|\.git\b/i);
+        expect(error.context.evidence.join('\n')).not.toMatch(/\bgit\b|refs\/|\.git\b/i);
+      };
+
+      await expectPublicFailure(() => createVersionStore({
+        ownerRoot: fixture.root,
+        libraryId: 'absent-lib',
+        fsFactory: fixture.fsFactory,
+        audit: fixture.audit,
+        openMode: 'existing',
+      }), 'repository_absent');
+      await expectPublicFailure(
+        () => fixture.store.readFiles('ver-nonexistent-000', ['skills/a/SKILL.md']),
+        'unknown_version',
+      );
+      await expectPublicFailure(() => fixture.store.save({
+        workspaceId: 'ws-nonexistent', operationId: 'err-unknown-ws', message: 'm',
+      }), 'unknown_workspace');
+      await expectPublicFailure(
+        () => fixture.store.exportVersion(
+          fixture.published,
+          'skills/does-not-exist',
+          path.join(fixture.root, 'err-export-out'),
+        ),
+        'unknown_version',
+      );
     });
   });
 });

@@ -27,7 +27,7 @@ describe('OPEN: explicit intent, revalidation and recoverable failure', () => {
     await layout.cleanup();
   });
 
-  // @verifies VersionStore-INSPECT-AND-OPEN
+  // @verifies VersionStore-OPEN-LIBRARY
   it('existing + absent fails with repository_absent and creates nothing', async () => {
     fsSync.rmSync(layout.repositoryDir, { recursive: true });
     const libraryParent = path.join(layout.root, 'version-store');
@@ -38,7 +38,7 @@ describe('OPEN: explicit intent, revalidation and recoverable failure', () => {
     expect(treeFact(libraryParent)).toBe(before);
   });
 
-  // @verifies VersionStore-INSPECT-AND-OPEN
+  // @verifies VersionStore-OPEN-LIBRARY
   it('create-if-absent creates an independent library usable through the public protocol', async () => {
     const { store } = await openRepository(layout, { openMode: 'create-if-absent' });
     const published = await publishFiles(store, 'open', { 'skills/a/SKILL.md': 'created through open\n' });
@@ -50,7 +50,7 @@ describe('OPEN: explicit intent, revalidation and recoverable failure', () => {
     expect(fsSync.statSync(layout.storeDir).isDirectory()).toBe(true);
   });
 
-  // @verifies VersionStore-INSPECT-AND-OPEN
+  // @verifies VersionStore-OPEN-LIBRARY
   it('foreign content installed after absent observation is revalidated, never adopted', async () => {
     const barrier = createBarrier();
     const fs = new Proxy(layout.fs, {
@@ -82,7 +82,7 @@ describe('OPEN: explicit intent, revalidation and recoverable failure', () => {
     expect(fsSync.existsSync(path.join(layout.repositoryDir, INIT_LOCK))).toBe(false);
   });
 
-  // @verifies VersionStore-INSPECT-AND-OPEN
+  // @verifies VersionStore-OPEN-LIBRARY
   it('initialization and lock-release failures retain both causes and the original identity resumes', async () => {
     const releaseError = Object.assign(new Error('release failed'), { code: 'EIO' });
     let failRelease = true;
@@ -125,7 +125,7 @@ describe('OPEN: explicit intent, revalidation and recoverable failure', () => {
     });
   });
 
-  // @verifies VersionStore-INSPECT-AND-OPEN
+  // @verifies VersionStore-OPEN-LIBRARY
   it('ready reopen is read-only and concurrent creators converge on one repository', async () => {
     const first = await openRepository(layout, { openMode: 'create-if-absent' });
     const identity = descriptor(layout.repositoryDir).repositoryId;

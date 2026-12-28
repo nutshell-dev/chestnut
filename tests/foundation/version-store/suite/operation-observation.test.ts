@@ -14,7 +14,7 @@ async function withRepository(run: (fixture: RepositoryFixture) => Promise<void>
 }
 
 describe('OPERATION-OBSERVATION', () => {
-  // @verifies VersionStore-OPERATION-RECOVERY
+  // @verifies VersionStore-OPERATION-OBSERVATION
   it('exposes only original begin/save/publish facts, including verbatim metadata', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;
@@ -42,7 +42,7 @@ describe('OPERATION-OBSERVATION', () => {
     });
   });
 
-  // @verifies VersionStore-OPERATION-RECOVERY
+  // @verifies VersionStore-OPERATION-OBSERVATION
   it('read-only reconciliation retains the original save version after the workspace advances', async () => {
     await withRepository(async fixture => {
       const workspace = await fixture.store.begin({ operationId: 'observe-original-begin', base: fixture.published });
@@ -64,7 +64,7 @@ describe('OPERATION-OBSERVATION', () => {
     });
   });
 
-  // @verifies VersionStore-OPERATION-RECOVERY
+  // @verifies VersionStore-OPERATION-OBSERVATION
   it('returns unknown only for a proven absent slot and never disguises a query fault', async () => {
     await withRepository(async fixture => {
       const operationId = 'observe-query-boundary';
