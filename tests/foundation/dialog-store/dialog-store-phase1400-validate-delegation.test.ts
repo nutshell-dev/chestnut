@@ -16,50 +16,67 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { DialogStore } from '../../../src/foundation/dialog-store/store.js';
 import { parseSessionData } from '../../../src/foundation/dialog-store/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
-import { makeAudit } from '../../helpers/audit.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createAuditWriter } from '../../../src/foundation/audit/index.js';
+import { createAuditReader } from '../../../src/foundation/audit/reader.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { DIALOG_AUDIT_EVENTS } from '../../../src/foundation/dialog-store/audit-events.js';
 import type { SessionData } from '../../../src/foundation/dialog-store/types.js';
-import * as fs from 'fs/promises';
-import * as path from 'path';
 
 const filename = 'current.json';
 
-type AuditEventTuple = [string, ...(string | number)[]];
+type AuditEventTuple = [string, ...string[]];
+
+async function readAuditTuples(fsImpl: FileSystem): Promise<AuditEventTuple[]> {
+  const reader = createAuditReader(fsImpl, 'audit.tsv');
+  try {
+    const events: AuditEventTuple[] = [];
+    for await (const rec of reader.read()) events.push([rec.type, ...rec.cols]);
+    return events;
+  } finally {
+    reader.close();
+  }
+}
 
 async function loadViaStore(
-  tempDir: string,
+  fsImpl: FileSystem,
+  auditSink: ReturnType<typeof createAuditWriter>,
   raw: unknown,
   clawId: string | undefined,
-): Promise<{ session: SessionData; auditWrites: AuditEventTuple[] }> {
-  const nodeFs = new NodeFileSystem({ baseDir: tempDir });
-  const audit = makeAudit();
-  await fs.writeFile(path.join(tempDir, filename), JSON.stringify(raw), 'utf-8');
-  const store = new DialogStore(nodeFs, '', audit.audit, filename, clawId);
-  const { session } = await store.load();
-  return { session, auditWrites: audit.events };
+) {
+  await fsImpl.writeAtomic(filename, JSON.stringify(raw));
+  const store = new DialogStore(fsImpl, '', auditSink, filename, clawId);
+  const result = await store.load();
+  if (result.source === 'io_error') throw new Error(result.error);
+  return { session: result.session, auditWrites: await readAuditTuples(fsImpl) };
 }
 
 function eventName(e: AuditEventTuple): string {
   return e[0];
 }
-function eventPayload(e: AuditEventTuple): (string | number)[] {
-  return e.slice(1) as (string | number)[];
+function eventPayload(e: AuditEventTuple): string[] {
+  return e.slice(1);
 }
 
 describe('phase 1400 — validateSession delegates to the shared normalization (M-02 DRY fix)', () => {
   let tempDir: string;
+  let io: FileSystem;
+  let audit: ReturnType<typeof createAuditWriter>;
 
   beforeEach(async () => {
     tempDir = await createTempDir();
+    io = createNoFsyncFileSystem(tempDir);
+    audit = createAuditWriter(io, 'audit.tsv', null);
   });
 
   afterEach(async () => {
+    expect(audit.disposeWithOutcome().observations.every(o => o.kind === 'completed')).toBe(true);
     await cleanupTempDir(tempDir);
   });
 
   it('(i) 完整 valid input — load 与 parseSessionData 直接调用结果同 shape', async () => {
+    // @verifies DialogStore-VERSION-MIGRATION
     const raw: SessionData = {
       version: 2,
       clawId: 'c1',
@@ -69,8 +86,8 @@ describe('phase 1400 — validateSession delegates to the shared normalization (
       messages: [{ role: 'user', content: 'hi' }],
       toolsForLLM: [],
     };
-    const { session } = await loadViaStore(tempDir, raw, 'c1');
-    const directOutcome = parseSessionData(structuredClone(raw), filename, undefined, 'c1');
+    const { session } = await loadViaStore(io, audit, raw, 'c1');
+    const directOutcome = parseSessionData(structuredClone(raw), filename, audit, 'c1');
     if (directOutcome.kind !== 'ok') throw new Error('expected ok outcome');
     const direct = directOutcome.session;
     expect(session.version).toBe(2);
@@ -85,6 +102,7 @@ describe('phase 1400 — validateSession delegates to the shared normalization (
   });
 
   it('(ii) version invalid (=999, detect 拦截 → corrupted 路径) — load fallback cold start', async () => {
+    // @verifies DialogStore-VERSION-MIGRATION
     const raw = {
       version: 999,
       clawId: 'c1',
@@ -94,15 +112,16 @@ describe('phase 1400 — validateSession delegates to the shared normalization (
       messages: [],
       toolsForLLM: [],
     };
-    const { session, auditWrites } = await loadViaStore(tempDir, raw, 'c1');
+    const { session, auditWrites } = await loadViaStore(io, audit, raw, 'c1');
     expect(session.version).toBe(2);
     expect(session.messages).toEqual([]);
-    // parseSessionData 在归一前裁决 version>SESSION_CURRENT_VERSION → rejected
     expect(auditWrites.some((e) => eventName(e) === DIALOG_AUDIT_EVENTS.VERSION_UNKNOWN)).toBe(true);
+    const directOutcome = parseSessionData(structuredClone(raw), filename, audit, 'c1');
+    expect(directOutcome).toEqual({ kind: 'rejected', reason: 'future_version' });
   });
 
-  it('(ii-b) version invalid (=0 < 1) — parseSessionData 直接路径 fallback 2 + INVARIANT_FAILED', () => {
-    const audit = makeAudit();
+  it('(ii-b) version invalid (=0 < 1) — parseSessionData 直接路径 fallback 2 + INVARIANT_FAILED', async () => {
+    // @verifies DialogStore-VERSION-MIGRATION
     const raw = {
       version: 0,
       clawId: 'c1',
@@ -112,17 +131,21 @@ describe('phase 1400 — validateSession delegates to the shared normalization (
       messages: [],
       toolsForLLM: [],
     } as unknown as SessionData;
-    const outcome = parseSessionData(raw, filename, audit.audit, undefined);
+    const outcome = parseSessionData(raw, filename, audit, undefined);
     if (outcome.kind !== 'ok') throw new Error('expected ok outcome');
     expect(outcome.session.version).toBe(2);
-    const invariantEvents = audit.events.filter((e) => eventName(e) === DIALOG_AUDIT_EVENTS.INVARIANT_FAILED);
-    expect(invariantEvents.length).toBeGreaterThanOrEqual(1);
+    const events = await readAuditTuples(io);
+    const invariantEvents = events.filter((e) => eventName(e) === DIALOG_AUDIT_EVENTS.INVARIANT_FAILED);
+    expect(invariantEvents).toEqual([[
+      DIALOG_AUDIT_EVENTS.INVARIANT_FAILED, 'field=version', 'got=0', 'fallback=2',
+    ]]);
     expect(
-      invariantEvents.some((e) => eventPayload(e).some((p) => String(p).includes('field=version'))),
+      invariantEvents.some((e) => eventPayload(e).some((p) => p.includes('field=version'))),
     ).toBe(true);
   });
 
   it('(iii) messages 含 invalid entry → filter + INVARIANT_FAILED', async () => {
+    // @verifies DialogStore-VERSION-MIGRATION
     const raw = {
       version: 2,
       clawId: 'c1',
@@ -137,18 +160,19 @@ describe('phase 1400 — validateSession delegates to the shared normalization (
       ],
       toolsForLLM: [],
     };
-    const { session, auditWrites } = await loadViaStore(tempDir, raw, 'c1');
+    const { session, auditWrites } = await loadViaStore(io, audit, raw, 'c1');
     expect(session.messages.length).toBe(2);
     expect((session.messages[0] as { role: string }).role).toBe('user');
     expect((session.messages[1] as { role: string }).role).toBe('assistant');
     const invariantEvents = auditWrites.filter((e) => eventName(e) === DIALOG_AUDIT_EVENTS.INVARIANT_FAILED);
     expect(invariantEvents.length).toBeGreaterThanOrEqual(2);
     expect(
-      invariantEvents.some((e) => eventPayload(e).some((p) => String(p).includes('field=messages.entry'))),
+      invariantEvents.some((e) => eventPayload(e).some((p) => p.includes('field=messages.entry'))),
     ).toBe(true);
   });
 
   it('(iv) data.clawId undefined + this.clawId 给值 → fallback 走 this.clawId', async () => {
+    // @verifies DialogStore-VERSION-MIGRATION
     const raw = {
       version: 2,
       // clawId 故意省略
@@ -158,11 +182,12 @@ describe('phase 1400 — validateSession delegates to the shared normalization (
       messages: [],
       toolsForLLM: [],
     };
-    const { session } = await loadViaStore(tempDir, raw, 'ctor-claw');
+    const { session } = await loadViaStore(io, audit, raw, 'ctor-claw');
     expect(session.clawId).toBe('ctor-claw');
   });
 
   it('(v) data.clawId 给值 → 不被 fallback 覆盖（even if this.clawId 不同）', async () => {
+    // @verifies DialogStore-VERSION-MIGRATION
     const raw = {
       version: 2,
       clawId: 'data-claw',
@@ -172,11 +197,12 @@ describe('phase 1400 — validateSession delegates to the shared normalization (
       messages: [],
       toolsForLLM: [],
     };
-    const { session } = await loadViaStore(tempDir, raw, 'ctor-claw');
+    const { session } = await loadViaStore(io, audit, raw, 'ctor-claw');
     expect(session.clawId).toBe('data-claw');
   });
 
   it('(vi) 双 path 等价 — store.load() 输出与 parseSessionData(data, filename, audit, this.clawId) 直接输出对照同 shape', async () => {
+    // @verifies DialogStore-VERSION-MIGRATION
     const raw = {
       version: 2,
       clawId: 'c1',
@@ -190,15 +216,16 @@ describe('phase 1400 — validateSession delegates to the shared normalization (
       ],
       toolsForLLM: [],
     };
-    const { session } = await loadViaStore(tempDir, raw, 'c1');
-    const audit2 = makeAudit();
-    const directOutcome = parseSessionData(structuredClone(raw), filename, audit2.audit, 'c1');
+    const { session, auditWrites } = await loadViaStore(io, audit, raw, 'c1');
+    const directOutcome = parseSessionData(structuredClone(raw), filename, audit, 'c1');
     if (directOutcome.kind !== 'ok') throw new Error('expected ok outcome');
     const direct = directOutcome.session;
     expect(session.version).toEqual(direct.version);
     expect(session.clawId).toEqual(direct.clawId);
     expect(session.systemPrompt).toEqual(direct.systemPrompt);
-    expect(session.messages.length).toEqual(direct.messages.length);
+    expect(session.messages).toEqual(direct.messages);
     expect(session.toolsForLLM).toEqual(direct.toolsForLLM);
+    const directAudit = (await readAuditTuples(io)).slice(auditWrites.length);
+    expect(directAudit.some(e => eventName(e) === DIALOG_AUDIT_EVENTS.INVARIANT_FAILED)).toBe(true);
   });
 });
