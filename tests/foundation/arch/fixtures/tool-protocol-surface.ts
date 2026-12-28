@@ -77,6 +77,17 @@ export type ExactCallerSnapshotKeys = AssertNever<
 export type CallerSnapshotToolDef = Assert<
   Protocol.CallerSnapshot['tools'][number] extends llmProviderProtocol.ToolDefinition ? true : false
 >;
+type CallerSnapshotToolElement = Protocol.CallerSnapshot['tools'][number];
+export type ExactCallerSnapshotToolElementKeys = AssertNever<
+  Exclude<keyof CallerSnapshotToolElement, 'name' | 'description' | 'input_schema'>
+>;
+export const invalidSnapshotToolElement: CallerSnapshotToolElement = {
+  name: 'read',
+  description: 'read file',
+  input_schema: { type: 'object' },
+  // @ts-expect-error CallerSnapshot tool element must not carry execute
+  execute: () => undefined,
+};
 export const baseSnapshot: Protocol.CallerSnapshot = {
   systemPrompt: 'sys',
   tools: [],
@@ -91,6 +102,12 @@ export const invalidSnapshot: Protocol.CallerSnapshot = {
 };
 
 // @verifies ToolProtocol-PERMISSION-CAPABILITY
+export type ExactPermissionCheckerKeys = AssertNever<
+  Exclude<keyof Protocol.PermissionChecker, 'checkRead' | 'checkWrite' | 'resolveAndCheck' | 'prepareWrite'>
+>;
+export type ExactGuardedWriteKeys = AssertNever<
+  Exclude<keyof Protocol.GuardedWrite, 'target' | 'write' | 'append'>
+>;
 export function checkPermissionCapability(checker: Protocol.PermissionChecker): Promise<Protocol.GuardedWrite> {
   const operation: Parameters<Protocol.PermissionChecker['resolveAndCheck']>[1] = 'read';
   checker.resolveAndCheck('a.txt', operation);
