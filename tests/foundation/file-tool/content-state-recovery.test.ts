@@ -12,8 +12,8 @@ import {
   persistReadFileState,
   READ_STATE_FILE,
 } from '../../../src/foundation/file-tool/file-state-persist.js';
-import type { FileSystem } from '../../../src/foundation/fs/index.js';
-import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
+import { NodeFileSystem, type AtomicWriteResult, type FileSystem } from '../../../src/foundation/fs/index.js';
+import { TASKS_SYNC_WRITE_DIR } from '../../../src/foundation/file-tool/constants.js';
 import { createClawPermissionChecker } from '../../../src/core/permissions/claw-permissions.js';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
 import {
@@ -22,12 +22,15 @@ import {
   type ExecContext,
   type IToolExecutor,
 } from '../../../src/foundation/tools/index.js';
-import { makeAudit, makeMockAudit } from '../../helpers/audit.js';
-import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { createAuditWriter, type ConfirmedAuditLog } from '../../../src/foundation/audit/index.js';
+import { createAuditReader, type AuditReader } from '../../../src/foundation/audit/reader.js';
+import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 
 type OverwriteTool = 'write' | 'edit' | 'multi_edit';
 const TOOLS: readonly OverwriteTool[] = ['write', 'edit', 'multi_edit'];
 const TARGET = 'clawspace/data.txt';
+const EXECUTOR_TIMEOUT_MS = 60_000;
+const APPEND_TAIL = 'tail\n';
 const INITIAL = 'foo foo\nlast\n';
 const CHANGED = 'bar bar\nlast\n';
 const C_M01 = 'Error: This operation did not modify "data.txt". Read the whole file with read before retrying; for local changes, use edit or multi_edit without replaceAll.';
@@ -52,25 +55,47 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
   let tempDir: string;
   let workspaceDir: string;
   let targetPath: string;
-  let nfs: FileSystem;
+  let nfs: NodeFileSystem;
+  let auditDir: string;
+  let audit: ConfirmedAuditLog;
+  let reader: AuditReader;
 
   beforeEach(async () => {
-    tempDir = await createTempDir('chestnut-phase2281-c-recovery-');
+    tempDir = await createTrackedTempDir('chestnut-phase2281-c-data-');
+    auditDir = await createTrackedTempDir('chestnut-phase2281-c-audit-');
     workspaceDir = path.join(tempDir, 'clawspace');
     targetPath = path.join(workspaceDir, 'data.txt');
     await fs.mkdir(workspaceDir, { recursive: true });
     await fs.writeFile(targetPath, INITIAL);
-    nfs = createNoFsyncFileSystem(tempDir);
+    nfs = new NodeFileSystem({ baseDir: tempDir });
+    const auditFs = new NodeFileSystem({ baseDir: auditDir });
+    audit = createAuditWriter(auditFs, 'audit.tsv', null);
+    reader = createAuditReader(auditFs, 'audit.tsv');
   });
 
   afterEach(async () => {
+    reader.close();
+    const outcome = audit.disposeWithOutcome();
+    expect(outcome.observations.every((o) => o.kind === 'completed')).toBe(true);
     await cleanupTempDir(tempDir);
+    await cleanupTempDir(auditDir);
   });
 
-  function makeHarness(options: { statThrows?: boolean; persist?: boolean } = {}) {
+  async function readEvents(): Promise<Array<[string, ...string[]]>> {
+    const events: Array<[string, ...string[]]> = [];
+    for await (const rec of reader.read()) events.push([rec.type, ...rec.cols]);
+    return events;
+  }
+
+  function makeHarness(options: {
+    statThrows?: boolean;
+    persist?: boolean;
+    backupFault?: 'throw' | 'durability_unknown';
+  } = {}) {
     const control = {
       targetReads: 0,
       targetWrites: 0,
+      backupWrites: 0,
       failReadAt: 0,
       readError: undefined as Error | undefined,
       onTargetRead: undefined as (() => void) | undefined,
@@ -92,6 +117,18 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
         };
         if (prop === 'writeAtomic') return async (p: string, content: string) => {
           if (p === TARGET) control.targetWrites++;
+          if (p.startsWith(`${TASKS_SYNC_WRITE_DIR}/`)) {
+            control.backupWrites++;
+            if (options.backupFault === 'throw') {
+              throw Object.assign(new Error('injected backup EIO'), { code: 'EIO' });
+            }
+            const written = await target.writeAtomic(p, content);
+            if (options.backupFault === 'durability_unknown') {
+              const error = new Error('injected backup durability unknown');
+              return { kind: 'committed_durability_unknown', error } as AtomicWriteResult;
+            }
+            return written;
+          }
           return target.writeAtomic(p, content);
         };
         const value = Reflect.get(target, prop, target);
@@ -100,7 +137,6 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
           : value;
       },
     }) as FileSystem;
-    const audit = makeAudit();
     const ctx = new ExecContextImpl({
       access: makeTestAgentAccess(),
       clawId: 'test-claw',
@@ -110,18 +146,18 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
       profile: 'full',
       fs: instrumented,
       permissionChecker: createClawPermissionChecker({
-        audit: makeMockAudit(),
+        audit,
         clawDir: tempDir,
         strict: true,
         fs: instrumented,
       }),
-      auditWriter: audit.audit,
+      auditWriter: audit,
       persistReadFileState: options.persist === true,
     });
     const registry = createToolRegistry();
     for (const tool of [readTool, writeTool, editTool, multiEditTool]) registry.register(tool);
-    const executor = createToolExecutor(registry, 60_000);
-    return { ctx, executor, control, audit };
+    const executor = createToolExecutor(registry, EXECUTOR_TIMEOUT_MS);
+    return { ctx, executor, control };
   }
 
   async function execute(
@@ -134,6 +170,7 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
   }
 
   it('C01: UTF-8, CRLF, trailing newline, and empty full reads share returned text and hash without stat', async () => {
+    // @verifies FileTool-CONTENT-HASH-VERSION
     const texts = ['plain ASCII', '你好 😀\r\nnext\r\n', 'tail newline\n', ''];
     const { ctx, executor } = makeHarness({ statThrows: true });
 
@@ -150,6 +187,9 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
   });
 
   it('C07: real persist v2 -> fresh ExecContext load -> write preserves same content and rejects stale content', async () => {
+    // @verifies FileTool-CONTENT-HASH-VERSION
+    // @verifies FileTool-OVERWRITE-GATE
+    // @verifies FileTool-STATE-LIFECYCLE
     await fs.writeFile(path.join(workspaceDir, 'other.txt'), 'OTHER\n');
     const first = makeHarness({ persist: true });
     expect((await execute(first.executor, first.ctx, 'read', { path: 'data.txt' })).success).toBe(true);
@@ -181,6 +221,8 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
   });
 
   it('C08: v1 load grants nothing; a real full read archives raw source before a recoverable v2 upgrade', async () => {
+    // @verifies FileTool-STATE-LIFECYCLE
+    // @verifies FileTool-STATE-ARCHIVE-UPGRADE
     const raw = JSON.stringify({
       version: 1,
       updated_at: '2024-01-01T00:00:00.000Z',
@@ -205,6 +247,8 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
   });
 
   it.each(['edit', 'multi_edit'] as const)('D03/C13: %s after an out-of-preview external change persists full=false and reload write returns C-M01', async (tool) => {
+    // @verifies FileTool-OVERWRITE-GATE
+    // @verifies FileTool-STATE-LIFECYCLE
     const original = [
       'local-old',
       'context-1',
@@ -222,6 +266,7 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
     const first = makeHarness({ persist: true });
     expect((await execute(first.executor, first.ctx, 'read', { path: 'data.txt' })).success).toBe(true);
     await fs.writeFile(targetPath, externallyChanged);
+
     const args = tool === 'edit'
       ? { path: 'data.txt', oldText: 'local-old', newText: 'local-new' }
       : { path: 'data.txt', edits: [{ oldText: 'local-old', newText: 'local-new' }] };
@@ -247,6 +292,8 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
     [tool, 'partial'] as const,
     [tool, 'legacy'] as const,
   ]))('C13/C-M01: %s returns the exact read-required result for %s state', async (tool, mode) => {
+    // @verifies FileTool-CONTENT-HASH-VERSION
+    // @verifies FileTool-OVERWRITE-GATE
     const { ctx, executor, control } = makeHarness();
     if (mode === 'partial') {
       expect((await execute(executor, ctx, 'read', { path: 'data.txt', limit: 1 })).success).toBe(true);
@@ -269,6 +316,8 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
   });
 
   it.each(TOOLS)('C13/C-M02: %s returns the exact stale-content result with no suffix or target write', async (tool) => {
+    // @verifies FileTool-CONTENT-HASH-VERSION
+    // @verifies FileTool-OVERWRITE-GATE
     const { ctx, executor, control } = makeHarness();
     expect((await execute(executor, ctx, 'read', { path: 'data.txt' })).success).toBe(true);
     await fs.writeFile(targetPath, CHANGED);
@@ -282,6 +331,8 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
   });
 
   it.each(TOOLS)('C13/C-M03: %s returns the exact verification-read failure at the shared gate', async (tool) => {
+    // @verifies FileTool-CONTENT-HASH-VERSION
+    // @verifies FileTool-OVERWRITE-GATE
     const { ctx, executor, control } = makeHarness();
     expect((await execute(executor, ctx, 'read', { path: 'data.txt' })).success).toBe(true);
     control.targetReads = 0;
@@ -346,5 +397,119 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
       items?: { properties?: { replaceAll?: { description?: string } } };
     };
     expect(edits.items?.properties?.replaceAll?.description).toBe(replaceAllDescription);
+  });
+
+  it('creates new files, overwrites fully-read files, and appends without granting full-read overwrite rights', async () => {
+    // @verifies FileTool-WRITE-MODES
+    const { ctx, executor } = makeHarness();
+
+    const createdContent = 'created body\n';
+    const created = await execute(executor, ctx, 'write', {
+      path: 'brand-new.txt',
+      content: createdContent,
+    });
+    expect(created.success).toBe(true);
+    expect(await fs.readFile(path.join(workspaceDir, 'brand-new.txt'), 'utf8')).toBe(createdContent);
+    expect(ctx.readFileState.get('clawspace/brand-new.txt')).toEqual({
+      hash: sha256(createdContent),
+      isFullRead: true,
+    });
+
+    expect((await execute(executor, ctx, 'read', { path: 'data.txt' })).success).toBe(true);
+    const overwriteContent = 'replaced body\n';
+    const overwritten = await execute(executor, ctx, 'write', {
+      path: 'data.txt',
+      content: overwriteContent,
+    });
+    expect(overwritten.success).toBe(true);
+    expect(await fs.readFile(targetPath, 'utf8')).toBe(overwriteContent);
+    expect(ctx.readFileState.get(TARGET)).toEqual({
+      hash: sha256(overwriteContent),
+      isFullRead: true,
+    });
+
+    await fs.writeFile(path.join(workspaceDir, 'append-target.txt'), INITIAL, 'utf8');
+    expect((await execute(executor, ctx, 'read', {
+      path: 'append-target.txt',
+      limit: 1,
+    })).success).toBe(true);
+    expect(ctx.readFileState.get('clawspace/append-target.txt')?.isFullRead).toBe(false);
+
+    const appended = await execute(executor, ctx, 'write', {
+      path: 'append-target.txt',
+      content: APPEND_TAIL,
+      append: true,
+    });
+    expect(appended.success).toBe(true);
+    const afterAppend = INITIAL + APPEND_TAIL;
+    expect(await fs.readFile(path.join(workspaceDir, 'append-target.txt'), 'utf8')).toBe(afterAppend);
+    expect(ctx.readFileState.get('clawspace/append-target.txt')?.isFullRead).not.toBe(true);
+
+    const refused = await execute(executor, ctx, 'write', {
+      path: 'append-target.txt',
+      content: 'MUST NOT OVERWRITE\n',
+    });
+    expect(refused.success).toBe(false);
+    expect(refused.content).toContain('This operation did not modify "append-target.txt"');
+    expect(await fs.readFile(path.join(workspaceDir, 'append-target.txt'), 'utf8')).toBe(afterAppend);
+  });
+
+  it('backs up original text to tasks/sync/write before overwriting target', async () => {
+    // @verifies FileTool-BACKUP-BEFORE-WRITE
+    const { ctx, executor, control } = makeHarness();
+    expect((await execute(executor, ctx, 'read', { path: 'data.txt' })).success).toBe(true);
+    control.targetWrites = 0;
+
+    const result = await execute(executor, ctx, 'write', { path: 'data.txt', content: CHANGED });
+    expect(result.success).toBe(true);
+    expect(control.targetWrites).toBe(1);
+    expect(await fs.readFile(targetPath, 'utf8')).toBe(CHANGED);
+
+    const backupDir = path.join(tempDir, TASKS_SYNC_WRITE_DIR);
+    const backupNames = (await fs.readdir(backupDir)).filter(name => name.endsWith('.md'));
+    expect(backupNames.length).toBeGreaterThanOrEqual(1);
+    const backups = await Promise.all(backupNames.map(name => fs.readFile(path.join(backupDir, name), 'utf8')));
+    expect(backups.some(text => text.includes(`original_path: ${TARGET}`) && text.endsWith(INITIAL))).toBe(true);
+    expect(result.content).toContain('backup:');
+  });
+
+  it('refuses to modify target when pre-write backup write fails before commit', async () => {
+    // @verifies FileTool-BACKUP-BEFORE-WRITE
+    const { ctx, executor, control } = makeHarness({ backupFault: 'throw' });
+    expect((await execute(executor, ctx, 'read', { path: 'data.txt' })).success).toBe(true);
+    control.targetWrites = 0;
+
+    const result = await execute(executor, ctx, 'write', { path: 'data.txt', content: CHANGED });
+    expect(result.success).toBe(false);
+    expect(result.content).toContain('pre-write backup failed');
+    expect(result.content).toContain('This tool did not modify the original file.');
+    expect(control.backupWrites).toBe(1);
+    expect(control.targetWrites).toBe(0);
+    expect(await fs.readFile(targetPath, 'utf8')).toBe(INITIAL);
+
+    const events = await readEvents();
+    expect(events.some(e => e[0] === 'file_tool_backup_failed')).toBe(true);
+  });
+
+  it('reports backup durability-unknown notice separately after committed backup and target write', async () => {
+    // @verifies FileTool-BACKUP-BEFORE-WRITE
+    const { ctx, executor, control } = makeHarness({ backupFault: 'durability_unknown' });
+    expect((await execute(executor, ctx, 'read', { path: 'data.txt' })).success).toBe(true);
+
+    const result = await execute(executor, ctx, 'write', { path: 'data.txt', content: CHANGED });
+    expect(result.success).toBe(true);
+    expect(control.backupWrites).toBe(1);
+    expect(result.content).toContain('[backup committed; durability unknown]');
+    expect(result.metadata?.backup_notice).toEqual({
+      durability: 'unknown',
+      error: expect.stringContaining('injected backup durability unknown'),
+    });
+    expect(await fs.readFile(targetPath, 'utf8')).toBe(CHANGED);
+
+    const events = await readEvents();
+    const degraded = events.find(e => e[0] === 'file_tool_backup_durability_degraded');
+    expect(degraded).toBeDefined();
+    expect(degraded?.join(' ')).toContain('durability=unknown');
+    expect(degraded?.join(' ')).toContain('commit=committed_durability_unknown');
   });
 });

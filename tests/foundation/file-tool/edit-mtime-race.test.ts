@@ -7,27 +7,35 @@ import { makeTestAgentAccess } from '../../helpers/agent-access.js';
  * inside the shared editCommit coordinator.
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as path from 'path';
 
 import { editTool } from '../../../src/foundation/file-tool/edit.js';
 import { multiEditTool } from '../../../src/foundation/file-tool/multi_edit.js';
+import { FILE_TOOL_AUDIT_EVENTS } from '../../../src/foundation/file-tool/audit-events.js';
 import { createClawPermissionChecker } from '../../../src/core/permissions/claw-permissions.js';
-import { makeMockAudit } from '../../helpers/audit.js';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
-
-import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { createAuditWriter, type ConfirmedAuditLog } from '../../../src/foundation/audit/index.js';
+import { createAuditReader, type AuditReader } from '../../../src/foundation/audit/reader.js';
+import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 
 describe('edit content-hash conflict detection (phase 1109 Step C)', () => {
   let tempDir: string;
+  let auditDir: string;
   let realFs: NodeFileSystem;
+  let audit: ConfirmedAuditLog;
+  let reader: AuditReader;
   let ctx: ExecContextImpl;
 
   beforeEach(async () => {
-    tempDir = await createTempDir();
+    tempDir = await createTrackedTempDir('edit-hash-data-');
+    auditDir = await createTrackedTempDir('edit-hash-audit-');
     realFs = new NodeFileSystem({ baseDir: tempDir });
+    const auditFs = new NodeFileSystem({ baseDir: auditDir });
+    audit = createAuditWriter(auditFs, 'audit.tsv', null);
+    reader = createAuditReader(auditFs, 'audit.tsv');
     ctx = new ExecContextImpl({
       access: makeTestAgentAccess(),
       clawId: 'test-claw',
@@ -36,15 +44,26 @@ describe('edit content-hash conflict detection (phase 1109 Step C)', () => {
       syncDir: path.join(tempDir, 'tasks', 'sync'),
       profile: 'subagent',
       fs: realFs,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: realFs }),
+      permissionChecker: createClawPermissionChecker({ audit, clawDir: tempDir, strict: true, fs: realFs }),
+      auditWriter: audit,
     });
   });
 
   afterEach(async () => {
+    reader.close();
+    const outcome = audit.disposeWithOutcome();
+    expect(outcome.observations.every((o) => o.kind === 'completed')).toBe(true);
     await cleanupTempDir(tempDir);
+    await cleanupTempDir(auditDir);
   });
 
-  function buildRacedFs(initialContent: string, racedContent: string): FileSystem {
+  async function readEvents(): Promise<Array<[string, ...string[]]>> {
+    const events: Array<[string, ...string[]]> = [];
+    for await (const rec of reader.read()) events.push([rec.type, ...rec.cols]);
+    return events;
+  }
+
+  function buildRacedFs(racedContent: string): FileSystem {
     let readCount = 0;
     return new Proxy(realFs, {
       get(target, prop, receiver) {
@@ -64,12 +83,8 @@ describe('edit content-hash conflict detection (phase 1109 Step C)', () => {
     }) as FileSystem;
   }
 
-  it('edit refuses to write when content changes between read and write (same mtime)', async () => {
-    await realFs.ensureDir('clawspace');
-    await realFs.writeAtomic('clawspace/file.txt', 'hello world');
-
-    const racedFs = buildRacedFs('hello world', 'hello CHANGED world');
-    const racedCtx = new ExecContextImpl({
+  function makeRacedCtx(racedFs: FileSystem): ExecContextImpl {
+    return new ExecContextImpl({
       access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
@@ -77,9 +92,27 @@ describe('edit content-hash conflict detection (phase 1109 Step C)', () => {
       syncDir: path.join(tempDir, 'tasks', 'sync'),
       profile: 'subagent',
       fs: racedFs,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: realFs }),
+      permissionChecker: createClawPermissionChecker({ audit, clawDir: tempDir, strict: true, fs: realFs }),
+      auditWriter: audit,
     });
+  }
 
+  async function expectConflictAudited(): Promise<void> {
+    const conflicts = (await readEvents()).filter(
+      e => e[0] === FILE_TOOL_AUDIT_EVENTS.FILE_EDIT_CONFLICT,
+    );
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0].join(' ')).toContain('stage=precommit');
+    expect(conflicts[0].join(' ')).toContain('before_hash=');
+    expect(conflicts[0].join(' ')).toContain('current_hash=');
+  }
+
+  it('edit refuses to write when content changes between read and write (same mtime)', async () => {
+    // @verifies FileTool-CONTENT-HASH-VERSION
+    await realFs.ensureDir('clawspace');
+    await realFs.writeAtomic('clawspace/file.txt', 'hello world');
+
+    const racedCtx = makeRacedCtx(buildRacedFs('hello CHANGED world'));
     const result = await editTool.execute({
       path: 'file.txt',
       oldText: 'hello',
@@ -92,6 +125,7 @@ describe('edit content-hash conflict detection (phase 1109 Step C)', () => {
 
     const after = await realFs.read('clawspace/file.txt');
     expect(after).toBe('hello world');
+    await expectConflictAudited();
   });
 
   it('edit proceeds normally when content is stable', async () => {
@@ -111,21 +145,11 @@ describe('edit content-hash conflict detection (phase 1109 Step C)', () => {
   });
 
   it('multi_edit refuses to write when content changes between read and write', async () => {
+    // @verifies FileTool-CONTENT-HASH-VERSION
     await realFs.ensureDir('clawspace');
     await realFs.writeAtomic('clawspace/file.txt', 'alpha beta gamma');
 
-    const racedFs = buildRacedFs('alpha beta gamma', 'alpha CHANGED gamma');
-    const racedCtx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-      clawId: 'test-claw',
-      clawDir: tempDir,
-      workspaceDir: path.join(tempDir, 'clawspace'),
-      syncDir: path.join(tempDir, 'tasks', 'sync'),
-      profile: 'subagent',
-      fs: racedFs,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: realFs }),
-    });
-
+    const racedCtx = makeRacedCtx(buildRacedFs('alpha CHANGED gamma'));
     const result = await multiEditTool.execute({
       path: 'file.txt',
       edits: [
@@ -140,6 +164,7 @@ describe('edit content-hash conflict detection (phase 1109 Step C)', () => {
 
     const after = await realFs.read('clawspace/file.txt');
     expect(after).toBe('alpha beta gamma');
+    await expectConflictAudited();
   });
 
   it('multi_edit proceeds normally when content is stable', async () => {
