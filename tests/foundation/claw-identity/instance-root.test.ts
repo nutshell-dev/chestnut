@@ -8,7 +8,8 @@ import {
   resolveNamedSubrootDir,
   resolveClawDir,
   resolveClawConfigPath,
-} from '../../../src/foundation/claw-identity/instance-paths.js';
+  getRelativeClawDir,
+} from '../../../src/foundation/claw-identity/index.js';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -46,19 +47,23 @@ describe('纯函数 host-root 路径原语 (Phase 2417)', () => {
   });
 
   it('resolveNamedSubrootDir / resolveClawDir / resolveClawConfigPath 从显式 root 派生且不读 cwd', () => {
+    // @verifies ClawIdentity-ROOT
     const root = makeChestnutRoot('/inst/one/.chestnut');
     const cwdSpy = vi.spyOn(process, 'cwd');
     expect(resolveNamedSubrootDir(root, 'motion')).toBe('/inst/one/.chestnut/motion');
     expect(resolveClawDir(root, 'claw-1')).toBe('/inst/one/.chestnut/claws/claw-1');
     expect(resolveClawConfigPath(root, 'claw-1')).toBe('/inst/one/.chestnut/claws/claw-1/config.yaml');
+    expect(getRelativeClawDir('claw-1')).toBe('claws/claw-1');
     expect(cwdSpy).not.toHaveBeenCalled();
   });
 
-  it('resolveClawDir / resolveClawConfigPath 拒收非法 clawId', () => {
+  it('resolveClawDir / resolveClawConfigPath / getRelativeClawDir 拒收非法 clawId', () => {
+    // @verifies ClawIdentity-INPUT
     const root = makeChestnutRoot('/inst/one/.chestnut');
     for (const bad of ['', '.', '.hidden', '../x', 'a/b', 'a\\b', 'a\0b', 'a..b']) {
       expect(() => resolveClawDir(root, bad)).toThrow(/Invalid claw id/);
       expect(() => resolveClawConfigPath(root, bad)).toThrow(/Invalid claw id/);
+      expect(() => getRelativeClawDir(bad)).toThrow(/Invalid claw id/);
     }
   });
 });

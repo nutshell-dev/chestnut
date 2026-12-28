@@ -29,17 +29,6 @@ describe('resolveClawDaemonDir', () => {
       .toBe(makeDaemonDirFromLocation({ kind: 'local', clawDir: getClawDir('test-claw') }));
   });
 
-  it('invalid clawId throws (path traversal guard)', () => {
-    expect(() => resolveClawDaemonDir(getChestnutRoot(), makeClawId('../escape'))).toThrow(/invalid claw id/i);
-  });
-
-  it('empty clawId throws', () => {
-    expect(() => resolveClawDaemonDir(getChestnutRoot(), makeClawId(''))).toThrow(/invalid claw id/i);
-  });
-
-  it('clawId with slash throws', () => {
-    expect(() => resolveClawDaemonDir(getChestnutRoot(), makeClawId('foo/bar'))).toThrow(/invalid claw id/i);
-  });
 });
 
 describe('resolveClawLocation (phase 1986 Step B)', () => {

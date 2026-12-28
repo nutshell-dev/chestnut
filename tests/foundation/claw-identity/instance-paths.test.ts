@@ -6,10 +6,11 @@ import * as path from 'node:path';
 import {
   makeChestnutRoot,
   resolveChestnutRoot,
-} from '../../../src/foundation/claw-identity/instance-paths.js';
+} from '../../../src/foundation/claw-identity/index.js';
 
 describe('makeChestnutRoot validation (phase 1864 Step J / CT-D13)', () => {
   it('accepts absolute canonical paths', () => {
+    // @verifies ClawIdentity-ROOT
     expect(makeChestnutRoot('/a/chestnut')).toBe('/a/chestnut');
   });
 
@@ -19,10 +20,12 @@ describe('makeChestnutRoot validation (phase 1864 Step J / CT-D13)', () => {
     ['parent segment', '/a/b/../chestnut'],
     ['trailing separator', '/a/chestnut/'],
   ])('rejects non-canonical input: %s', (_label, input) => {
+    // @verifies ClawIdentity-ROOT
     expect(() => makeChestnutRoot(input)).toThrow(/absolute canonical path/);
   });
 
   it('resolveChestnutRoot output always passes brand validation', () => {
+    // @verifies ClawIdentity-ROOT
     // 属性断言：普通 claw（两层 up）与 motion（一层 up）产出均恒过验证
     expect(resolveChestnutRoot('/a/chestnut/claws/claw1', false)).toBe('/a/chestnut');
     expect(resolveChestnutRoot('/a/chestnut/motion', true)).toBe('/a/chestnut');

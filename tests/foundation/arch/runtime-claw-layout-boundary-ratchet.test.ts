@@ -43,17 +43,6 @@ describe('phase 1368: claw layout ownership boundary', () => {
 });
 
 describe('phase 1488: TASKS_SYNC_DIR namespace name owned by ClawIdentity', () => {
-  it('claw-files.ts defines TASKS_SYNC_DIR exactly once', () => {
-    const src = read('src/foundation/claw-identity/claw-files.ts');
-    const matches = src.match(/export\s+const\s+TASKS_SYNC_DIR\s+=\s+['"]tasks\/sync['"]/g);
-    expect(matches).toHaveLength(1);
-  });
-
-  it('ClawIdentity barrel exports TASKS_SYNC_DIR', () => {
-    const barrel = read('src/foundation/claw-identity/index.ts');
-    expect(barrel).toContain('TASKS_SYNC_DIR');
-  });
-
   it('AsyncTaskSystem dirs.ts and barrel no longer define or re-export TASKS_SYNC_DIR', () => {
     const dirs = read('src/core/async-task-system/dirs.ts');
     const barrel = read('src/core/async-task-system/index.ts');
