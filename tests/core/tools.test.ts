@@ -9,20 +9,70 @@ import { makeTestAgentAccess } from '../helpers/agent-access.js';
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import * as fsSync from 'node:fs';
+import * as fsp from 'node:fs/promises';
+import * as path from 'node:path';
 import { ToolRegistryImpl } from '../../src/foundation/tools/registry.js';
 import { ToolExecutorImpl } from '../../src/foundation/tools/executor.js';
 import { ExecContextImpl } from '../../src/foundation/tools/context.js';
 import type { Tool, ToolResult } from '../../src/foundation/tool-protocol/index.js';
-import type { FileSystem } from '../../src/foundation/fs/types.js';
+import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { createAuditWriter, type ConfirmedAuditLog } from '../../src/foundation/audit/index.js';
+import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 import {
   ToolTimeoutError,
 } from '../../src/foundation/tools/errors.js';
 import { WAIT_FOR_DEFAULT_POLL_MS, SUBAGENT_SHORT_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 
+const EXECUTOR_TIMEOUT_MS = 60_000;
+
 describe('Tools', () => {
-  afterEach(() => {
-    vi.useRealTimers();
+  let dataDir: string;
+  let auditDir: string;
+  let nodeFs: NodeFileSystem;
+  let audit: ConfirmedAuditLog;
+
+  beforeEach(async () => {
+    dataDir = await createTrackedTempDir('tools-core-data-');
+    auditDir = await createTrackedTempDir('tools-core-audit-');
+    nodeFs = new NodeFileSystem({ baseDir: dataDir });
+    audit = createAuditWriter(new NodeFileSystem({ baseDir: auditDir }), 'audit.tsv', null);
   });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    const outcome = audit.disposeWithOutcome();
+    expect(outcome.observations.every(o => o.kind === 'completed')).toBe(true);
+    await cleanupTempDir(dataDir);
+    await cleanupTempDir(auditDir);
+  });
+
+  function makeRealCtx(clawId = 'test'): ExecContextImpl {
+    return new ExecContextImpl({
+      access: makeTestAgentAccess(),
+      clawId,
+      clawDir: dataDir,
+      workspaceDir: path.join(dataDir, 'clawspace'),
+      syncDir: path.join(dataDir, 'tasks', 'sync'),
+      profile: 'full',
+      fs: nodeFs,
+      auditWriter: audit,
+    });
+  }
+
+  async function readStartedToolNames(): Promise<string[]> {
+    const journalRoot = path.join(dataDir, 'tasks', 'sync', 'tool-executions');
+    if (!fsSync.existsSync(journalRoot)) return [];
+    const names: string[] = [];
+    for (const entry of await fsp.readdir(journalRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const startedPath = path.join(journalRoot, entry.name, 'started.json');
+      if (fsSync.existsSync(startedPath)) {
+        names.push((JSON.parse(await fsp.readFile(startedPath, 'utf8')) as { toolName: string }).toolName);
+      }
+    }
+    return names.sort();
+  }
 
   describe('ToolRegistryImpl', () => {
     let registry: ToolRegistryImpl;
@@ -192,17 +242,9 @@ describe('Tools', () => {
   });
 
   describe('ExecContext', () => {
-    const mockFs = {} as FileSystem;
-
     it('should track elapsed time', async () => {
       vi.useFakeTimers();
-      const ctx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-        clawId: 'test',
-        clawDir: '/test',
-        profile: 'full',
-        fs: mockFs,
-      });
+      const ctx = makeRealCtx('test');
 
       const elapsed1 = ctx.getElapsedMs();
       await vi.advanceTimersByTimeAsync(WAIT_FOR_DEFAULT_POLL_MS);
@@ -217,27 +259,21 @@ describe('Tools', () => {
   describe('ToolExecutor', () => {
     let registry: ToolRegistryImpl;
     let executor: ToolExecutorImpl;
-    let mockFs: FileSystem;
     let slowToolRelease: (() => void) | undefined;
 
     beforeEach(() => {
       registry = new ToolRegistryImpl();
-      executor = new ToolExecutorImpl(registry, 60000, vi.fn().mockResolvedValue('mock-task-id'));
-      mockFs = {} as FileSystem;
+      executor = new ToolExecutorImpl(registry, EXECUTOR_TIMEOUT_MS, vi.fn().mockResolvedValue('mock-task-id'));
     });
 
+    // @verifies Tools-FAIL-CONTAINMENT
     it('phase 70: unknown tool → ToolResult.success=false + content + audit', async () => {
-      const ctx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-        clawId: 'test',
-        clawDir: '/test',
-        profile: 'full',
-        fs: mockFs,
-      });
+      const ctx = makeRealCtx('test');
 
       const result = await executor.execute({ toolName: 'unknown', args: {}, ctx });
       expect(result.success).toBe(false);
       expect(result.content).toContain('Tool \'unknown\' not found');
+      expect(await readStartedToolNames()).toEqual([]);
     });
 
     it('should execute tool successfully', async () => {
@@ -255,13 +291,7 @@ describe('Tools', () => {
         execute: mockExecute,
       });
 
-      const ctx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-        clawId: 'test',
-        clawDir: '/test',
-        profile: 'full',
-        fs: mockFs,
-      });
+      const ctx = makeRealCtx('test');
 
       const result = await executor.execute({
         toolName: 'test',
@@ -271,16 +301,19 @@ describe('Tools', () => {
 
       expect(result.success).toBe(true);
       expect(result.content).toBe('executed');
-      const call = mockExecute.mock.calls[0];
+      const call = mockExecute.mock.calls[0]!;
       expect(call[0]).toEqual({ key: 'value' });
       expect(call[1].clawId).toBe('test');
-      expect(call[1].clawDir).toBe('/test');
+      expect(call[1].clawDir).toBe(dataDir);
       expect(call[1].profile).toBe('full');
       expect(call[1].signal).toBeInstanceOf(AbortSignal);
+      expect(await readStartedToolNames()).toEqual(['test']);
     });
 
     it('should throw ToolTimeoutError on timeout', async () => {
       vi.useFakeTimers();
+      let markHandlerStarted!: () => void;
+      const handlerStarted = new Promise<void>(r => { markHandlerStarted = r; });
       registry.register({
         name: 'slow',
         description: 'Slow tool',
@@ -288,6 +321,7 @@ describe('Tools', () => {
         profiles: ['full'],
         readonly: true,
         execute: async (_args: Record<string, unknown>, toolCtx: any) => {
+          markHandlerStarted();
           await new Promise<void>(r => {
             slowToolRelease = r;
             toolCtx.signal?.addEventListener('abort', () => r(), { once: true });
@@ -296,13 +330,7 @@ describe('Tools', () => {
         },
       });
 
-      const ctx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-        clawId: 'test',
-        clawDir: '/test',
-        profile: 'full',
-        fs: mockFs,
-      });
+      const ctx = makeRealCtx('test');
 
       const pendingResult = executor.execute({
         toolName: 'slow',
@@ -310,13 +338,16 @@ describe('Tools', () => {
         ctx,
         timeoutMs: SUBAGENT_SHORT_TIMEOUT_MS,
       });
+      // Handler entry happens after the real started.json journal and timeout timer are both registered.
+      await handlerStarted;
       await vi.advanceTimersByTimeAsync(SUBAGENT_SHORT_TIMEOUT_MS);
-      const result = await pendingResult;
       vi.useRealTimers();
+      const result = await pendingResult;
       expect(result.success).toBe(false);
       expect(result.content).toContain('execution limit');
     });
 
+    // @verifies Tools-FAIL-CONTAINMENT
     it('should return error result (not re-throw) when tool throws a regular error', async () => {
       registry.register({
         name: 'explosive',
@@ -329,13 +360,7 @@ describe('Tools', () => {
         },
       });
 
-      const ctx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-        clawId: 'test',
-        clawDir: '/test',
-        profile: 'full',
-        fs: mockFs,
-      });
+      const ctx = makeRealCtx('test');
 
       const result = await executor.execute({
         toolName: 'explosive',
@@ -345,8 +370,10 @@ describe('Tools', () => {
 
       expect(result.success).toBe(false);
       expect(result.content).toContain('something went badly wrong');
+      expect(await readStartedToolNames()).toContain('explosive');
     });
 
+    // @verifies Tools-PARALLEL-READONLY
     it('should execute readonly tools in parallel', async () => {
       const executionOrder: number[] = [];
       const parallelReleases: Array<() => void> = [];
@@ -393,13 +420,7 @@ describe('Tools', () => {
         },
       });
 
-      const ctx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-        clawId: 'test',
-        clawDir: '/test',
-        profile: 'full',
-        fs: mockFs,
-      });
+      const ctx = makeRealCtx('test');
 
       const resultsPromise = executor.executeParallel(
         [
@@ -410,20 +431,29 @@ describe('Tools', () => {
         ctx
       );
       await vi.waitFor(() => expect(parallelReleases).toHaveLength(3));
-      parallelReleases.forEach(release => release());
+
+      // Release strictly out of order: 3rd, then 1st, then 2nd, verifying real completion order 3, 1, 2.
+      parallelReleases[2]!();
+      await vi.waitFor(() => expect(executionOrder).toContain(-3));
+      parallelReleases[0]!();
+      await vi.waitFor(() => expect(executionOrder).toContain(-1));
+      parallelReleases[1]!();
+      await vi.waitFor(() => expect(executionOrder).toContain(-2));
       const results = await resultsPromise;
 
       expect(results).toHaveLength(3);
-      expect(results.every(r => r.success)).toBe(true);
+      expect(results.every(r => r !== null && r.success)).toBe(true);
+      expect(results.map(r => r?.content)).toEqual(['1', '2', '3']);
 
       const starts = executionOrder.filter(n => n > 0);
       const ends = executionOrder.filter(n => n < 0);
-
-      expect(starts).toHaveLength(3);
-      expect(ends).toHaveLength(3);
+      expect(starts).toEqual([1, 2, 3]);
+      expect(ends).toEqual([-3, -1, -2]);
     });
 
+    // @verifies Tools-FAIL-CONTAINMENT
     it('phase 70: bad args → ToolResult.success=false + validation error + audit', async () => {
+      const execute = vi.fn(async () => ({ success: true, content: 'ok' }));
       registry.register({
         name: 'strict',
         description: 'Needs path',
@@ -435,22 +465,18 @@ describe('Tools', () => {
         profiles: ['full'],
         readonly: true,
         idempotent: true,
-        execute: async () => ({ success: true, content: 'ok' }),
+        execute,
       });
 
-      const ctx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-        clawId: 'test',
-        clawDir: '/test',
-        profile: 'full',
-        fs: mockFs,
-      });
+      const ctx = makeRealCtx('test');
 
       const result = await executor.execute({ toolName: 'strict', args: {}, ctx });
       expect(result.success).toBe(false);
       expect(result.content).toContain('Invalid input for tool \'strict\'');
+      expect(execute).not.toHaveBeenCalled();
     });
 
+    // @verifies Tools-PARALLEL-READONLY
     it('should return null for non-readonly tools in executeParallel mixed batch', async () => {
       registry.register({
         name: 'read-op',
@@ -462,6 +488,7 @@ describe('Tools', () => {
         execute: async () => ({ success: true, content: 'read-result' }),
       });
 
+      const writeExecute = vi.fn(async () => ({ success: true, content: 'write-result' }));
       registry.register({
         name: 'write-op',
         description: 'Write',
@@ -469,16 +496,10 @@ describe('Tools', () => {
         profiles: ['full'],
         readonly: false,
         idempotent: false,
-        execute: async () => ({ success: true, content: 'write-result' }),
+        execute: writeExecute,
       });
 
-      const ctx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-        clawId: 'test',
-        clawDir: '/test',
-        profile: 'full',
-        fs: mockFs,
-      });
+      const ctx = makeRealCtx('test');
 
       const results = await executor.executeParallel(
         [
@@ -492,6 +513,8 @@ describe('Tools', () => {
       expect(results[0]).not.toBeNull();
       expect(results[0]!.content).toBe('read-result');
       expect(results[1]).toBeNull();
+      expect(writeExecute).not.toHaveBeenCalled();
+      expect(results.map(r => (r === null ? null : r.content))).toEqual(['read-result', null]);
     });
   });
 });

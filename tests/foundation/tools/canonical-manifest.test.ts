@@ -1,13 +1,19 @@
-import { describe, expect, it, vi } from 'vitest';
+import * as path from 'path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
 import type { Tool } from '../../../src/foundation/tools/index.js';
+import { ExecContextImpl, cloneExecContext } from '../../../src/foundation/tools/context.js';
+import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { createAuditWriter, type ConfirmedAuditLog } from '../../../src/foundation/audit/index.js';
+import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 
-function tool(name: string, description = name): Tool {
+function tool(name: string, description = name, profiles: Tool['profiles'] = ['full']): Tool {
   return {
     name,
     description,
     schema: { type: 'object', properties: { value: { type: 'string' } } },
-    profiles: ['full'],
+    profiles,
     readonly: true,
     idempotent: true,
     execute: async () => ({ success: true, content: name }),
@@ -15,6 +21,19 @@ function tool(name: string, description = name): Tool {
 }
 
 describe('canonical tool manifest', () => {
+  let tempDirs: string[] = [];
+  let audits: ConfirmedAuditLog[] = [];
+
+  afterEach(async () => {
+    for (const audit of audits) {
+      const outcome = audit.disposeWithOutcome();
+      expect(outcome.observations.every(o => o.kind === 'completed')).toBe(true);
+    }
+    audits = [];
+    for (const dir of tempDirs) await cleanupTempDir(dir);
+    tempDirs = [];
+  });
+
   // @verifies Tools-MANIFEST-FREEZE
   it('freezes registration order and returns the same revision idempotently', () => {
     const registry = new ToolRegistryImpl();
@@ -71,5 +90,67 @@ describe('canonical tool manifest', () => {
     expect(serialized).toEqual(manifest.llmTools);
     expect(serialized).not.toBe(manifest.llmTools);
     expect(filtered).not.toHaveBeenCalled();
+  });
+
+  // @verifies Tools-CANONICAL-VIEW
+  it('parent, subagent and shadow derive identical canonical LLM views from one frozen manifest', async () => {
+    const dataDir = await createTrackedTempDir('canonical-view-data-');
+    const auditDir = await createTrackedTempDir('canonical-view-audit-');
+    tempDirs.push(dataDir, auditDir);
+    const dataFs = new NodeFileSystem({ baseDir: dataDir });
+    const audit = createAuditWriter(new NodeFileSystem({ baseDir: auditDir }), 'audit.tsv', null);
+    audits.push(audit);
+
+    const registry = new ToolRegistryImpl();
+    registry.register(tool('full-only', 'Full only description', ['full']));
+    registry.register(tool('sub-only', 'Sub only description', ['subagent']));
+    registry.register(tool('shared', 'Shared description', ['full', 'subagent']));
+    const manifest = registry.freeze();
+
+    const makeCtx = (clawId: string, profile: 'full' | 'subagent') => new ExecContextImpl({
+      access: makeTestAgentAccess(),
+      clawId,
+      clawDir: dataDir,
+      workspaceDir: path.join(dataDir, 'clawspace'),
+      syncDir: path.join(dataDir, 'tasks', 'sync'),
+      profile,
+      fs: dataFs,
+      auditWriter: audit,
+    });
+    const parentCtx = makeCtx('parent', 'full');
+    const subCtx = cloneExecContext(parentCtx, { clawId: 'sub', profile: 'subagent' });
+    const shadowCtx = cloneExecContext(parentCtx, {
+      clawId: 'shadow-1',
+      profile: 'subagent',
+      execution: { callerKind: 'shadow' },
+    });
+    const contexts = [parentCtx, subCtx, shadowCtx];
+    expect(contexts.map(c => c.profile)).toEqual(['full', 'subagent', 'subagent']);
+    expect(shadowCtx.execution?.callerKind).toBe('shadow');
+
+    const expectedNames = ['full-only', 'sub-only', 'shared'];
+    const baselineView = registry.formatForLLM(manifest);
+    expect(baselineView.map(item => item.name)).toEqual(expectedNames);
+    for (const ctx of contexts) {
+      const executionFilteredNames = registry.getForProfile(ctx.profile).map(item => item.name);
+      expect(executionFilteredNames).toEqual(
+        ctx.profile === 'full' ? ['full-only', 'shared'] : ['sub-only', 'shared'],
+      );
+      const view = registry.formatForLLM(manifest);
+      expect(view).toEqual(baselineView);
+      expect(view.map(item => item.description)).toEqual(baselineView.map(item => item.description));
+      expect(view.map(item => item.input_schema)).toEqual(baselineView.map(item => item.input_schema));
+    }
+
+    // A later independent registration in another registry and a later clone do not perturb the frozen view.
+    const otherRegistry = new ToolRegistryImpl();
+    otherRegistry.register(tool('later-extra'));
+    otherRegistry.freeze();
+    const laterShadow = cloneExecContext(shadowCtx, { profile: 'full' });
+    expect(laterShadow.profile).toBe('full');
+    expect(registry.formatForLLM(manifest)).toEqual(baselineView);
+    expect(registry.getManifest()).toBe(manifest);
+    expect(registry.getManifest().revision).toBe(manifest.revision);
+    expect(manifest.llmTools.map(item => item.name)).toEqual(expectedNames);
   });
 });
