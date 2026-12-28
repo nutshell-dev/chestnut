@@ -7,25 +7,16 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { CronRunner } from '../../../src/foundation/cron/runner.js';
-import type { CronJob, CronEventSink } from '../../../src/foundation/cron/runner.js';
+import { CronRunner, CRON_TICK_INTERVAL_MS, type CronJob } from '../../../src/foundation/cron/index.js';
 import { CRON_AUDIT_EVENTS } from '../../../src/foundation/cron/audit-events.js';
-import { CRON_TICK_INTERVAL_MS } from '../../../src/foundation/cron/constants.js';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import * as path from 'path';
 import { fileURLToPath } from 'node:url';
 
 describe('handler-sync-throw', () => {
-  function makeMockSink(): CronEventSink {
-    return { write: vi.fn() } as unknown as CronEventSink;
-  }
-
   describe('CronRunner handler sync throw', () => {
-    let sink: CronEventSink;
-
     beforeEach(() => {
       vi.useFakeTimers({ now: new Date(2026, 3, 21, 10, 30, 0) });
-      sink = makeMockSink();
     });
 
     afterEach(() => {
@@ -33,30 +24,53 @@ describe('handler-sync-throw', () => {
       vi.useRealTimers();
     });
 
-    it('handler sync throw 自动转 reject + audit JOB_ERROR + running 清空', async () => {
+    // @verifies Cron-ISOLATE
+    it('handler sync throw 转 reject 写 JOB_ERROR，且同 tick 后续任务仍执行、同周期不重试', async () => {
       const handler = vi.fn(() => {
         throw new Error('sync');
       });
-      const job: CronJob = {
-        name: 'sync-throw',
-        enabled: true,
-        schedule: { type: 'hourly' },
-        handler,
-      };
-      const runner = new CronRunner([job], sink);
+      const sibling = vi.fn(async () => {});
+      const sink = { write: vi.fn() };
+      const runner = new CronRunner([
+        {
+          name: 'sync-throw',
+          enabled: true,
+          schedule: { type: 'hourly' },
+          handler,
+        },
+        {
+          name: 'sibling',
+          enabled: true,
+          schedule: { type: 'hourly' },
+          handler: sibling,
+        },
+      ], sink);
 
       runner.tick();
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(sibling).toHaveBeenCalledTimes(1);
       await Promise.resolve();
-      await vi.runAllTicks();
+      await vi.advanceTimersByTimeAsync(0);
 
       expect(sink.write).toHaveBeenCalledWith(
         CRON_AUDIT_EVENTS.JOB_ERROR,
         'job=sync-throw',
-        expect.stringContaining('run_key='),
+        expect.stringMatching(/^run_key=/),
         'error=sync',
       );
 
-      expect((runner as unknown as { running: Set<string> }).running.has('sync-throw')).toBe(false);
+      runner.tick();
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(sibling).toHaveBeenCalledTimes(1);
+
+      vi.setSystemTime(new Date(2026, 3, 21, 11, 30, 0));
+      runner.tick();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(handler).toHaveBeenCalledTimes(2);
+      expect(sibling).toHaveBeenCalledTimes(2);
+
+      const final = await runner.stop();
+      expect(final).toMatchObject({ work: 'quiesced', pending: [] });
     });
   });
 });
@@ -121,24 +135,13 @@ describe('handler-real-abort', () => {
    *
    * 反向证明：
    *   1. timeout 触发后 controller.abort() 真 fire (signal.aborted === true)
-   *   2. stuck watchdog 路径再次 abort idempotent + cleanup controller map
-   *   3. late settle 后 controller map 清干净 (no leak)
-   *   4. normal complete 后 controller map 也清干净
+   *   2. stuck watchdog 路径后 handler 未真实结束前跨周期仍不重入
+   *   3. late settle 后下一小时可自然再次调度
+   *   4. normal complete 后下一小时可自然再次调度
    */
 
-  /**
-   * Promise barrier releases for mock handler delays under fake timers.
-   * Released explicitly by tests, removing wall-clock dependency.
-   */
-  let overTimeoutRelease: (() => void) | undefined;
-  let fastHandlerRelease: (() => void) | undefined;
-
-  function makeMockSink(): CronEventSink & { events: Array<[string, ...string[]]> } {
-    const events: Array<[string, ...string[]]> = [];
-    return {
-      write: vi.fn((type: string, ...cols: string[]) => events.push([type, ...cols])),
-      events,
-    } as unknown as CronEventSink & { events: Array<[string, ...string[]]> };
+  function makeMockSink() {
+    return { write: vi.fn() };
   }
 
   describe('cron handler real abort (phase 1232 r132 C)', () => {
@@ -150,109 +153,137 @@ describe('handler-real-abort', () => {
       vi.useRealTimers();
     });
 
-    // 反向 1: timeout 后 signal.aborted === true + audit HANDLER_ABORTED context=timeout
+    // @verifies Cron-ABORT
     it('timeout 路径真 abort signal + audit HANDLER_ABORTED context=timeout', async () => {
       const sink = makeMockSink();
       let capturedSignal: AbortSignal | undefined;
+      let overTimeoutRelease!: () => void;
+      const slowHandler = vi.fn(async (signal?: AbortSignal) => {
+        capturedSignal = signal;
+        await new Promise<void>(r => { overTimeoutRelease = r; });
+      });
       const job: CronJob = {
         name: 'slow-job',
         enabled: true,
         schedule: { type: 'hourly' },
         timeoutMs: CRON_TICK_INTERVAL_MS,
-        handler: async (signal?: AbortSignal) => {
-          capturedSignal = signal;
-          await new Promise<void>(r => { overTimeoutRelease = r; });  // barrier: outlive timeoutMs
-        },
+        handler: slowHandler,
       };
       const runner = new CronRunner([job], sink);
       runner.tick();
-      await vi.advanceTimersByTimeAsync(CRON_TICK_INTERVAL_MS);  // 等 timeout fire
+      await vi.advanceTimersByTimeAsync(CRON_TICK_INTERVAL_MS);
+
       expect(capturedSignal?.aborted).toBe(true);
-      overTimeoutRelease!();
-      expect(
-        sink.events.find(
-          e => e[0] === CRON_AUDIT_EVENTS.HANDLER_ABORTED && e.some(c => c.includes('context=timeout'))
-        )
-      ).toBeDefined();
-      runner.stop();
+      expect(sink.write).toHaveBeenCalledWith(
+        CRON_AUDIT_EVENTS.HANDLER_TIMEOUT,
+        'job=slow-job',
+        expect.stringMatching(/^run_key=/),
+        `timeout_ms=${CRON_TICK_INTERVAL_MS}`,
+      );
+      expect(sink.write).toHaveBeenCalledWith(
+        CRON_AUDIT_EVENTS.HANDLER_ABORTED,
+        'job=slow-job',
+        expect.stringMatching(/^run_key=/),
+        'context=timeout',
+      );
+
+      // 取消请求不等于终止证明：未真实 settle 前跨小时 tick 仍不重入
+      vi.setSystemTime(new Date(2026, 5, 25, 11, 0, 0));
+      runner.tick();
+      expect(slowHandler).toHaveBeenCalledTimes(1);
+
+      overTimeoutRelease();
+      const final = await runner.stop();
+      expect(final).toMatchObject({ work: 'quiesced', pending: [] });
     });
 
-    // 反向 2: Phase 1073 stuck watchdog 只 audit HANDLER_STUCK，不改变互斥状态、不清理 controller
-    it('stuck watchdog 路径 audit HANDLER_STUCK + 标记 degraded + 不释放 controller', async () => {
+    it('stuck watchdog 路径 audit HANDLER_STUCK + 未 settle 前跨周期仍阻塞', async () => {
       const sink = makeMockSink();
+      const stuckHandler = vi.fn(() => new Promise<void>(() => {}));
       const job: CronJob = {
         name: 'stuck-job',
         enabled: true,
         schedule: { type: 'hourly' },
         timeoutMs: CRON_TICK_INTERVAL_MS,
-        handler: async () => new Promise(() => {}),  // 永不 settle
+        handler: stuckHandler,
       };
       const runner = new CronRunner([job], sink);
       runner.tick();
-      // 等 timeout fire
       await vi.advanceTimersByTimeAsync(CRON_TICK_INTERVAL_MS);
-      // 模拟 10+ ticks stuck 后 watchdog
       for (let i = 0; i < 12; i++) runner.tick();
-      const stuckEvents = sink.events.filter(
-        e => e[0] === CRON_AUDIT_EVENTS.HANDLER_STUCK
+
+      const stuckEvents = sink.write.mock.calls.filter(
+        call => call[0] === CRON_AUDIT_EVENTS.HANDLER_STUCK
       );
-      expect(stuckEvents.length).toBe(1);
+      expect(stuckEvents).toHaveLength(1);
       expect(stuckEvents[0]).toContain('job=stuck-job');
-      // Phase 1073: 标记 degraded，controller/cancelling 仍持有直到 handler 真实 settle
-      expect((runner as any).stuckJobs.has('stuck-job')).toBe(true);
-      expect((runner as any)._activeAbortControllers.has('stuck-job')).toBe(true);
-      expect((runner as any).cancelling.has('stuck-job')).toBe(true);
-      runner.stop();
+      expect(stuckEvents[0]).toContain(`timeout_ms=${CRON_TICK_INTERVAL_MS}`);
+
+      vi.setSystemTime(new Date(2026, 5, 25, 11, 0, 0));
+      runner.tick();
+      expect(stuckHandler).toHaveBeenCalledTimes(1);
+
+      const snapshot = runner.requestStop().snapshot();
+      expect(snapshot.work).toBe('active');
+      expect(snapshot.pending[0]).toContain('job=stuck-job;run_key=');
     });
 
-    // 反向 3: late settle 后 controller map 清干净
-    it('late settle 路径 controller cleanup (no leak)', async () => {
+    it('late settle 路径真实收尾后下一小时自然恢复调度', async () => {
       const sink = makeMockSink();
       let resolveHandler: () => void = () => {};
+      const lateHandler = vi.fn(() => new Promise<void>(r => { resolveHandler = r; }));
       const job: CronJob = {
         name: 'late-job',
         enabled: true,
         schedule: { type: 'hourly' },
         timeoutMs: CRON_TICK_INTERVAL_MS,
-        handler: () => new Promise<void>(r => { resolveHandler = r; }),
+        handler: lateHandler,
       };
       const runner = new CronRunner([job], sink);
       runner.tick();
-      await vi.advanceTimersByTimeAsync(CRON_TICK_INTERVAL_MS);  // timeout fire
-      resolveHandler();  // late settle
+      await vi.advanceTimersByTimeAsync(CRON_TICK_INTERVAL_MS);
+      resolveHandler();
       await vi.advanceTimersByTimeAsync(0);
-      // controller map, cancelling, cancellingTicks all cleaned
-      expect((runner as any)._activeAbortControllers.has('late-job')).toBe(false);
-      expect((runner as any).cancelling.has('late-job')).toBe(false);
-      expect((runner as any).cancellingTicks.has('late-job')).toBe(false);
-      // 强制 re-fire（hourly schedule 同 key 不重触发 / 手动清 lastRunKey 验证 reschedulable）
-      (runner as any).lastRunKey.delete('late-job');
+
+      expect(sink.write).toHaveBeenCalledWith(
+        CRON_AUDIT_EVENTS.JOB_LATE_SETTLED,
+        'job=late-job',
+        expect.stringMatching(/^run_key=/),
+        expect.stringMatching(/^late_settle_ms=/),
+      );
+
+      vi.setSystemTime(new Date(2026, 5, 25, 11, 0, 0));
       runner.tick();
-      expect((runner as any).running.has('late-job')).toBe(true);
-      runner.stop();
+      expect(lateHandler).toHaveBeenCalledTimes(2);
+      resolveHandler();
+      await vi.advanceTimersByTimeAsync(0);
+      const final = await runner.stop();
+      expect(final).toMatchObject({ work: 'quiesced', pending: [] });
     });
 
-    // 反向 4: normal complete 后 controller map 清干净
-    it('normal complete 路径 controller cleanup (no leak)', async () => {
+    it('normal complete 路径真实收尾后下一小时自然恢复调度', async () => {
       const sink = makeMockSink();
-      let handlerRan = false;
+      let releaseFast: () => void = () => {};
+      const fastHandler = vi.fn(() => new Promise<void>(r => { releaseFast = r; }));
       const job: CronJob = {
         name: 'fast-job',
         enabled: true,
         schedule: { type: 'hourly' },
-        handler: async () => {
-          handlerRan = true;
-          await new Promise<void>(r => { fastHandlerRelease = r; });
-        },
+        handler: fastHandler,
       };
       const runner = new CronRunner([job], sink);
       runner.tick();
-      fastHandlerRelease!();
-      await vi.advanceTimersByTimeAsync(0);  // 等 handler 完成
-      expect(handlerRan).toBe(true);
-      expect((runner as any)._activeAbortControllers.has('fast-job')).toBe(false);
-      expect((runner as any).running.has('fast-job')).toBe(false);
-      runner.stop();
+      releaseFast();
+      await vi.advanceTimersByTimeAsync(0);
+
+      vi.setSystemTime(new Date(2026, 5, 25, 11, 0, 0));
+      runner.tick();
+      expect(fastHandler).toHaveBeenCalledTimes(2);
+      releaseFast();
+      await vi.advanceTimersByTimeAsync(0);
+      const final = await runner.stop();
+      expect(final).toMatchObject({ work: 'quiesced', pending: [] });
+      expect(sink.write.mock.calls.filter(call => call[0] === CRON_AUDIT_EVENTS.HANDLER_TIMEOUT)).toHaveLength(0);
     });
   });
 });
