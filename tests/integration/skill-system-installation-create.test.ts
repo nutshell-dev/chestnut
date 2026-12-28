@@ -56,6 +56,7 @@ describe('Phase 2340 Step D integration: create-only directory installation', ()
   });
 
   // @verifies SkillSystem-INSTALL-COPY-FIDELITY
+  // @verifies SkillSystem-AUDIT-CORRELATION
   it('local install creates an independently editable copy with exact source bytes and a real audit event', async () => {
     expect(fs.readFileSync(path.join(userTarget, 'SKILL.md'), 'utf8')).toBe(sourceBytes);
     expect(fs.readFileSync(path.join(userTarget, 'asset.txt'), 'utf8')).toBe('exact asset bytes\n');
@@ -63,6 +64,13 @@ describe('Phase 2340 Step D integration: create-only directory installation', ()
     fs.writeFileSync(path.join(userTarget, 'asset.txt'), 'edited delivered copy\n');
     expect(fs.readFileSync(path.join(sourceDir, 'asset.txt'), 'utf8')).toBe('exact asset bytes\n');
     expect(fs.readFileSync(path.join(userTarget, 'asset.txt'), 'utf8')).toBe('edited delivered copy\n');
-    expect((await readAudit(io)).some(record => record.type === 'skill_install_completed')).toBe(true);
+    const installRecords = (await readAudit(io)).filter(record => record.type.startsWith('skill_install_'));
+    expect(installRecords.map(record => record.type)).toEqual([
+      'skill_install_requested', 'skill_install_source_fixed', 'skill_install_target',
+      'skill_install_cleanup', 'skill_install_completed',
+    ]);
+    const requestIds = installRecords.map(record => record.cols[0]);
+    expect(requestIds[0]).toMatch(/^request_id=.+/);
+    expect(new Set(requestIds).size).toBe(1);
   });
 });

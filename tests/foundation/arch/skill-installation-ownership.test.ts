@@ -24,21 +24,18 @@ import {
 import * as fs from 'node:fs';
 
 describe('phase 2304 Step G: SkillSystem installation ownership surface', () => {
-  // @verifies SkillSystem-ENTRY-BOUNDARY
-  it('SkillSystem has no reverse imports into CLI/core/assembly/daemon layers', () => {
+  // @verifies SkillSystem-DEPENDENCIES
+  it('SkillSystem uses only fixed lower-layer dependencies without reverse imports', () => {
     const offenders: string[] = [];
-    const forbiddenDirs = [
-      path.join(ROOT, 'src', 'cli'),
-      path.join(ROOT, 'src', 'core'),
-      path.join(ROOT, 'src', 'assembly'),
-      path.join(ROOT, 'src', 'daemon'),
-      path.join(ROOT, 'src', 'viewport'),
-      path.join(ROOT, 'src', 'watchdog'),
-    ];
+    const allowedDirs = [
+      'fs', 'process-exec', 'audit', 'node-utils', 'messaging', 'tools', 'tool-protocol',
+    ].map((dir) => path.join(ROOT, 'src', 'foundation', dir));
+    allowedDirs.push(path.join(ROOT, 'src', 'templates', 'messages'));
     for (const file of walk(SKILL_SYSTEM_DIR)) {
       for (const specifier of moduleSpecifiers(file)) {
         const resolved = resolveLocal(file, specifier);
-        if (resolved !== undefined && forbiddenDirs.some((dir) => isInside(resolved, dir))) {
+        if (resolved !== undefined && !isInside(resolved, SKILL_SYSTEM_DIR)
+            && !allowedDirs.some((dir) => isInside(resolved, dir))) {
           offenders.push(`${path.relative(ROOT, file)} -> ${specifier}`);
         }
       }
@@ -46,7 +43,7 @@ describe('phase 2304 Step G: SkillSystem installation ownership surface', () => 
     expect(offenders).toEqual([]);
   });
 
-  // @verifies SkillSystem-ENTRY-BOUNDARY
+  // @verifies SkillSystem-DEPENDENCIES
   it('SkillSystem does not own upper-layer identity or claw directory lookups', () => {
     const forbidden = /\b(MOTION_CLAW_ID|getClawDir|getChestnutRoot|getNamedSubrootDir)\b/;
     const offenders = walk(SKILL_SYSTEM_DIR)
@@ -55,7 +52,7 @@ describe('phase 2304 Step G: SkillSystem installation ownership surface', () => 
     expect(offenders).toEqual([]);
   });
 
-  // @verifies SkillSystem-ENTRY-BOUNDARY
+  // Consumer-side deep-import check; constrains external callers, not SkillSystem's barrel contract.
   it('production modules outside SkillSystem do not deep import protocol internals', () => {
     const forbidden = [
       path.join(SKILL_SYSTEM_DIR, 'installation-protocol.ts'),
@@ -91,7 +88,10 @@ describe('phase 2304 Step G: SkillSystem installation ownership surface', () => 
     ]) {
       expect(exported.has(name), `barrel must not export ${name}`).toBe(false);
     }
-    for (const name of ['SKILLS_DIR_DEFAULT', 'BUNDLED_SKILLS_DIR_NAME', 'createSkillInstallations', 'SkillInstallationError']) {
+    for (const name of [
+      'SkillSystem', 'createSkillSystem', 'createSkillTool', 'createSkillInstallations',
+      'validateSkillDirectory', 'SkillInstallationError', 'SKILLS_DIR_DEFAULT', 'BUNDLED_SKILLS_DIR_NAME',
+    ]) {
       expect(exported.has(name), `barrel must keep ${name}`).toBe(true);
     }
   });

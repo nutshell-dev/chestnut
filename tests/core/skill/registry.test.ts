@@ -55,6 +55,7 @@ describe('SkillSystem', () => {
 
   describe('loadAll', () => {
     // @verifies SkillSystem-LOAD-SNAPSHOT
+    // @verifies SkillSystem-LOAD-AUDIT
     it('skillsDir 不存在 → 发 skill_dir_not_found audit 后 return', async () => {
       const registry = new SkillSystem(io, SKILLS_DIR_DEFAULT, audit);
       await registry.loadAll();
@@ -76,6 +77,7 @@ describe('SkillSystem', () => {
     });
 
     // @verifies SkillSystem-LOAD-SNAPSHOT
+    // @verifies SkillSystem-LOAD-AUDIT
     it('2 skill 正常加载 → 发 skill_registry_loaded count=2', async () => {
       await writeSkill('skills/skill-a', { name: 'alpha', description: 'Alpha desc', version: '1.0.0' });
       await writeSkill('skills/skill-b', { name: 'beta', description: 'Beta desc', version: '2.0.0' });
@@ -84,10 +86,11 @@ describe('SkillSystem', () => {
       expect(registry.listMeta()).toHaveLength(2);
       const records = await readAudit(io);
       const loaded = records.find(record => record.type === 'skill_registry_loaded');
-      expect(loaded?.cols[1]).toBe('count=2');
+      expect(loaded?.cols).toEqual(['skills_dir=skills', 'count=2']);
     });
 
     // @verifies SkillSystem-LOAD-SNAPSHOT
+    // @verifies SkillSystem-LOAD-AUDIT
     it('单技能 register 失败 → skill_load_failed + continue', async () => {
       await writeSkill('skills/skill-a', { name: 'alpha', description: 'A', version: '1.0.0' });
       await writeSkill('skills/skill-b', { name: 'Bad_Name', description: 'B', version: '1.0.0' });
@@ -101,7 +104,8 @@ describe('SkillSystem', () => {
       expect(failed?.cols[0]).toMatch(/^skill_dir=skills\/skill-b/);
       expect(failed?.cols[1]).toBe('skills_dir=skills');
       expect(failed?.cols[2]).toMatch(/^error=/);
-      expect(records.some(record => record.type === 'skill_registry_loaded')).toBe(true);
+      const loaded = records.find(record => record.type === 'skill_registry_loaded');
+      expect(loaded?.cols).toEqual(['skills_dir=skills', 'count=1']);
     });
   });
 
@@ -155,12 +159,17 @@ describe('SkillSystem', () => {
 
   describe('loadFull', () => {
     // @verifies SkillSystem-ON-DEMAND-READ
-    it('已注册 → 返回 SKILL.md 完整内容', async () => {
+    // @verifies SkillSystem-LOAD-AUDIT
+    it('已注册 → 返回 SKILL.md 完整内容且按需读取不写审计', async () => {
       const fullContent = makeSkillMd({ name: 'eta', description: 'E', version: '1.0.0' });
       await io.writeAtomic('skills/eta/SKILL.md', fullContent);
       const registry = new SkillSystem(io, SKILLS_DIR_DEFAULT, audit);
-      await registry.register('skills/eta');
-      expect(await registry.loadFull('eta')).toBe(fullContent);
+      await registry.loadAll();
+      const before = await readAudit(io);
+      for (let read = 0; read < 3; read += 1) {
+        expect(await registry.loadFull('eta')).toBe(fullContent);
+      }
+      expect(await readAudit(io)).toEqual(before);
     });
 
     // @verifies SkillSystem-ON-DEMAND-READ
