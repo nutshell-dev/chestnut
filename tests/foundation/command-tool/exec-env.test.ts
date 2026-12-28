@@ -1,47 +1,49 @@
 import { makeTestAgentAccess } from '../../helpers/agent-access.js';
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import { createExecTool } from '../../../src/foundation/command-tool/exec.js';
+import {
+  AGENT_INVOCATION_ENV,
+  decodeAgentInvocation,
+} from '../../../src/foundation/command-tool/env.js';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
-import * as path from 'path';
-import * as os from 'os';
+import * as path from 'node:path';
 import * as fs from 'node:fs';
-import { randomUUID } from 'crypto';
+import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 import { printEnvCommand, printEnvPairCommand } from './platform-commands.js';
 
 describe('exec tool env injection', () => {
-  let lastDir: string;
+  let dir: string;
 
-  afterEach(() => {
-    if (lastDir) {
-      try {
-        fs.rmSync(lastDir, { recursive: true, force: true });
-      } catch (e: any) {
-        if (e?.code !== 'ENOENT') throw e;
-      }
-      lastDir = '';
-    }
+  beforeEach(async () => {
+    dir = await createTrackedTempDir('exec-env-');
   });
 
-  async function makeCtx(subagentTaskId?: string, clawId = 'test-claw') {
-    // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
-    const dir = path.join(os.tmpdir(), `exec-env-test-${randomUUID()}`);
-    lastDir = dir;
-    const fs = new NodeFileSystem({ baseDir: dir });
-    await fs.ensureDir('.');
+  afterEach(async () => {
+    await cleanupTempDir(dir);
+  });
+
+  async function makeCtx(
+    subagentTaskId?: string,
+    clawId = 'test-claw',
+    access = makeTestAgentAccess({ subject: clawId }),
+  ) {
+    const clawDir = dir;
+    const workspaceDir = path.join(clawDir, 'clawspace');
+    await fs.promises.mkdir(workspaceDir, { recursive: true });
+    const fsImpl = new NodeFileSystem({ baseDir: clawDir });
+    await fsImpl.ensureDir('.');
     const ctx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
+      access,
       clawId,
-      clawDir: dir,
+      clawDir,
       profile: 'full',
-      callerType: 'spawn_subagent',
-      fs,
-      maxSteps: 10,
-      workspaceDir: dir,
-      syncDir: path.join(dir, 'tasks/sync'),
+      fs: fsImpl,
+      workspaceDir,
+      syncDir: path.join(clawDir, 'tasks', 'sync'),
       subagentTaskId,
-    } as any);
-    return { ctx, dir };
+    });
+    return { ctx, dir: clawDir };
   }
 
   // @verifies CommandTool-AGENT-ENV
@@ -100,5 +102,27 @@ describe('exec tool env injection', () => {
     );
     expect(result.success).toBe(true);
     expect((result.content as string).trim()).toBe('spawn-abc/spawn-abc');
+  });
+
+  it('CHESTNUT_AGENT_INVOCATION switches with each ctx clawId/access without reusing old values', async () => {
+    // @verifies CommandTool-ACCESS-PROPAGATION
+    const tool = createExecTool();
+    const firstAccess = makeTestAgentAccess({ subject: 'motion' });
+    const secondAccess = makeTestAgentAccess({ subject: 'other-claw' });
+    const { ctx: firstCtx } = await makeCtx(undefined, 'first-claw', firstAccess);
+    const { ctx: secondCtx } = await makeCtx('task-2', 'second-claw', secondAccess);
+
+    const first = await tool.execute({ command: printEnvCommand(AGENT_INVOCATION_ENV) }, firstCtx);
+    const second = await tool.execute({ command: printEnvCommand(AGENT_INVOCATION_ENV) }, secondCtx);
+    expect(first.success).toBe(true);
+    expect(second.success).toBe(true);
+    expect(decodeAgentInvocation(first.content.trim())).toEqual({
+      actorId: 'first-claw',
+      access: firstAccess,
+    });
+    expect(decodeAgentInvocation(second.content.trim())).toEqual({
+      actorId: 'second-claw',
+      access: secondAccess,
+    });
   });
 });

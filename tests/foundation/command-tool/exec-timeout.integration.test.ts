@@ -9,22 +9,23 @@ import { makeTestAgentAccess } from '../../helpers/agent-access.js';
  * Belongs to integration-process project — uses real subprocess with sleep.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import * as path from 'path';
-import { promises as fs } from 'fs';
+import * as path from 'node:path';
+import { promises as fs } from 'node:fs';
 
 import { createExecTool } from '../../../src/foundation/command-tool/exec.js';
+import { COMMAND_TOOL_AUDIT_EVENTS } from '../../../src/foundation/command-tool/audit-events.js';
 import { createClawPermissionChecker } from '../../../src/core/permissions/claw-permissions.js';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
-import { createOutboxWriter, OutboxWriter } from '../../../src/foundation/messaging/index.js';
-import { MESSAGING_WRITER_LIMITS_DEFAULT } from '../../../src/foundation/messaging/index.js';
+import { createAuditWriter } from '../../../src/foundation/audit/index.js';
+import { createAuditReader } from '../../../src/foundation/audit/reader.js';
 import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
 import { ToolExecutorImpl } from '../../../src/foundation/tools/executor.js';
-import { makeAudit, makeMockAudit } from '../../helpers/audit.js';
-import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 import { PROCESS_EXEC_TIMEOUT_MIN_MS } from '../../../src/foundation/process-exec/index.js';
 import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 
+type AuditEventTuple = [string, ...string[]];
 
 function parseOwnedSleepPid(raw: string): number {
   const pid = Number(raw.trim());
@@ -45,6 +46,16 @@ function isAlivePid(pid: number): boolean {
 
 function quotePosixPath(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+function expectTerminationFactCols(cols: string[], trigger: 'timeout' | 'abort'): void {
+  expect(cols).toContain('clawId=test-claw');
+  expect(cols).toContain('status=gone');
+  expect(cols).toContain(`trigger=${trigger}`);
+  expect(cols).toContain('term_sent=true');
+  expect(cols.some(c => /^kill_sent=(true|false)$/.test(c))).toBe(true);
+  expect(cols.some(c => /^leader_pid=\d+$/.test(c))).toBe(true);
+  expect(cols.some(c => /^process_group_id=\d+$/.test(c))).toBe(true);
 }
 
 describe('owned sleep PID parsing contract', () => {
@@ -69,33 +80,57 @@ describe('owned sleep PID parsing contract', () => {
 
 describe('exec tool real timeout', () => {
   let tempDir: string;
-  let mockFs: NodeFileSystem;
+  let auditDir: string;
+  let clawFs: NodeFileSystem;
+  let auditFs: NodeFileSystem;
+  let audit: ReturnType<typeof createAuditWriter>;
   let ctx: ExecContextImpl;
-  let auditEvents: Array<[string, ...(string | number)[]]>;
 
   beforeEach(async () => {
-    tempDir = await createTempDir("exec-timeout '");
-    await fs.mkdir(path.join(tempDir, 'clawspace'), { recursive: true });
-    mockFs = new NodeFileSystem({ baseDir: tempDir });
-    const outboxWriter: OutboxWriter = createOutboxWriter('test-claw', tempDir, mockFs, makeAudit().audit, MESSAGING_WRITER_LIMITS_DEFAULT);
-    const audit = makeAudit();
-    auditEvents = audit.events;
+    tempDir = await createTrackedTempDir("exec-timeout '");
+    auditDir = await createTrackedTempDir('exec-timeout-audit-');
+    const workspaceDir = path.join(tempDir, 'clawspace');
+    await fs.mkdir(workspaceDir, { recursive: true });
+    clawFs = new NodeFileSystem({ baseDir: tempDir });
+    auditFs = new NodeFileSystem({ baseDir: auditDir });
+    audit = createAuditWriter(auditFs, 'audit.tsv', null);
     ctx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
+      access: makeTestAgentAccess({ subject: 'test-claw' }),
       clawId: 'test-claw',
       clawDir: tempDir,
+      workspaceDir,
       syncDir: path.join(tempDir, 'tasks', 'sync'),
       profile: 'full',
-      fs: mockFs,
+      fs: clawFs,
       fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: new NodeFileSystem({ baseDir: tempDir }) }),
-      auditWriter: audit.audit,
+      permissionChecker: createClawPermissionChecker({
+        audit,
+        clawDir: tempDir,
+        strict: true,
+        fs: new NodeFileSystem({ baseDir: tempDir }),
+      }),
+      auditWriter: audit,
     });
   });
 
   afterEach(async () => {
+    const outcome = await audit.disposeWithOutcome();
+    expect(outcome.observations.length).toBeGreaterThan(0);
+    expect(outcome.observations.every(o => o.kind === 'completed')).toBe(true);
     await cleanupTempDir(tempDir);
+    await cleanupTempDir(auditDir);
   });
+
+  async function readAuditEvents(): Promise<AuditEventTuple[]> {
+    const reader = createAuditReader(auditFs, 'audit.tsv');
+    try {
+      const events: AuditEventTuple[] = [];
+      for await (const rec of reader.read()) events.push([rec.type, ...rec.cols]);
+      return events;
+    } finally {
+      reader.close();
+    }
+  }
 
   it('real timeout captures partial output, killed state, and command in result', async () => {
     // printf partial output then block for 5s → clamped to 1000ms → SIGTERM
@@ -115,6 +150,7 @@ describe('exec tool real timeout', () => {
   });
 
   it('real timeout cleans up same-group descendants and audits termination facts (反向 1)', async () => {
+    // @verifies CommandTool-TERMINATION-AUDIT
     const pidFile = path.join(tempDir, 'clawspace', 'sleep.pid');
     const tool = createExecTool();
     const result = await tool.execute({
@@ -131,17 +167,14 @@ describe('exec tool real timeout', () => {
     expect(isAlivePid(sleepPid)).toBe(false);
 
     // L2-owned audit carries the L1 facts (status/trigger/signals/identity).
-    const termEvents = auditEvents.filter(([t]) => t === 'exec_termination');
+    const auditEvents = await readAuditEvents();
+    const termEvents = auditEvents.filter(([t]) => t === COMMAND_TOOL_AUDIT_EVENTS.EXEC_TERMINATION);
     expect(termEvents).toHaveLength(1);
-    const cols = termEvents[0].slice(1).map(String);
-    expect(cols).toContain('status=gone');
-    expect(cols).toContain('trigger=timeout');
-    expect(cols).toContain('term_sent=true');
-    expect(cols.some((c) => c.startsWith('leader_pid='))).toBe(true);
-    expect(cols.some((c) => c.startsWith('process_group_id='))).toBe(true);
+    expectTerminationFactCols(termEvents[0].slice(1), 'timeout');
   });
 
   it('executor timeout waits for exec cleanup barrier before returning (反向 1)', async () => {
+    // @verifies CommandTool-TERMINATION-AUDIT
     const pidFile = path.join(tempDir, 'clawspace', 'sleep.pid');
     const registry = new ToolRegistryImpl();
     registry.register(createExecTool());
@@ -161,13 +194,36 @@ describe('exec tool real timeout', () => {
     const sleepPid = parseOwnedSleepPid(await fs.readFile(pidFile, 'utf8'));
     expect(isAlivePid(sleepPid)).toBe(false);
 
+    const auditEvents = await readAuditEvents();
     const toolExec = auditEvents.filter(([t]) => t === 'tool_exec');
     expect(toolExec).toHaveLength(1);
-    expect(toolExec[0].map(String)).toContain('cleanup=settled');
+    expect(toolExec[0].slice(1)).toContain('cleanup=settled');
 
-    const termEvents = auditEvents.filter(([t]) => t === 'exec_termination');
+    const termEvents = auditEvents.filter(([t]) => t === COMMAND_TOOL_AUDIT_EVENTS.EXEC_TERMINATION);
     expect(termEvents).toHaveLength(1);
-    expect(termEvents[0].map(String)).toContain('trigger=abort');
-    expect(termEvents[0].map(String)).toContain('status=gone');
+    expectTerminationFactCols(termEvents[0].slice(1), 'abort');
+  });
+
+  it('writes zero exec_termination events and no cleanup hint without termination facts', async () => {
+    // @verifies CommandTool-TERMINATION-AUDIT
+    const tool = createExecTool();
+    const nonZero = await tool.execute({
+      command: `"${process.execPath}" -e "process.exit(1)"`,
+    }, ctx);
+    const missingCwd = path.join(tempDir, 'definitely-missing-cwd');
+    const spawnFailure = await tool.execute({
+      command: 'echo hi',
+      cwd: missingCwd,
+    }, ctx);
+
+    expect(nonZero.success).toBe(true);
+    expect(nonZero.content).toContain('[exit 1]');
+    expect(nonZero.content).not.toContain('[cleanup]:');
+    expect(spawnFailure.success).toBe(false);
+    expect(spawnFailure.content).not.toContain('[cleanup]:');
+
+    const auditEvents = await readAuditEvents();
+    expect(auditEvents.filter(([t]) => t === COMMAND_TOOL_AUDIT_EVENTS.EXEC_TERMINATION)).toHaveLength(0);
   });
 });
+
