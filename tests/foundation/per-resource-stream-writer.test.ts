@@ -8,34 +8,56 @@ import {
 } from '../../src/foundation/stream/index.js';
 import { PerResourceStreamWriter } from '../../src/foundation/stream/per-resource-writer.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
-import { createAuditWriter, type AuditLog } from '../../src/foundation/audit/index.js';
+import { createAuditWriter } from '../../src/foundation/audit/index.js';
+import { createAuditReader } from '../../src/foundation/audit/reader.js';
+import { STREAM_AUDIT_EVENTS } from '../../src/foundation/stream/audit-events.js';
+
+type AuditTuple = [string, ...string[]];
 
 describe('PerResourceStreamWriter', () => {
-  let tempDir: string;
+  let dataDir: string;
+  let auditDir: string;
   let fs: NodeFileSystem;
-  let audit: AuditLog;
-  let auditPath: string;
+  let auditFs: NodeFileSystem;
+  let audit: ReturnType<typeof createAuditWriter>;
   let streamPath: string;
 
   beforeEach(async () => {
-    tempDir = await createTrackedTempDir('per-resource-stream-');
-    fs = new NodeFileSystem({ baseDir: tempDir });
-    auditPath = nativePath.join(tempDir, 'audit.tsv');
-    audit = createAuditWriter(fs, 'audit.tsv');
-    streamPath = nativePath.join(tempDir, 'sub', STREAM_FILE);
+    dataDir = await createTrackedTempDir('per-resource-stream-data-');
+    auditDir = await createTrackedTempDir('per-resource-stream-audit-');
+    fs = new NodeFileSystem({ baseDir: dataDir });
+    auditFs = new NodeFileSystem({ baseDir: auditDir });
+    audit = createAuditWriter(auditFs, 'audit.tsv', null);
+    streamPath = nativePath.join(dataDir, 'sub', STREAM_FILE);
     fs.ensureDirSync('sub');
   });
 
   afterEach(async () => {
-    await cleanupTempDir(tempDir);
+    try {
+      expect(audit.disposeWithOutcome().observations.every(o => o.kind === 'completed')).toBe(true);
+    } finally {
+      await cleanupTempDir(dataDir);
+      await cleanupTempDir(auditDir);
+    }
   });
 
+  async function readAudit(): Promise<AuditTuple[]> {
+    const reader = createAuditReader(auditFs, 'audit.tsv');
+    try {
+      const out: AuditTuple[] = [];
+      for await (const rec of reader.read()) out.push([rec.type, ...rec.cols]);
+      return out;
+    } finally {
+      reader.close();
+    }
+  }
+
   // @verifies Stream-RESOURCE-APPEND
-  it('appends JSONL line per event (phase 1152 G.1: void signature)', () => {
+  it('appends JSONL line per event without extra identity fields and returns void', () => {
     const w = createPerResourceStreamWriter(fs, `sub/${STREAM_FILE}`, audit);
     expect(w).toBeInstanceOf(PerResourceStreamWriter);
-    expect(() => w.write({ ts: 100, type: 'task_attempt_start', taskId: 'T1' })).not.toThrow();
-    expect(() => w.write({ ts: 200, type: 'thinking_delta', delta: 'hi' })).not.toThrow();
+    expect(w.write({ ts: 100, type: 'task_attempt_start', taskId: 'T1' })).toBeUndefined();
+    expect(w.write({ ts: 200, type: 'thinking_delta', delta: 'hi' })).toBeUndefined();
     const content = nativeFs.readFileSync(streamPath, 'utf-8');
     const lines = content.trim().split('\n');
     expect(lines).toHaveLength(2);
@@ -43,24 +65,43 @@ describe('PerResourceStreamWriter', () => {
     expect(JSON.parse(lines[1])).toEqual({ ts: 200, type: 'thinking_delta', delta: 'hi' });
   });
 
-  // @verifies Stream-RESOURCE-ERROR
-  it('emits APPEND_FAILED on write error (phase 1152 G.1: void signature)', () => {
-    // 传绝对路径超出 baseDir → resolveAndCheck 抛 PermissionError
-    const w = createPerResourceStreamWriter(fs, '/outside/base/stream.jsonl', audit);
-    expect(() => w.write({ ts: 100, type: 'task_started', taskId: 'T2' })).not.toThrow();
-    const auditContent = nativeFs.readFileSync(auditPath, 'utf-8');
-    expect(auditContent).toMatch(/stream_append_failed/);
-    expect(auditContent).toMatch(/path=\/outside\/base\/stream\.jsonl/);
-    expect(auditContent).toMatch(/type=task_started/);
-  });
-
   // @verifies Stream-RESOURCE-APPEND
   it('does not require open()/close() lifecycle', () => {
     const w = createPerResourceStreamWriter(fs, `sub/${STREAM_FILE}`, audit);
-    // 任何 open/close 方法都不应在公共接口（结构性、tsc 编译期保障）
     expect('open' in w).toBe(false);
     expect('close' in w).toBe(false);
-    // 即用即写、不抛
-    expect(() => w.write({ ts: 100, type: 'turn_start' })).not.toThrow();
+    expect(w.write({ ts: 100, type: 'turn_start' })).toBeUndefined();
+    expect(nativeFs.readFileSync(streamPath, 'utf-8').trim().split('\n')).toHaveLength(1);
+  });
+
+  // @verifies Stream-RESOURCE-ERROR
+  // @verifies Stream-APPEND-FAILURE
+  it('emits APPEND_FAILED with target path, non-empty reason and body on out-of-base write failure', async () => {
+    const w = createPerResourceStreamWriter(fs, '/outside/base/stream.jsonl', audit);
+    const res = w.write({ ts: 100, type: 'task_started', taskId: 'T2' });
+    expect(res).toBeUndefined();
+
+    const failed = (await readAudit()).filter(e => e[0] === STREAM_AUDIT_EVENTS.APPEND_FAILED);
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toEqual(expect.arrayContaining(['path=/outside/base/stream.jsonl', 'type=task_started']));
+    expect(failed[0].some(c => c.startsWith('reason=') && c.length > 'reason='.length)).toBe(true);
+    const bodyCol = failed[0].find(c => c.startsWith('body='));
+    expect(bodyCol).toBeDefined();
+    expect(bodyCol).toContain('"taskId":"T2"');
+  });
+
+  // @verifies Stream-APPEND-FAILURE
+  // @verifies Stream-RESOURCE-ERROR
+  it('emits APPEND_FAILED on real EISDIR directory collision for relative path', async () => {
+    fs.ensureDirSync(`sub/${STREAM_FILE}`);
+    const w = createPerResourceStreamWriter(fs, `sub/${STREAM_FILE}`, audit);
+    const res = w.write({ ts: 101, type: 'task_started', taskId: 'T3' });
+    expect(res).toBeUndefined();
+
+    const failed = (await readAudit()).filter(e => e[0] === STREAM_AUDIT_EVENTS.APPEND_FAILED);
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toEqual(expect.arrayContaining([`path=sub/${STREAM_FILE}`, 'type=task_started']));
+    expect(failed[0].some(c => c.startsWith('reason=') && c.length > 'reason='.length)).toBe(true);
+    expect(failed[0].find(c => c.startsWith('body='))).toContain('"taskId":"T3"');
   });
 });

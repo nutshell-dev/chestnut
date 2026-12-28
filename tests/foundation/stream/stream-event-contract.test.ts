@@ -83,6 +83,7 @@ void _providerAttemptFailed;
 void _taskStarted;
 
 describe('StreamEvent contract', () => {
+  // @verifies Stream-DEPENDENCIES
   it('协议层不含上层业务事件（分层拆件：agent 6 / task 3 / daemon 1 归各模块 const）', () => {
     expect(STREAM_EVENT_NAMES).not.toHaveProperty('TURN_START');
     expect(STREAM_EVENT_NAMES).not.toHaveProperty('LLM_START');
