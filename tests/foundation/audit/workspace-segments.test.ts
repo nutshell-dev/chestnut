@@ -129,28 +129,52 @@ describe('phase 1288 Step D: workspace audit segments', () => {
     }
   });
 
+  // @verifies AuditLog-PROBE-FAILURE
   it('probe 阶段失败（existsSync 抛错）：段状态 unreadable、typed issue 带 code', async () => {
     const eacces = Object.assign(new Error('permission denied'), { code: 'EACCES' });
-    const stubFs = {
-      existsSync: (p: string) => {
-        if (p === legacyPath()) throw eacces;
-        return false;
+    writeNew(row('2026-08-01T00:00:00Z', 2, 'new_a'));
+    const nodeFs = fsFactory(chestnutRoot);
+    let probeHits = 0;
+    const probeFs = new Proxy<FileSystem>(nodeFs, {
+      get(target, prop) {
+        if (prop === 'existsSync') {
+          return (p: string) => {
+            if (p === legacyPath()) {
+              probeHits++;
+              throw eacces;
+            }
+            return target.existsSync(p);
+          };
+        }
+        const value = Reflect.get(target, prop, target) as unknown;
+        return typeof value === 'function' ? value.bind(target) : value;
       },
-    } as unknown as FileSystem;
+    });
 
-    const segments = listWorkspaceAuditSegments(() => stubFs, chestnutRoot);
-    expect(segments[0]).toMatchObject({ origin: 'legacy', status: 'unreadable' });
+    const segments = listWorkspaceAuditSegments(() => probeFs, chestnutRoot);
+    expect(probeHits).toBe(1);
+    expect(segments[0]).toMatchObject({ origin: 'legacy', path: legacyPath(), status: 'unreadable' });
     expect(segments[0].status === 'unreadable' && segments[0].issue).toMatchObject({
+      origin: 'legacy',
+      path: legacyPath(),
       stage: 'probe',
       code: 'EACCES',
+      message: expect.stringContaining('permission denied'),
     });
-    expect(segments[1].status).toBe('missing');
+    expect(segments[1]).toMatchObject({ origin: 'new', path: newPath(), status: 'ok' });
 
     const issues: WorkspaceAuditSegmentIssue[] = [];
     const merged = await readWorkspaceAuditMerged(segments, { onIssue: (i) => issues.push(i) });
-    expect(merged).toEqual([]);
+    expect(merged.map((m) => m.record.type)).toEqual(['new_a']);
+    expect(merged[0].segment).toEqual({ origin: 'new', path: newPath() });
     expect(issues).toHaveLength(1);
-    expect(issues[0].origin).toBe('legacy');
+    expect(issues[0]).toMatchObject({
+      origin: 'legacy',
+      path: legacyPath(),
+      stage: 'probe',
+      code: 'EACCES',
+      message: expect.stringContaining('permission denied'),
+    });
   });
 
   // @verifies AuditLog-WORKSPACE-SEGMENTS

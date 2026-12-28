@@ -2,13 +2,12 @@
  * Phase 1318 Step A: tick.tsv 30 天滚动（按天归档 + prune）。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { readFileSync, existsSync, readdirSync, rmSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync, rmSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { createTrackedTempDirSync } from '../../utils/temp.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { createSystemAudit } from '../../../src/foundation/audit/index.js';
-import { TICK_RETENTION_DAYS } from '../../../src/foundation/audit/writer.js';
-import { _resetFallbackForTest } from '../../../src/foundation/audit/writer.js';
+import { AuditWriter, TICK_RETENTION_DAYS, _resetFallbackForTest } from '../../../src/foundation/audit/writer.js';
 
 describe('tick.tsv 30-day rolling retention (phase 1318 Step A)', () => {
   let tmpDir: string;
@@ -110,5 +109,78 @@ describe('tick.tsv 30-day rolling retention (phase 1318 Step A)', () => {
 
     expect(existsSync(join(tmpDir, 'audit.tsv'))).toBe(true);
     expect(readdirSync(tmpDir).some(f => f.startsWith('audit.') && f.endsWith('.tsv') && f !== 'audit.tsv')).toBe(false);
+  });
+
+  // @verifies AuditLog-RETENTION-PRUNE
+  it('combines retention days and max archives independently for each physical file', () => {
+    vi.useFakeTimers({ now: new Date('2026-08-07T00:00:00.000Z') });
+    const fs = new NodeFileSystem({ baseDir: tmpDir });
+    const expiredName = 'tick.20260701.tsv';
+    const oldestRecentName = 'tick.20260804.tsv';
+    const retainedNames = ['tick.20260805.tsv', 'tick.20260806.tsv'];
+    const tickArchives = [expiredName, oldestRecentName, ...retainedNames];
+    const auditArchives = ['audit.tsv.keep1.bak', 'audit.tsv.keep2.bak'];
+
+    for (const [index, name] of [...tickArchives, ...auditArchives].entries()) {
+      fs.writeAtomicSync(name, `2026-08-01T00:00:00.000Z\tseq=${index + 1}\tarchive\n`);
+      const mtime = new Date(Date.UTC(2026, 7, 1 + index));
+      utimesSync(join(tmpDir, name), mtime, mtime);
+    }
+
+    new AuditWriter(fs, join(tmpDir, 'tick.tsv'), null, 30, 2)
+      .write('daemon_liveness_heartbeat', 'tick_after_prune');
+
+    expect(existsSync(join(tmpDir, expiredName))).toBe(false);
+    expect(existsSync(join(tmpDir, oldestRecentName))).toBe(false);
+    for (const name of retainedNames) expect(existsSync(join(tmpDir, name))).toBe(true);
+    for (const name of auditArchives) expect(existsSync(join(tmpDir, name))).toBe(true);
+
+    new AuditWriter(fs, join(tmpDir, 'audit.tsv'), null, null, 1)
+      .write('some_event', 'audit_after_prune');
+
+    expect(existsSync(join(tmpDir, auditArchives[0]))).toBe(false);
+    expect(existsSync(join(tmpDir, auditArchives[1]))).toBe(true);
+    for (const name of retainedNames) expect(existsSync(join(tmpDir, name))).toBe(true);
+  });
+
+  // @verifies AuditLog-RETENTION-PRUNE
+  it('returns the original archive delete failure after committing the current row', () => {
+    vi.useFakeTimers({ now: new Date('2026-08-07T00:00:00.000Z') });
+    const nodeFs = new NodeFileSystem({ baseDir: tmpDir });
+    const tickPath = join(tmpDir, 'tick.tsv');
+    const oldName = 'tick.20260701.tsv';
+    const oldPath = join(tmpDir, oldName);
+    nodeFs.writeAtomicSync(oldName, '2026-07-01T00:00:00.000Z\tseq=1\told\n');
+    const deleteErr = Object.assign(new Error('EACCES: unlink blocked'), { code: 'EACCES' });
+    let hits = 0;
+    const fs = new Proxy(nodeFs, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target) as unknown;
+        if (prop === 'deleteSync') {
+          return (path: string) => {
+            if (path === oldPath) {
+              hits += 1;
+              throw deleteErr;
+            }
+            return target.deleteSync(path);
+          };
+        }
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+
+    const outcome = new AuditWriter(fs, tickPath, null, 30, null)
+      .write('daemon_liveness_heartbeat', 'after_prune_fail');
+
+    expect(hits).toBe(1);
+    if (outcome.kind !== 'committed_with_retention_failure') {
+      throw new Error(`Expected retention failure, received ${outcome.kind}`);
+    }
+    expect(outcome.failures).toHaveLength(1);
+    expect(outcome.failures[0]).toMatchObject({ stage: 'archive_delete', path: oldPath });
+    expect(outcome.failures[0].error).toBe(deleteErr);
+    expect(outcome.error).toBe(deleteErr);
+    expect(outcome.row).toContain('after_prune_fail');
+    expect(readFileSync(tickPath, 'utf8')).toContain('after_prune_fail');
   });
 });
