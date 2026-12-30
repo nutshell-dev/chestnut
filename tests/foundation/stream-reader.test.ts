@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
@@ -12,6 +12,7 @@ import {
 import { createAuditWriter, type ConfirmedAuditLog } from '../../src/foundation/audit/index.js';
 import { createAuditReader } from '../../src/foundation/audit/reader.js';
 import { STREAM_AUDIT_EVENTS } from '../../src/foundation/stream/audit-events.js';
+import { createWatcher } from '../../src/foundation/file-watcher/index.js';
 import type {
   WatcherErrorContext,
   WatcherFactory,
@@ -24,11 +25,13 @@ type AuditTuple = [string, ...string[]];
 function createControlledWatcher() {
   let callback: ((ev: WatchEvent) => void) | null = null;
   let onError: ((err: Error, context: WatcherErrorContext) => void) | null = null;
+  let onReady: (() => void) | null = null;
   let closeCalls = 0;
 
   const factory: WatcherFactory = (watchedPath, cb, opts) => {
     callback = cb;
     onError = opts?.onError;
+    onReady = opts?.onReady ?? null;
     return {
       close: async () => {
         closeCalls++;
@@ -50,6 +53,10 @@ function createControlledWatcher() {
     emitError(err: Error, context: WatcherErrorContext): void {
       if (!onError) throw new Error('watcher onError not registered');
       onError(err, context);
+    },
+    ready(): void {
+      if (!onReady) throw new Error('watcher onReady not registered');
+      onReady();
     },
   };
 }
@@ -141,6 +148,94 @@ describe('StreamReader', () => {
 
     await ec.whenCount(1);
     expect(ec.events.map(e => e.type)).toEqual(['new']);
+  });
+
+  it('reconciles an append between offset selection and real watcher installation', async () => {
+    writer.open();
+    writer.write({ ts: 1, type: 'history' });
+    const duringInstall: StreamEvent = { ts: 2, type: 'during_install' };
+    let markReady!: () => void;
+    const ready = new Promise<void>(resolve => { markReady = resolve; });
+    reader = createStreamReader(fs, STREAM_FILE, ec.onEvent, audit, {
+      onReady: markReady,
+      createWatcher: (watchedPath, callback, opts) => {
+        fs.appendSync(STREAM_FILE, JSON.stringify(duringInstall) + '\n');
+        return createWatcher(watchedPath, callback, opts);
+      },
+    });
+
+    reader.start();
+    await ready;
+
+    expect(ec.events).toEqual([duringInstall]);
+    expect(await readAudit()).not.toContainEqual(
+      expect.arrayContaining([STREAM_AUDIT_EVENTS.READER_READ_FAILED]),
+    );
+  });
+
+  it('keeps explicit-offset catch-up and installation-gap delivery exactly once', async () => {
+    writer.open();
+    const existing: StreamEvent = { ts: 1, type: 'existing' };
+    const duringInstall: StreamEvent = { ts: 2, type: 'during_install' };
+    writer.write(existing);
+    let markReady!: () => void;
+    const ready = new Promise<void>(resolve => { markReady = resolve; });
+    reader = createStreamReader(fs, STREAM_FILE, ec.onEvent, audit, {
+      onReady: markReady,
+      createWatcher: (watchedPath, callback, opts) => {
+        fs.appendSync(STREAM_FILE, JSON.stringify(duringInstall) + '\n');
+        return createWatcher(watchedPath, callback, opts);
+      },
+    });
+
+    reader.start(0);
+    await ready;
+    await Promise.resolve();
+
+    expect(ec.events).toEqual([existing, duringInstall]);
+  });
+
+  it('audits a ready reconciliation read failure and resumes on a later notification', async () => {
+    fs.writeAtomicSync(STREAM_FILE, '');
+    const ctl = createControlledWatcher();
+    reader = createStreamReader(fs, STREAM_FILE, ec.onEvent, audit, {
+      createWatcher: ctl.factory,
+    });
+    reader.start();
+    const readBytesSync = fs.readBytesSync.bind(fs);
+    fs.readBytesSync = () => { throw new Error('ready read boom'); };
+    const evt: StreamEvent = { ts: 4, type: 'after_read_failure' };
+    fs.appendSync(STREAM_FILE, JSON.stringify(evt) + '\n');
+
+    ctl.ready();
+    await Promise.resolve();
+
+    expect(ec.events).toEqual([]);
+    expect((await readAudit()).filter(e => e[0] === STREAM_AUDIT_EVENTS.READER_READ_FAILED))
+      .toHaveLength(1);
+
+    fs.readBytesSync = readBytesSync;
+    await ctl.notify({ type: 'change', path: STREAM_FILE });
+    expect(ec.events).toEqual([evt]);
+  });
+
+  it('routes a caller onReady failure through the existing ready error channel', async () => {
+    fs.writeAtomicSync(STREAM_FILE, '');
+    reader = createStreamReader(fs, STREAM_FILE, ec.onEvent, audit, {
+      onReady: () => { throw new Error('caller ready boom'); },
+    });
+
+    reader.start();
+    await vi.waitFor(() => expect(reader!.isActive()).toBe(false));
+
+    expect((await readAudit()).filter(e => e[0] === STREAM_AUDIT_EVENTS.READER_WATCHER_FAILED))
+      .toEqual([
+        expect.arrayContaining([
+          'path=stream.jsonl',
+          'context=ready',
+          'reason=caller ready boom',
+        ]),
+      ]);
   });
 
   it('should receive multiple batched events in order', async () => {

@@ -22,11 +22,13 @@ import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 type AuditTuple = [string, ...string[]];
 
 function createControlledWatcher() {
-  let callback: ((ev: WatchEvent) => void) | null = null;
+  const callbacks: ((ev: WatchEvent) => void)[] = [];
+  const readyCallbacks: (() => void)[] = [];
   let closeCalls = 0;
 
-  const factory: WatcherFactory = (watchedPath, cb) => {
-    callback = cb;
+  const factory: WatcherFactory = (watchedPath, cb, opts) => {
+    callbacks.push(cb);
+    if (opts?.onReady) readyCallbacks.push(opts.onReady);
     return {
       close: async () => {
         closeCalls++;
@@ -41,9 +43,15 @@ function createControlledWatcher() {
     get closeCalls() {
       return closeCalls;
     },
-    async notify(ev: WatchEvent): Promise<void> {
+    async notify(ev: WatchEvent, subscription = callbacks.length - 1): Promise<void> {
+      const callback = callbacks[subscription];
       if (!callback) throw new Error('watcher callback not registered');
       await callback(ev);
+    },
+    ready(subscription = readyCallbacks.length - 1): void {
+      const onReady = readyCallbacks[subscription];
+      if (!onReady) throw new Error('watcher onReady not registered');
+      onReady();
     },
   };
 }
@@ -246,6 +254,79 @@ describe('StreamReader readIncrement async race (phase 876 new.P1.4)', () => {
     expect(delivered).toEqual([]);
     expect(tracker.readCalls).toBe(1);
     expect(ctl.closeCalls).toBe(1);
+  });
+
+  it('ready reconciles appended bytes once without a synthetic change notification', async () => {
+    baseFs.writeAtomicSync(STREAM_FILE, '');
+    const tracker = createReadTracker();
+    const ctl = createControlledWatcher();
+    const delivered: StreamEvent[] = [];
+    const evt: StreamEvent = { ts: 1, type: 'ready_append' };
+    const r = createStreamReader(tracker.fs, STREAM_FILE, e => delivered.push(e), audit, {
+      createWatcher: ctl.factory,
+    });
+    reader = r;
+    r.start();
+
+    appendJsonLines([evt]);
+    ctl.ready();
+    await Promise.resolve();
+
+    expect(delivered).toEqual([evt]);
+    expect(tracker.readCalls).toBe(1);
+    await ctl.notify({ type: 'change', path: STREAM_FILE });
+    expect(delivered).toEqual([evt]);
+    expect(tracker.readCalls).toBe(1);
+    expect(tracker.maxActiveReads).toBe(1);
+  });
+
+  it('ready during an awaited parse failure joins the existing serial drain', async () => {
+    baseFs.writeAtomicSync(STREAM_FILE, '');
+    const tracker = createReadTracker();
+    const ctl = createControlledWatcher();
+    const delivered: StreamEvent[] = [];
+    const r = createStreamReader(tracker.fs, STREAM_FILE, e => delivered.push(e), audit, {
+      createWatcher: ctl.factory,
+    });
+    reader = r;
+    r.start();
+
+    nativeAppend(streamAbsPath(), '{bad\n', 'utf-8');
+    const firstRead = ctl.notify({ type: 'change', path: STREAM_FILE });
+    const evt: StreamEvent = { ts: 2, type: 'after_ready' };
+    appendJsonLines([evt]);
+    ctl.ready();
+    const overlappingNotification = ctl.notify({ type: 'change', path: STREAM_FILE });
+    await Promise.all([firstRead, overlappingNotification]);
+
+    expect(delivered).toEqual([evt]);
+    expect(tracker.readCalls).toBe(2);
+    expect(tracker.maxActiveReads).toBe(1);
+  });
+
+  it('ready from a stopped subscription cannot read through a restarted subscription', async () => {
+    baseFs.writeAtomicSync(STREAM_FILE, '');
+    const tracker = createReadTracker();
+    const ctl = createControlledWatcher();
+    const delivered: StreamEvent[] = [];
+    const r = createStreamReader(tracker.fs, STREAM_FILE, e => delivered.push(e), audit, {
+      createWatcher: ctl.factory,
+    });
+    reader = r;
+    r.start();
+    await r.stop();
+    r.start();
+
+    ctl.ready(0);
+    appendJsonLines([{ ts: 3, type: 'current_subscription_only' }]);
+    await Promise.resolve();
+    expect(delivered).toEqual([]);
+    expect(tracker.readCalls).toBe(0);
+
+    ctl.ready(1);
+    await Promise.resolve();
+    expect(delivered).toEqual([{ ts: 3, type: 'current_subscription_only' }]);
+    expect(tracker.readCalls).toBe(1);
   });
 
   it('unlink resets decoder bytes before reading replacement file', async () => {

@@ -238,6 +238,17 @@ export function createStreamReader(
     }
   };
 
+  const requestRead = (): void => {
+    readIncrement().catch(err =>
+      // phase 702: 拆 streamPath + reason 为两 col、与 phase 690-695 同模式
+      audit.write(
+        STREAM_AUDIT_EVENTS.READER_READ_FAILED,
+        `streamPath=${streamPath}`,
+        `reason=${formatErr(err)}`,
+      )
+    );
+  };
+
   return {
     start(initialOffset?: number) {
       if (started) throw new Error('StreamReader already started');
@@ -257,17 +268,11 @@ export function createStreamReader(
       // If initialOffset given (catch-up mode / not file end) / read [offset, current size) immediately
       // so caller catches up on existing events before tailing new appends.
       if (initialOffset !== undefined && fs.existsSync(streamPath) && fs.statSync(streamPath).size > offset) {
-        readIncrement().catch(err =>
-          // phase 702: 拆 streamPath + reason 为两 col、与 phase 690-695 同模式
-          audit.write(
-            STREAM_AUDIT_EVENTS.READER_READ_FAILED,
-            `streamPath=${streamPath}`,
-            `reason=${formatErr(err)}`,
-          )
-        );
+        requestRead();
       }
       const watcherFactory = options?.createWatcher ?? createWatcher;
-      watcher = watcherFactory(
+      let installed: Watcher | undefined;
+      installed = watcherFactory(
         fs.resolve(streamPath),
         async (ev) => {
           if (ev.type === 'add' || ev.type === 'change') {
@@ -284,7 +289,14 @@ export function createStreamReader(
         {
           stability: 'immediate',
           persistent: options?.persistent,
-          onReady: options?.onReady,
+          onReady: () => {
+            if (!active || (installed && installed !== watcher)) return;
+            // Defer reconciliation until the factory has returned and this start owns the handle.
+            void Promise.resolve().then(() => {
+              if (active && installed && installed === watcher) requestRead();
+            });
+            options?.onReady?.();
+          },
           onError: (err, context) => {
             if (context === 'callback') {
               audit.write(
@@ -314,6 +326,7 @@ export function createStreamReader(
           },
         },
       );
+      watcher = installed;
       started = true;
     },
     async stop() {
