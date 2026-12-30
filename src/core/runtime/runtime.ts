@@ -37,11 +37,12 @@ import { runReact, isAgentLoopTerminationError } from '../agent-executor/index.j
 import type { RuntimeTurnCallbacks } from './turn-callbacks.js';
 import { createAgentExecutorAuditSink } from './agent-executor-audit-sink.js';
 import { createTurnRecoveryDelivery } from './turn-recovery-delivery.js';
-import { isStepAbortError, abortEvidenceAuditCols, isToolResultDeliveryError } from '../step-executor/index.js';
+import { isStepAbortError, abortEvidenceAuditCols, isToolResultDeliveryError, throwAbortError } from '../step-executor/index.js';
 import type { CallerSnapshot } from '../../foundation/tool-protocol/index.js';
 import { RUNTIME_AUDIT_EVENTS, REACT_LOOP_AUDIT_EVENTS } from './runtime-audit-events.js';
 import {
   RELOAD_LLM_CONFIG_MESSAGE_TYPE,
+  USER_INTERRUPT_MESSAGE_TYPE,
   EXECUTION_RECOVERY_MESSAGE_TYPE,
   EXECUTION_RECOVERY_DELIVERY_META_KEY,
 } from './inbox-message-types.js';
@@ -88,12 +89,21 @@ import {
   type RuntimeConfigApplication,
   type RuntimeConfigApplicationPort,
   type TurnResult,
+  type RuntimeTurnSignal,
   type TurnStepSettlement,
   type PendingTurnFacts,
   type PreparedInboxBatch,
   type PreparedInboxEntry,
   type FormattedInboxBatch,
+  type InputEvidence,
+  type InterruptedInputSink,
 } from './types.js';
+import {
+  assertInterruptedInputsPresent,
+  INTERRUPTED_INPUT_AUDIT_EVENTS,
+  planInterruptedInputMerge,
+  validateInterruptedInputs,
+} from './interrupted-input.js';
 import {
   DEFAULT_INBOX_FORMAT_BUDGET,
   formattedMessageBytes,
@@ -246,7 +256,7 @@ interface RuntimeStopOperation {
   taskHandle?: TaskShutdownHandle;
 }
 
-export class Runtime implements RuntimeStopPort {
+export class Runtime implements RuntimeStopPort, InterruptedInputSink {
   protected options: RuntimeOptions;
   protected initialized = false;
   /** Phase 2257 Step F: one work-stop operation and one final-release promise. */
@@ -1165,16 +1175,64 @@ export class Runtime implements RuntimeStopPort {
       return { entries: [] };
     }
 
-    // 普通（非 reload）句柄：交接调用方/误路由分支前归 Runtime 所有。
+    const handleByPath = new Map(handles.map(h => [h.filePath, h]));
+    // reload 由原旁路处理；中断控制先在 ownedHandles 内单独结算，其余句柄才进入普通路径。
     const nonReloadPaths = new Set(
       entries.filter(e => e.message.type !== RELOAD_LLM_CONFIG_MESSAGE_TYPE).map(e => e.filePath),
     );
     const ownedHandles = new Set(handles.filter(h => nonReloadPaths.has(h.filePath)));
     try {
+      // Phase 2476 Step G: type 是唯一分流依据。伪造 source/target/body/priority 的同类型
+      // 消息同样只能清理，绝不能进入 reload、误路由、契约、取消、去重或格式化路径。
+      const interruptEntries = entries.filter(e => e.message.type === USER_INTERRUPT_MESSAGE_TYPE);
+      const nonInterruptEntries = entries.filter(e => e.message.type !== USER_INTERRUPT_MESSAGE_TYPE);
+      for (const entry of interruptEntries) {
+        const handle = handleByPath.get(entry.filePath);
+        if (!handle) {
+          throw new Error(`Runtime.prepareInbox: interrupt control has no delivery handle: ${entry.filePath}`);
+        }
+        try {
+          await this.inboxReader.ack(handle);
+        } catch (ackError) {
+          // ack 失败不进入普通批次；优先 defer 让下轮重试。defer 也失败时仍留在
+          // ownedHandles，由既有 prepare 失败路径 nack/留证，不能静默遗失在 inflight。
+          this.auditWriter.write(
+            RUNTIME_AUDIT_EVENTS.INBOX_ACK_FAILED,
+            `file=${handle.originalFileName}`,
+            'path=user_interrupt_control',
+            `trace_id=${String(this.execContext?.trace_id ?? '')}`,
+            `error=${formatErr(ackError)}`,
+          );
+          try {
+            await this.inboxReader.defer(handle, 'user_interrupt_ack_failed');
+            ownedHandles.delete(handle);
+          } catch (deferError) {
+            this.auditWriter.write(
+              RUNTIME_AUDIT_EVENTS.INBOX_DEFER_FAILED,
+              `file=${handle.originalFileName}`,
+              'reason=user_interrupt_ack_failed',
+              `trace_id=${String(this.execContext?.trace_id ?? '')}`,
+              `error=${formatErr(deferError)}`,
+            );
+            throw new AggregateError([ackError, deferError], 'Interrupt control settlement failed');
+          }
+          continue;
+        }
+        ownedHandles.delete(handle);
+        this.auditWriter.write(
+          RUNTIME_AUDIT_EVENTS.INBOX_INTERRUPT_CONTROL,
+          `id=${entry.message.id}`,
+          `from=${entry.message.from}`,
+          `to=${entry.message.to}`,
+          `target=${entry.message.metadata?.target ?? ''}`,
+          'disposition=ack',
+        );
+      }
+
       // phase 320: hot-reload 拦截 — reload_llm_config 旁路、不入 AI 上下文、不入 turn lifecycle。
       // 调用后控制句柄所有权转控制处理（不在 ownedHandles 集合内，不会再被 nack/误路由）。
-      const reloadEntries = entries.filter(e => e.message.type === RELOAD_LLM_CONFIG_MESSAGE_TYPE);
-      const nonReloadEntries = entries.filter(e => e.message.type !== RELOAD_LLM_CONFIG_MESSAGE_TYPE);
+      const reloadEntries = nonInterruptEntries.filter(e => e.message.type === RELOAD_LLM_CONFIG_MESSAGE_TYPE);
+      const nonReloadEntries = nonInterruptEntries.filter(e => e.message.type !== RELOAD_LLM_CONFIG_MESSAGE_TYPE);
       if (reloadEntries.length > 0) {
         await this._handleReloadEntries(reloadEntries, handles);
       }
@@ -1182,7 +1240,6 @@ export class Runtime implements RuntimeStopPort {
         return { entries: [] };
       }
 
-      const handleByPath = new Map(handles.map(h => [h.filePath, h]));
       const { addressed } = this._splitAndAuditEntries(nonReloadEntries);
 
       // phase 442 (review N3-C-H1 / R2-C-N1): unaddressed (to=<other_claw>) 消息
@@ -1375,6 +1432,8 @@ export class Runtime implements RuntimeStopPort {
     const now = new Date().toISOString();
     const traceCol = `trace_id=${String(this.execContext?.trace_id ?? '')}`;
     for (const entry of orderInboxEntries(batch.entries)) {
+      // prepareInbox 已结算保留控制；此 guard 防止非标准调用把伪造批次交给 formatter。
+      if (entry.message.type === USER_INTERRUPT_MESSAGE_TYPE) continue;
       if (selected.length >= budget.maxItems) {
         deferred.push(entry);
         continue;
@@ -1758,7 +1817,11 @@ export class Runtime implements RuntimeStopPort {
     // claim/quarantine/move 失败以 typed partial_failure 返回（不以异常穿越
     // drain 边界、不把 partial batch 压平为完整成功）。audit 保留停止原因 evidence；
     // 已 claim entries/handles 照常交付，未处理 entries 留 pending/ 下轮幂等重试。
-    const result = await this.inboxReader.drainAndDeliver();
+    const result = await this.inboxReader.drainAndDeliver({
+      // Reserved controls are settled by Runtime before ordinary routing. They
+      // must not consume a taskId slot that could quarantine the real input.
+      excludeFromTaskDedup: message => message.type === USER_INTERRUPT_MESSAGE_TYPE,
+    });
     if (result.kind === 'partial_failure') {
       const failureEvidence = result.stage === 'quarantine'
         ? [
@@ -1934,7 +1997,15 @@ export class Runtime implements RuntimeStopPort {
    * Run the LLM ReAct loop over the given messages and save the session.
    * @protected available for create-runtime helper reuse (phase 266 reframed MotionRuntime subclass to identity-based dispatch)
    */
-  protected async _runReact(messages: Message[], systemPrompt: string, tools: ToolDefinition[], callbacks?: RuntimeTurnCallbacks, recoveryFacts?: LLMRecoveryFacts): Promise<void> {
+  protected async _runReact(
+    messages: Message[],
+    systemPrompt: string,
+    tools: ToolDefinition[],
+    callbacks?: RuntimeTurnCallbacks,
+    recoveryFacts?: LLMRecoveryFacts,
+    turnSignal?: RuntimeTurnSignal,
+  ): Promise<void> {
+    this._recheckTurnSignal(turnSignal);
     // phase 786: stopRequested 是 per-turn flag，每 turn 起首 reset
     // 防 P0.14 跨 turn sticky bug（done 工具误调后下 turn silent empty）
     this.execContext.stopRequested = false;
@@ -1977,6 +2048,20 @@ export class Runtime implements RuntimeStopPort {
     const observedLLM = this.llm.withProviderObserver?.(fact => {
       invocationProvider = { name: fact.name, model: fact.model, isFallback: fact.isFallback };
     });
+    const baseLLM = observedLLM ?? this.llmOrchestrator;
+    // StepExecutor's onBeforeLLMCall is intentionally error-isolated. Guard the
+    // actual orchestrator entry too, so an accepted stop cannot start a provider.
+    const reactLLM: LLMOrchestrator = turnSignal ? {
+      call: options => {
+        this._recheckTurnSignal(turnSignal);
+        return baseLLM.call(options);
+      },
+      stream: options => {
+        this._recheckTurnSignal(turnSignal);
+        return baseLLM.stream(options);
+      },
+      getProviderInfo: () => baseLLM.getProviderInfo(),
+    } : baseLLM;
     const emitProviderInfoOnce = () => {
       if (providerInfoEmitted) return;
       const info = observedLLM === undefined ? this.llm.getProviderInfo() : invocationProvider;
@@ -1991,7 +2076,7 @@ export class Runtime implements RuntimeStopPort {
       await runReact({
         messages,
         systemPrompt,
-        llm: observedLLM ?? this.llmOrchestrator,   // 请求观察投影；底层仍是同一 orchestrator 实例
+        llm: reactLLM,   // 请求观察投影 + 本轮停止复查；底层仍是同一 orchestrator 实例
         executor: this.toolExecutor,
         ctx: this.execContext,
         tools,
@@ -2032,6 +2117,7 @@ export class Runtime implements RuntimeStopPort {
         onToolUseInput: callbacks?.onToolUseInput,
         onToolUseInputDelta: callbacks?.onToolUseInputDelta,
         onBeforeLLMCall: () => {
+          this._recheckTurnSignal(turnSignal);
           providerInfoEmitted = false;
           invocationProvider = undefined;
           callbacks?.onBeforeLLMCall?.();
@@ -2068,6 +2154,8 @@ export class Runtime implements RuntimeStopPort {
           if (await this._hasHighPriorityInbox()) {
             this.currentAbortController?.abort({ type: 'step_yield' });
           }
+          // This is deliberately after the last await, including priority observation.
+          this._recheckTurnSignal(turnSignal);
         },
 
         streamCallbacks: callbacks,
@@ -2232,10 +2320,13 @@ export class Runtime implements RuntimeStopPort {
     callbacks?: RuntimeTurnCallbacks,
     reuseTraceId?: TraceId,
     recoveryFacts?: LLMRecoveryFacts,
+    turnSignal?: RuntimeTurnSignal,
   ): Promise<TurnResult> {
     return this._withDialogOperation(async () => {
       if (!this.initialized) await this._initializeImpl();
-      return this._processTurnImpl(messages, systemPrompt, toolsForLLM, callbacks, reuseTraceId, recoveryFacts);
+      return this._processTurnImpl(
+        messages, systemPrompt, toolsForLLM, callbacks, reuseTraceId, recoveryFacts, turnSignal,
+      );
     });
   }
 
@@ -2250,10 +2341,23 @@ export class Runtime implements RuntimeStopPort {
     callbacks?: RuntimeTurnCallbacks,
     reuseTraceId?: TraceId,
     recoveryFacts?: LLMRecoveryFacts,
+    turnSignal?: RuntimeTurnSignal,
   ): Promise<TurnResult> {
-    const { cleanup } = this._setupTurnContext(reuseTraceId);
+    const { cleanup, abortController } = this._setupTurnContext(reuseTraceId);
     let outcome: TurnResult['status'] = 'failed';
+    let detachTurnSignal = () => {};
     try {
+      if (turnSignal) {
+        const onAbort = () => {
+          if (!abortController.signal.aborted) abortController.abort(turnSignal.signal.reason);
+        };
+        turnSignal.signal.addEventListener('abort', onAbort, { once: true });
+        detachTurnSignal = () => turnSignal.signal.removeEventListener('abort', onAbort);
+        // Install first, then close the pre-registration cancellation race.
+        if (turnSignal.signal.aborted) onAbort();
+        turnSignal.recheck();
+        if (turnSignal.signal.aborted) onAbort();
+      }
       // phase 569: 加 trace_id forensic field（turn 入口 trace_id 已设）
       // phase 722: 加 caller col 区分 processTurn caller 路径
       this.auditWriter.write(REACT_LOOP_AUDIT_EVENTS.TURN_START, `caller=processTurn`, `trace_id=${String(this.execContext?.trace_id ?? '')}`);
@@ -2278,7 +2382,7 @@ export class Runtime implements RuntimeStopPort {
           promptRevision: sha256Hex(systemPrompt),
         });
 
-        await this._runReact(messages, systemPrompt, toolsForLLM, callbacks, recoveryFacts);
+        await this._runReact(messages, systemPrompt, toolsForLLM, callbacks, recoveryFacts, turnSignal);
 
         callbacks?.onTurnEnd?.();
         // phase 569: 加 trace_id forensic field
@@ -2326,6 +2430,7 @@ export class Runtime implements RuntimeStopPort {
         return this._settleFailedTurn(error);
       }
     } finally {
+      detachTurnSignal();
       try {
         await this._commitTurnSnapshot(outcome);
       } finally {
@@ -2334,6 +2439,14 @@ export class Runtime implements RuntimeStopPort {
       }
     }
   }
+
+  /** Synchronous protected-decision recheck paired with this turn's local signal. */
+  private _recheckTurnSignal(turnSignal?: RuntimeTurnSignal): void {
+    if (!turnSignal) return;
+    turnSignal.recheck();
+    if (this.execContext.signal?.aborted) throwAbortError(this.execContext.signal);
+  }
+
   // P1-10: retryLastTurn 方法已删除。rollback-first 流程下其「截断到 lastUserIdx 重放」
   // 语义必然命中上一轮成功 turn，导致非幂等副作用重复执行；删除后 LLM 类失败重试走
   // rollback + nack + 退避 → re-drain 全新 turn。
@@ -2353,7 +2466,7 @@ export class Runtime implements RuntimeStopPort {
     if (peek.kind === 'unavailable') {
       throw new Error(`Inbox metadata unavailable during ${peek.stage}: ${peek.path}`, { cause: peek.error });
     }
-    return peek.value.length > 0;
+    return peek.value.some(meta => meta.type !== USER_INTERRUPT_MESSAGE_TYPE);
   }
 
   /**
@@ -2441,6 +2554,76 @@ export class Runtime implements RuntimeStopPort {
     return this.toolRegistry.formatForLLM(this.getCanonicalToolManifest());
   }
 
+  /**
+   * Phase 2476 Step H: persist only the missing members of an already selected
+   * interrupted batch. No turn is opened and no provider/model path is entered.
+   */
+  async ensureInterruptedInputs(inputs: readonly Message[]): Promise<readonly InputEvidence[]> {
+    return this._withDialogOperation(async () => {
+      validateInterruptedInputs(inputs);
+      if (inputs.length === 0) return [];
+      if (!this.initialized) await this._initializeImpl();
+      if (this.sessionManager.turnRecovery?.hasActiveTurn()) {
+        throw new Error('Cannot ensure interrupted inputs while a dialog turn transaction is active');
+      }
+
+      const loaded = await this.sessionManager.load();
+      if (loaded.source === 'io_error') {
+        throw new Error(`Interrupted input session load failed: ${loaded.error}`);
+      }
+      const { session } = loaded;
+      const plan = planInterruptedInputMerge(session.messages, inputs);
+      const savedIds = new Set(plan.savedIds);
+      if (savedIds.size > 0) {
+        // Prompt/tool generation is needed only for a genuinely empty session.
+        const systemPrompt = loaded.source === 'empty' ? await this.getSystemPrompt() : session.systemPrompt;
+        const toolsForLLM = loaded.source === 'empty' ? this.getToolsForLLM() : session.toolsForLLM;
+        if (this.sessionManager.turnRecovery?.hasActiveTurn()) {
+          throw new Error('Cannot save interrupted inputs while a dialog turn transaction is active');
+        }
+        const saved = await this.sessionManager.save({
+          systemPrompt,
+          messages: plan.messages,
+          toolsForLLM,
+          ...(session.trace_id !== undefined ? { trace_id: session.trace_id } : {}),
+        });
+        applyBlockIdAssignments(plan.messages, saved.assignedBlockIds);
+        const reread = await this.sessionManager.load();
+        if (reread.source === 'io_error') {
+          throw new Error(`Interrupted input reread failed after save: ${reread.error}`);
+        }
+        if (reread.source !== 'current') {
+          throw new Error(`Interrupted input reread after save has unexpected source: ${reread.source}`);
+        }
+        assertInterruptedInputsPresent(reread.session.messages, inputs);
+        this.auditWriter.write(
+          INTERRUPTED_INPUT_AUDIT_EVENTS.SAVED,
+          'main_snapshot_verified=true',
+          `block_index_persisted=${saved.blockIndexPersisted}`,
+          `saved_count=${savedIds.size}`,
+        );
+      }
+
+      return inputs.map(input => ({
+        id: input.inboxId!,
+        state: savedIds.has(input.inboxId!) ? 'saved' : 'present',
+      }));
+    });
+  }
+
+  /**
+   * Phase 2476 Step I: settle one interrupted input through this Runtime's live
+   * reader. Unlike ackHandles, an acknowledgment failure is not swallowed: the
+   * EventLoop must inspect Messaging and retry the same responsibility.
+   */
+  async ackInterruptedInput(handle: InboxHandle): Promise<void> {
+    return this._trackLocalWork(
+      'interrupted_input_ack',
+      () => this.inboxReader.ack(handle),
+      { allowWhenStopping: true },
+    );
+  }
+
   /** Load current session messages for turn construction. */
   async getMessages(): Promise<Message[]> {
     const loadResult = await this.sessionManager.load();
@@ -2470,6 +2653,20 @@ export class Runtime implements RuntimeStopPort {
       .filter(e => !e.message.to || e.message.to === this.options.clawId)
       .map(e => e.message.id);
     return { userIds };
+  }
+
+  /**
+   * Phase 2476 Step G: 只读枚举尚未领取的保留控制 ID，供中断处置在普通 gate 前
+   * 经 Messaging.byId 精确领取。peekPending 的读取/解析问题仍沿既有异常路径交付。
+   */
+  async peekPendingInterruptControlIds(): Promise<string[]> {
+    if (!this.inboxReader) {
+      throw new Error('Runtime not initialized: inboxReader unavailable');
+    }
+    const view = await this.inboxReader.peekPending();
+    return view.entries
+      .filter(e => e.message.type === USER_INTERRUPT_MESSAGE_TYPE)
+      .map(e => e.message.id);
   }
 
   /** Phase 2056：只投影已应用配置、owner 已提交健康与 pending 用户身份。 */
@@ -2526,10 +2723,12 @@ export class Runtime implements RuntimeStopPort {
     }
     const view = await this.inboxReader.peekPending();
     const controls = view.entries
-      .filter(e => e.message.type === RELOAD_LLM_CONFIG_MESSAGE_TYPE)
+      .filter(e => e.message.type === RELOAD_LLM_CONFIG_MESSAGE_TYPE
+        || e.message.type === USER_INTERRUPT_MESSAGE_TYPE)
       .map(e => e.message);
     const addressed = view.entries
-      .filter(e => e.message.type !== RELOAD_LLM_CONFIG_MESSAGE_TYPE)
+      .filter(e => e.message.type !== RELOAD_LLM_CONFIG_MESSAGE_TYPE
+        && e.message.type !== USER_INTERRUPT_MESSAGE_TYPE)
       .filter(e => !e.message.to || e.message.to === this.options.clawId)
       .map(e => e.message);
     return { addressed, controls };

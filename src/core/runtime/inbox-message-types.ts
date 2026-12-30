@@ -13,6 +13,12 @@
 export const RELOAD_LLM_CONFIG_MESSAGE_TYPE = 'reload_llm_config' as const;
 
 /**
+ * Phase 2476 Step G: Daemon 为已受理 stop 补投的保留控制副本。
+ * Runtime 只按 type 隔离并清理；来源、正文、优先级和 metadata 均不授权执行。
+ */
+export const USER_INTERRUPT_MESSAGE_TYPE = 'user_interrupt' as const;
+
+/**
  * phase 1869 (Step G): EventLoop 生产的执行恢复提醒消息 type（消费者侧声明）。
  *
  * Runtime(L4) 不反向 import EventLoop(L5)（依赖方向 + type-only 环）；值必须与

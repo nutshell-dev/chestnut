@@ -75,6 +75,14 @@ export const INTERRUPT_POLL_MAX_ERRORS = 20;
  */
 export const INTERRUPT_POLL_RECOVERY_BACKOFF_MS = 30_000;
 
+/** Step K: while EventLoop.run is active, re-read only its current target after this delay. */
+export const INTERRUPT_TARGET_RECHECK_MS = 200;
+/** Delivery retries use bounded backoff; ordinary notifications never reset a pending retry. */
+export const INTERRUPT_DELIVERY_BACKOFF_INITIAL_MS = 200;
+export const INTERRUPT_DELIVERY_BACKOFF_MAX_MS = 30_000;
+export const INTERRUPT_TARGET_WATCHER_BACKOFF_INITIAL_MS = 1_000;
+export const INTERRUPT_TARGET_WATCHER_BACKOFF_MAX_MS = 30_000;
+
 
 /**
  * Phase 1926 Step C（start 验证身份绑定）：spawn 方携带的「已通过 probe 的

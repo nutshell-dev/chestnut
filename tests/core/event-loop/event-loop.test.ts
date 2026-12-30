@@ -1167,8 +1167,7 @@ describe('EventLoop.run', () => {
   it('post-drain: onTurnStart throw -> nack once with stage=turn_start_callback', async () => {
     const audit = createMockAudit();
     const { runtime, nackHandles, processTurn } = makePostDrainRuntime({});
-    // streamWriter 存在时 wrappedCallbacks.onTurnStart 会调用 runtime.getCurrentTraceId；
-    // 未提供则抛出，模拟 turn_start_callback 阶段异常。
+    // turn_start 写失败仍由 turn_start_callback 阶段的 disposition guard 回队。
     const eventLoop = new EventLoop({
       recoveryDelays: TEST_EVENT_LOOP_RECOVERY_DELAYS,
       runtime: runtime as Runtime,
@@ -1177,13 +1176,13 @@ describe('EventLoop.run', () => {
       clawId: 'test-claw',
       audit,
       inbox: { clawRoot: agentDir, fallbackTimeoutMs: 50 },
-      streamWriter: { write: vi.fn() },
+      streamWriter: { write: vi.fn(() => { throw new Error('turn_start write failed'); }) },
     });
     await eventLoop.run();
 
     expect(processTurn).not.toHaveBeenCalled();
     expect(nackHandles).toHaveBeenCalledTimes(1);
-    expect(nackHandles).toHaveBeenCalledWith(['handle-1'], expect.stringContaining('getCurrentTraceId'), 'post_drain_failure');
+    expect(nackHandles).toHaveBeenCalledWith(['handle-1'], 'turn_start write failed', 'post_drain_failure');
     expect(audit.entries.some(
       e => e[0] === EVENTLOOP_AUDIT_EVENTS.POST_DRAIN_FAILURE_RECOVERED && e.some(c => String(c).includes('stage=turn_start_callback')),
     )).toBe(true);

@@ -86,7 +86,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
     deps.observability.recordEvent(event.type);
     switch (event.type) {
       case 'turn_start': {
-        deps.turnTracker.begin();
+        deps.turnTracker.begin(event.trace_id);
         deps.mainUI.flushThinking();
         deps.mainUI.flushStreaming();
         deps.mainUI.enterPhase('idle');
@@ -108,7 +108,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
       }
 
       case 'llm_start':
-        deps.turnTracker.begin();
+        deps.turnTracker.llmStart(event.trace_id);
         deps.mainUI.flushThinking();
         deps.mainUI.flushStreaming();
         deps.mainUI.enterPhase('waiting_llm');
@@ -187,22 +187,18 @@ export function createEventHandler(deps: EventHandlerDeps) {
       }
 
       case 'turn_end':
-        deps.turnTracker.end();
+        if (!deps.turnTracker.end(event.trace_id)) break;
         // Cursor disappearance signals completion; no extra separator needed
         // phase 1277: 成功 turn 重置 ALL_FAILED 去重标记（失败轮次无 turn_end）。
         allFailedReported = false;
         break;
 
       case 'turn_interrupted': {
-        deps.mainUI.flushThinking();
-        deps.mainUI.flushStreaming();
-        deps.mainUI.enterPhase('idle');
-        deps.mainUI.clearPreview();
-        const msg = event.message;
         const interruptSrc = deps.turnTracker.getInterruptSource();
+        if (!deps.turnTracker.interrupted(event.trace_id)) break;
+        const msg = event.message;
         const display = typeof msg === 'string' ? msg
           : interruptSrc === 'esc' ? 'Interrupted (Esc)' : 'Interrupted';
-        deps.turnTracker.interrupted();
         deps.sink.emit({
           kind: 'text-line', color: '\x1b[33m', text: display });
         deps.mainUI.flushDisplay?.();
@@ -210,7 +206,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
       }
 
       case 'turn_error': {
-        deps.turnTracker.abort();
+        if (!deps.turnTracker.abort(event.trace_id)) break;
         const errorMsg = event.error;
         const errStr = typeof errorMsg === 'string' ? errorMsg : String(errorMsg);
         // Phase 1978: context exceeded 是可恢复态（EventLoop 随后 trim + 有界重试），

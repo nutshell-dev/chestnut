@@ -37,6 +37,7 @@ import {
 } from '../core/claw-topology/index.js';
 import type { ClawLocation } from '../core/claw-topology/index.js';
 import { resolveViewportRoots } from './viewport-identity.js';
+import { submitInterruptTarget } from '../daemon/index.js';
 
 
 import { submitUserMessage } from './chat-viewport-utils.js';
@@ -563,7 +564,12 @@ export async function runChatViewport(options: ChatViewportOptions): Promise<voi
   let shutdownReason: ShutdownReason = 'user_quit';
 
   tui.addInputListener(createTuiInputHandler({
-    fs, audit: options.audit, agentDir, turnTracker, mainUI, editor,
+    audit: options.audit, turnTracker, mainUI, editor,
+    submitInterruptTarget: traceId => submitInterruptTarget({
+      fs,
+      clawId: options.clawId,
+      traceId,
+    }),
     requestRender: () => tui.requestRender(),
     resolveExit: () => {
       draftScheduler.flush('exit');

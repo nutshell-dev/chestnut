@@ -26,6 +26,8 @@ export const RUNTIME_AUDIT_EVENTS = {
   INBOX_UNKNOWN_TYPE: 'runtime_inbox_unknown_type',
   INBOX_DRAIN_FAILED: 'runtime_inbox_drain_failed',
   INBOX_DRAIN_ERRORS: 'runtime_inbox_drain_errors',
+  // Phase 2476 Step G: 保留中断控制副本被隔离消费；不代表 stop 授权或模型触发。
+  INBOX_INTERRUPT_CONTROL: 'runtime_inbox_interrupt_control',
   // INITIALIZE phase failures (phase 454: 替代 Runtime 借 ASSEMBLE_FAILED)
   INBOX_INIT_FAILED: 'runtime_inbox_init_failed',
   // phase 1781: init reconcile 返回 degraded（list/read/move 失败已留证据）——显式降级继续，不伪造 ready
@@ -98,6 +100,7 @@ export const RUNTIME_FILE_ROUTING: Readonly<Record<string, 'audit'>> = {
   runtime_inbox_ack_failed: 'audit',
   runtime_inbox_nack_failed: 'audit',
   runtime_inbox_drain_errors: 'audit',
+  runtime_inbox_interrupt_control: 'audit',
   runtime_inbox_init_degraded: 'audit',  // phase 1781
   runtime_inbox_contract_terminal: 'audit',  // phase 1869 Step G
   runtime_inbox_terminal_query_failed: 'audit',  // phase 1869 Step G

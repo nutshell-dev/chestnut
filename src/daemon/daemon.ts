@@ -31,6 +31,11 @@ import { makeClawId } from '../foundation/claw-identity/index.js';
 import { captureCurrentProcessRef, subscribeHostExit, subscribeHostFatalErrors } from '../foundation/process-exec/index.js';
 import { createInboxReader } from '../foundation/messaging/index.js';
 import type { FileSystem } from '../foundation/fs/index.js';
+import {
+  createInterruptTargetStore,
+  type InterruptTargetStore,
+} from './interrupt-target.js';
+import { createInterruptDelivery } from './interrupt-delivery.js';
 
 import { DAEMON_AUDIT_EVENTS } from './audit-events.js';
 import {
@@ -206,6 +211,73 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
       }
     }
 
+    // Phase 2476 Step K: the daemon owns one store for the real agent dir. Assembly
+    // invokes this factory with instances.auditWriter; a mocked/minimal assembly can
+    // use the same fixed-audit factory below without replacing the instance.
+    let interruptTargets: InterruptTargetStore | undefined;
+    const createInterruptTargets = (runtimeAudit: AuditLog): InterruptTargetStore => {
+      if (interruptTargets) return interruptTargets;
+      const generation = processGenerationId ?? 'unknown';
+      const auditDecision = (
+        type: string,
+        traceId: string,
+        stage: string,
+        ...cols: (string | number)[]
+      ): void => {
+        try {
+          runtimeAudit.write(
+            type,
+            `event_id=interrupt-${traceId}`,
+            `trace_id=${traceId}`,
+            `claw_id=${clawId}`,
+            `generation=${generation}`,
+            `stage=${stage}`,
+            ...cols,
+          );
+        } catch { /* audit failure cannot replace an already durable close/input decision */ }
+      };
+      const raw = createInterruptTargetStore({
+        fs: preAssembleFs,
+        clawId,
+        onWarning: error => {
+          try {
+            runtimeAudit.write(
+              DAEMON_AUDIT_EVENTS.INTERRUPT_UNKNOWN,
+              'event_id=',
+              'trace_id=',
+              `claw_id=${clawId}`,
+              `generation=${generation}`,
+              'stage=store',
+              `error=${formatErr(error)}`,
+            );
+          } catch { /* audit cannot replace the durable target decision */ }
+        },
+      });
+      interruptTargets = {
+        ...raw,
+        close: async traceId => {
+          const decision = await raw.close(traceId);
+          const type = decision === 'ended'
+            ? DAEMON_AUDIT_EVENTS.INTERRUPT_END
+            : decision === 'accepted'
+              ? DAEMON_AUDIT_EVENTS.INTERRUPT_ACCEPTED
+              : DAEMON_AUDIT_EVENTS.INTERRUPT_UNKNOWN;
+          auditDecision(
+            type,
+            traceId,
+            'close',
+            ...(decision === 'unknown' ? ['error=close decision unknown'] : []),
+          );
+          return decision;
+        },
+        inputsDone: async traceId => {
+          await raw.inputsDone(traceId);
+          auditDecision(DAEMON_AUDIT_EVENTS.INTERRUPT_INPUT, traceId, 'inputs_done');
+        },
+      };
+      return interruptTargets;
+    };
+
     // Assembly 装配（Phase 1204 Step C：lifecycle lock 已删除，child 凭显式
     // generation identity 在 Assembly 成功后激活 generation。）
     let instances: Instances;
@@ -232,6 +304,7 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
           globalConfig,
           processGenerationId,
           turnState,
+          createInterruptTargets,
           ...(createAppliedLLMIdentityPublisher !== undefined
             ? { createAppliedLLMIdentityPublisher }
             : {}),
@@ -267,6 +340,7 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
           clawConfig,
           processGenerationId,
           turnState,
+          createInterruptTargets,
         };
       }
       instances = await deps.assemble(assembleConfig);
@@ -531,6 +605,13 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
       auditWriter.write(deps.auditEvents.daemonCrash, `error=${msg}`);
     };
 
+    const targets = createInterruptTargets(auditWriter);
+    const interruptDelivery = createInterruptDelivery({
+      fs: preAssembleFs,
+      clawId,
+      audit: auditWriter,
+      targets,
+    });
     driver = startDaemonLoop({
       fsFactory: deps.fsFactory,
       eventLoop,
@@ -539,6 +620,12 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
       label: isMotion ? '[motion daemon]' : '[daemon]',
       audit: auditWriter,
       turnState,
+      interrupts: {
+        targets,
+        delivery: interruptDelivery,
+        currentTarget: () => runtime.getCurrentTraceId(),
+        ...(processGenerationId !== undefined ? { processGenerationId } : {}),
+      },
       ...(heartbeatIdentity !== undefined ? { heartbeatIdentity } : {}),
       motion: isMotion ? { heartbeat: heartbeat ?? undefined } : undefined,
       // phase 1873 Step I: fatal 恢复预算耗尽 → 走既有 teardown 语义（gracefulShutdown

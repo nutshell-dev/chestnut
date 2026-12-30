@@ -15,8 +15,9 @@ import { isFileNotFound } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
 import { sleep, systemClock } from '../../foundation/clock/index.js';
 import type { TurnResult } from '../runtime/index.js';
+import type { TraceId } from '../../foundation/audit/index.js';
 import { STREAM_EVENT_NAMES, type StreamEvent, type StreamWriter } from '../../foundation/stream/index.js';
-import type { AuditLog } from '../../foundation/audit/index.js';
+import { makeTraceId, type AuditLog } from '../../foundation/audit/index.js';
 import { STATUS_SUBDIR } from '../../foundation/process-manager/index.js';
 import {
   INBOX_FALLBACK_TIMEOUT_MS_DEFAULT,
@@ -31,7 +32,7 @@ import {
   LLM_REQUEST_BLOCKED_STATE_FILE,
   REACT_CHAIN_MAX_ITERATIONS,
 } from './constants.js';
-import { EVENTLOOP_AUDIT_EVENTS, LOOP_ITERATION_TYPES } from './audit-events.js';
+import { EVENTLOOP_AUDIT_EVENTS, LOOP_INTERRUPT_CAUSES, LOOP_ITERATION_TYPES } from './audit-events.js';
 import { dispatchError, isAgentLoopCrashError } from './error-handlers.js';
 import { dedupeReinjectedInboxMessages } from './inbox-dedupe.js';
 import { createStreamCallbacks } from './stream-callbacks.js';
@@ -44,7 +45,7 @@ import type {
   LLMRecoveryFacts,
   LLMRecoverySchedule,
 } from '../../foundation/llm-orchestrator/index.js';
-import { newUuid } from '../../foundation/node-utils/index.js';
+import { newUuid, randomHex } from '../../foundation/node-utils/index.js';
 import type { InboxHandle } from '../../foundation/messaging/index.js';
 import { PendingViewError, createInboxReader, writeInboxAsync } from '../../foundation/messaging/index.js';
 import {
@@ -56,10 +57,11 @@ import {
   type ExecutionRecoveryStore,
   type PendingExecutionResume,
 } from './execution-recovery.js';
-import type { LLMRequestBlockedState, LLMRequestGateDecision, EventLoopOptions, EventLoopRuntime, EventLoopExecutionRecoveryDeps, EventLoopStreamCallbacks, EventLoopTurnStateSink, LlmGateReleaseFact, LlmGateReleaseBaseline } from './types.js';
+import type { LLMRequestBlockedState, LLMRequestGateDecision, EventLoopOptions, EventLoopRuntime, EventLoopExecutionRecoveryDeps, EventLoopStreamCallbacks, EventLoopTurnStateSink, LlmGateReleaseFact, LlmGateReleaseBaseline, InterruptTargets } from './types.js';
 import type { PreparedInboxBatch, PreparedInboxEntry } from '../runtime/index.js';
 import { ContextInputMeasurementError, type ReactiveTrimOutcome } from '../context_manager/index.js';
 import { writeHostStderr } from '../../foundation/process-exec/index.js';
+import { InterruptSettlement, type InterruptSettlementRuntime } from './interrupt-settlement.js';
 
 /**
  * Phase 1869 (Step C): 合并分组内「最新一条」——按 message.timestamp 比较
@@ -85,6 +87,9 @@ export class EventLoop {
   private turnState?: EventLoopTurnStateSink;
   private onBatchComplete?: () => Promise<void>;
   private rootFs: FileSystem;
+  private interruptSettlement?: InterruptSettlement;
+  private interruptTargets?: InterruptTargets;
+  private activeInterrupt?: { readonly target: TraceId; readonly cancel: AbortController };
 
   private stopped = false;
 
@@ -131,6 +136,33 @@ export class EventLoop {
     this.streamWriter = options.streamWriter;
     this.turnState = options.turnState;
     this.onBatchComplete = options.onBatchComplete;
+    this.interruptTargets = options.interruptTargets;
+    if (options.interruptTargets) {
+      const runtime = options.runtime;
+      if (
+        typeof runtime.ensureInterruptedInputs !== 'function'
+        || typeof runtime.ackInterruptedInput !== 'function'
+        || typeof runtime.peekPendingInterruptControlIds !== 'function'
+      ) {
+        throw new Error('interruptTargets requires the complete Runtime interrupt settlement capability');
+      }
+      this.interruptSettlement = new InterruptSettlement({
+        targets: options.interruptTargets,
+        runtime: runtime as InterruptSettlementRuntime,
+        reader: createInboxReader(this.agentFs, this.audit, '.'),
+        wait: () => this._waitForInterruptSettlementRetry(),
+        shouldStop: () => this.stopped,
+        onError: (target, stage, error) => {
+          this.audit.write(
+            EVENTLOOP_AUDIT_EVENTS.FATAL,
+            'context=interrupt_settlement',
+            `target=${target}`,
+            `stage=${stage}`,
+            `error=${formatErr(error)}`,
+          );
+        },
+      });
+    }
     this.interruptRecoveryDelayMs =
       options.recoveryDelays?.interruptRecoveryDelayMs ?? INTERRUPT_RECOVERY_DELAY_MS;
     this.unknownErrorRecoveryDelayMs =
@@ -224,10 +256,13 @@ export class EventLoop {
   async run(): Promise<void> {
     this.stopped = false;
     this.waitAbortController = new AbortController();
-    // Phase 1396 Step E: idle tick 起点做停滞观察（resume/retry/task 在途时自愈逻辑内部跳过）。
-    await this._observeExecutionRecovery();
 
     try {
+      // Accepted stop inputs are settled before recovery observation and every gate.
+      if (!(await this._recoverInterruptedInputs())) return;
+      await this._cleanupInterruptControls();
+      // Phase 1396 Step E: idle tick 起点做停滞观察（resume/retry/task 在途时自愈逻辑内部跳过）。
+      await this._observeExecutionRecovery();
       const gate = await this._checkLlmRequestGate();
       if (gate.kind === 'blocked' || gate.kind === 'indeterminate') {
         this.audit.write(
@@ -261,6 +296,19 @@ export class EventLoop {
     } finally {
       this.waitAbortController = undefined;
     }
+  }
+
+  private async _recoverInterruptedInputs(): Promise<boolean> {
+    return this.interruptSettlement ? this.interruptSettlement.recoverPending() : true;
+  }
+
+  private async _cleanupInterruptControls(): Promise<void> {
+    await this.interruptSettlement?.cleanupControls();
+  }
+
+  /** Abortable bounded retry: shutdown leaves durable interrupt recovery for the next start. */
+  private async _waitForInterruptSettlementRetry(): Promise<void> {
+    await this._sleep(Math.max(1, this.interruptRecoveryDelayMs), this.waitAbortController?.signal);
   }
 
   /**
@@ -387,6 +435,25 @@ export class EventLoop {
     this.stopped = true;
     this.waitAbortController?.abort();
     this.runtime.abort();
+  }
+
+  /**
+   * Phase 2476 Step J: notify only the matching in-flight target. The protected
+   * stop/archive query is synchronous and read-only; failures never authorize cancel.
+   */
+  signalInterrupt(target: TraceId): void {
+    const active = this.activeInterrupt;
+    if (!active || active.target !== target || active.cancel.signal.aborted) return;
+    try {
+      if (this.interruptTargets?.accepted(target)) active.cancel.abort({ type: 'user' });
+    } catch (error) {
+      this.audit.write(
+        EVENTLOOP_AUDIT_EVENTS.FATAL,
+        'context=interrupt_signal',
+        `target=${target}`,
+        `error=${formatErr(error)}`,
+      );
+    }
   }
 
   private async _handleFailedTurn(
@@ -777,6 +844,7 @@ export class EventLoop {
       | 'system_prompt'
       | 'session_messages'
       | 'proactive_trim'
+      | 'interrupt_open'
       | 'turn_start_callback'
       | 'process_turn'
       | 'turn_result';
@@ -852,24 +920,137 @@ export class EventLoop {
         formatted = rechecked;
         addressedHandles = formatted.selected.map(e => e.handle);
         dispositionHandles = addressedHandles;
-        if (formatted.selected.length === 0) return 'continue';
         if (removedIds.size > 0) {
           messages = trimmedMessages.filter(message =>
             !message.inboxId || !removedIds.has(message.inboxId));
         }
       }
-      stage = 'turn_start_callback';
-      args.wrappedCallbacks?.onTurnStart?.(formatted.sources);
-      // Phase 2135 Step B：turn_start 发布成功后标记 active；sink 故障不阻断业务。
-      this._publishTurnState('turnStart');
-      stage = 'process_turn';
-      this.turnInFlight = true;
-      const result = await this.runtime
-        .processTurn(messages, systemPrompt, tools, args.wrappedCallbacks, undefined, args.recoveryFacts)
-        .finally(() => {
+      // Phase 2476 Step D：最终 selected 为空时不发布可中断目标。
+      if (formatted.selected.length === 0) return 'continue';
+      const traceId = makeTraceId(randomHex(8));
+      const wrappedCallbacks = args.wrappedCallbacks;
+      let terminalPublished = false;
+      const turnCallbacks: EventLoopStreamCallbacks | undefined = wrappedCallbacks
+        ? {
+            ...wrappedCallbacks,
+            onTurnEnd: () => {
+              terminalPublished = true;
+              wrappedCallbacks.onTurnEnd?.(traceId);
+            },
+            onTurnError: (error) => {
+              terminalPublished = true;
+              wrappedCallbacks.onTurnError?.(error, traceId);
+            },
+            onTurnInterrupted: (cause, message) => {
+              terminalPublished = true;
+              wrappedCallbacks.onTurnInterrupted?.(cause, message, traceId);
+            },
+          }
+        : undefined;
+
+      let result!: TurnResult;
+      let outcomeError: unknown;
+      let hasOutcomeError = false;
+      let stoppedBeforeExecution = false;
+      if (this.interruptSettlement) {
+        // The controller belongs to this target only and exists before open is published.
+        const active = { target: traceId, cancel: new AbortController() } as const;
+        this.activeInterrupt = active;
+        try {
+          // Open is the last operation before turn_start. Once it succeeds, every
+          // outcome (including callback failure and early stop) waits for close.
+          stage = 'interrupt_open';
+          const encodedSelection = await this.interruptSettlement.open(traceId, formatted, messages);
+          try {
+            stage = 'turn_start_callback';
+            args.wrappedCallbacks?.onTurnStart?.(formatted.sources, traceId);
+            this._publishTurnState('turnStart', traceId);
+            if (this.stopped) {
+              stoppedBeforeExecution = true;
+            } else {
+              stage = 'process_turn';
+              this.turnInFlight = true;
+              try {
+                result = await this.runtime.processTurn(
+                  messages, systemPrompt, tools, turnCallbacks, traceId, args.recoveryFacts,
+                  { signal: active.cancel.signal, recheck: () => this.signalInterrupt(traceId) },
+                );
+              } catch (error) {
+                // silent: 原 outcome 在 close 后按决定审计或重抛，此处不能抢先处置。
+                outcomeError = error;
+                hasOutcomeError = true;
+              } finally {
+                this.turnInFlight = false;
+                this._publishTurnState('turnFinish');
+              }
+            }
+          } catch (error) {
+            // silent: 回调/提前停止失败同属原 outcome，close 前不得进入旧 catch。
+            outcomeError = error;
+            hasOutcomeError = true;
+          }
+
+          const decision = await this.interruptSettlement.close(traceId);
+          if (decision === 'stopped') return 'break';
+          if (decision === 'accepted') {
+            if (hasOutcomeError || (!stoppedBeforeExecution && result.status === 'failed')) {
+              this.audit.write(
+                EVENTLOOP_AUDIT_EVENTS.FATAL,
+                'context=interrupt_accepted_outcome',
+                `trace_id=${traceId}`,
+                `error=${formatErr(hasOutcomeError ? outcomeError : result.error)}`,
+              );
+            }
+            const settled = await this.interruptSettlement.settle(
+              traceId,
+              encodedSelection,
+              formatted.selected.map(entry => ({ id: entry.message.id, handle: entry.handle })),
+            );
+            if (!settled) return 'break';
+            if (!terminalPublished) {
+              try {
+                turnCallbacks?.onTurnInterrupted?.(LOOP_INTERRUPT_CAUSES.user_interrupt);
+              } catch (error) {
+                // Terminal projection is isolated from the already accepted input disposition.
+                try {
+                  this.audit.write(
+                    EVENTLOOP_AUDIT_EVENTS.FATAL,
+                    'context=interrupt_terminal_fallback',
+                    `trace_id=${traceId}`,
+                    `error=${formatErr(error)}`,
+                  );
+                } catch (auditError) {
+                  writeHostStderr(`[event-loop] interrupt terminal audit failed: ${formatErr(auditError)}\n`); // console: terminal and audit both failed; stderr is the last evidence surface
+                }
+              }
+            }
+            return 'break';
+          }
+          // Only a durable ended decision restores the original outcome path.
+          if (hasOutcomeError) throw outcomeError;
+          if (stoppedBeforeExecution) {
+            dispositionSelected = true;
+            await this.runtime.nackHandles(addressedHandles, 'interrupted_before_injection', 'before_injection');
+            return 'break';
+          }
+        } finally {
+          if (this.activeInterrupt === active) this.activeInterrupt = undefined;
+        }
+      } else {
+        stage = 'turn_start_callback';
+        args.wrappedCallbacks?.onTurnStart?.(formatted.sources, traceId);
+        // Phase 2135 Step B：turn_start 发布成功后标记 active；sink 故障不阻断业务。
+        this._publishTurnState('turnStart', traceId);
+        stage = 'process_turn';
+        this.turnInFlight = true;
+        const running = this.runtime.processTurn(
+          messages, systemPrompt, tools, turnCallbacks, traceId, args.recoveryFacts,
+        );
+        result = await running.finally(() => {
           this.turnInFlight = false;
           this._publishTurnState('turnFinish');
         });
+      }
       stage = 'turn_result';
 
       if (result.status === 'success') {
@@ -954,6 +1135,8 @@ export class EventLoop {
   private async _runOpenChain(
     entryFingerprint: string,
   ): Promise<'completed' | 'failed' | 'idle'> {
+    if (!(await this._recoverInterruptedInputs())) return 'idle';
+    await this._cleanupInterruptControls();
     const streamCallbacks = this.streamWriter
       ? createStreamCallbacks(this.streamWriter, this.runtime)
       : undefined;
@@ -961,14 +1144,14 @@ export class EventLoop {
     const wrappedCallbacks: EventLoopStreamCallbacks | undefined = streamCallbacks || this.turnState
       ? {
           ...streamCallbacks,
-          onTurnEnd: () => {
-            try { streamCallbacks?.onTurnEnd?.(); } finally { this._publishTurnState('turnEnd'); }
+          onTurnEnd: (traceId) => {
+            try { streamCallbacks?.onTurnEnd?.(traceId); } finally { this._publishTurnState('turnEnd'); }
           },
-          onTurnError: (error) => {
-            try { streamCallbacks?.onTurnError?.(error); } finally { this._publishTurnState('turnError'); }
+          onTurnError: (error, traceId) => {
+            try { streamCallbacks?.onTurnError?.(error, traceId); } finally { this._publishTurnState('turnError'); }
           },
-          onTurnInterrupted: (cause, message) => {
-            try { streamCallbacks?.onTurnInterrupted?.(cause, message); } finally { this._publishTurnState('turnInterrupted'); }
+          onTurnInterrupted: (cause, message, traceId) => {
+            try { streamCallbacks?.onTurnInterrupted?.(cause, message, traceId); } finally { this._publishTurnState('turnInterrupted'); }
           },
         }
       : undefined;
@@ -981,6 +1164,10 @@ export class EventLoop {
 
     while (!this.stopped) {
       if (chainIters > 0) {
+        if (!(await this._recoverInterruptedInputs())) {
+          return sawFailure ? 'failed' : 'completed';
+        }
+        await this._cleanupInterruptControls();
         const gate = await this._checkLlmRequestGate();
         if (gate.kind === 'blocked' || gate.kind === 'indeterminate') {
           this.audit.write(
@@ -1059,10 +1246,14 @@ export class EventLoop {
   }
 
   /** turn-state 是旁路持久事实：写失败只审计，绝不改变 turn 业务控制流。 */
-  private _publishTurnState(operation: keyof EventLoopTurnStateSink): void {
+  private _publishTurnState(
+    operation: keyof EventLoopTurnStateSink,
+    traceId?: Parameters<EventLoopTurnStateSink['turnStart']>[0],
+  ): void {
     if (!this.turnState) return;
     try {
-      this.turnState[operation]();
+      if (operation === 'turnStart') this.turnState.turnStart(traceId);
+      else this.turnState[operation]();
     } catch (error) {
       try {
         this.audit.write(

@@ -12,6 +12,7 @@ export type {
   RuntimeConfigApplicationPort,
   RuntimeDependencies,
   TurnResult,
+  RuntimeTurnSignal,
   GuidanceCompose,
   GuidanceEnvelope,
   AppliedLLMIdentityPublishOutcome,
@@ -23,6 +24,8 @@ export type {
   RuntimeFinalKind,
   RuntimeStopOutcome,
   RuntimeStopPort,
+  InputEvidence,
+  InterruptedInputSink,
 } from './types.js';
 // phase 1856 (AE-D5): turn/provider 生命周期回调归 Runtime（invoke owner）；stream 段协议不转发
 export type { TurnLifecycleCallbacks, ProviderLifecycleCallbacks, RuntimeTurnCallbacks } from './turn-callbacks.js';
@@ -40,5 +43,6 @@ export {
 export { createRuntime, type CreateRuntimeOptions } from './create-runtime.js';
 // phase 488: reload inbox protocol barrel re-export (cli/config caller)
 export { RELOAD_LLM_CONFIG_MESSAGE_TYPE } from './inbox-message-types.js';
+export { USER_INTERRUPT_MESSAGE_TYPE } from './inbox-message-types.js';
 export { runtimeMotionConfigSchema } from './config-schema.js';
 export { clawConfigSchema } from './claw-config-schema.js';

@@ -16,7 +16,6 @@ import { DAEMON_AUDIT_EVENTS } from '../../src/daemon/audit-events.js';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import type { EventLoop } from '../../src/core/event-loop/index.js';
 import type { Watcher, WatchEvent, WatcherFactory } from '../../src/foundation/file-watcher/index.js';
-import { INTERRUPT_POLL_MAX_ERRORS } from '../../src/daemon/constants.js';
 import { createTrackedTempDirSync, cleanupTempDirSync } from '../utils/temp.js';
 import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
 
@@ -73,7 +72,7 @@ describe('phase 1952 Step B: interrupt watcher close 次失败留证', () => {
   });
 
   function startWith(run: ReturnType<typeof vi.fn>, audit: ReturnType<typeof createMockAudit>) {
-    const eventLoop = { run, abort: vi.fn() } as unknown as EventLoop;
+    const eventLoop = { run, abort: vi.fn(), signalInterrupt: vi.fn() } as unknown as EventLoop;
     return startDaemonLoop({
       fsFactory,
       eventLoop,
@@ -82,6 +81,16 @@ describe('phase 1952 Step B: interrupt watcher close 次失败留证', () => {
       label: '[test daemon]',
       audit: audit as never,
       createWatcher: failingCloseWatcherFactory,
+      interrupts: {
+        targets: {
+          pendingOpens: vi.fn(async () => []),
+          stoppedTargets: vi.fn(async () => []),
+          archiveSettled: vi.fn(async () => {}),
+          accepted: vi.fn(() => false),
+        },
+        delivery: { reconcile: vi.fn(async () => []) },
+        currentTarget: () => undefined,
+      } as never,
       onFatalExhausted: vi.fn().mockResolvedValue(undefined),
     });
   }
@@ -99,8 +108,7 @@ describe('phase 1952 Step B: interrupt watcher close 次失败留证', () => {
     handle = startWith(run, audit);
     await handle.promise;
 
-    // run reject 先经内层 finally close（context=cleanup）；catch 侧的 error close
-    // 是 watcher 未被 finally 清空时的兜底备份。主失败与次失败分别保留。
+    // Protected target watcher survives EventLoop retries and closes in runtime cleanup.
     const closeFailures = closeFailedEntries(audit);
     expect(closeFailures.length).toBeGreaterThanOrEqual(1);
     expect(closeFailures[0].some(c => String(c).startsWith('reason=') && String(c).includes('close boom'))).toBe(true);
@@ -109,7 +117,7 @@ describe('phase 1952 Step B: interrupt watcher close 次失败留证', () => {
       e.some(c => String(c) === 'reason=eventloop_crash'))).toBe(true);
   });
 
-  it('finally cleanup path：正常 tick 后 close 失败 → CLOSE_FAILED(context=cleanup)', async () => {
+  it('finally cleanup path：正常 tick 后 close 失败 → CLOSE_FAILED(context=target_cleanup)', async () => {
     const audit = createMockAudit();
     let handle: { promise: Promise<void>; stop: () => void };
     const run = vi.fn().mockImplementation(() => {
@@ -119,12 +127,12 @@ describe('phase 1952 Step B: interrupt watcher close 次失败留证', () => {
     handle = startWith(run, audit);
     await handle.promise;
 
-    const closeFailures = closeFailedEntries(audit, 'cleanup');
+    const closeFailures = closeFailedEntries(audit, 'target_cleanup');
     expect(closeFailures).toHaveLength(1);
     expect(closeFailures[0].some(c => String(c).includes('close boom'))).toBe(true);
   });
 
-  it('disable path：poller 错误达上限后 close 失败 → CLOSE_FAILED(context=disable)，disable 主事实保留', async () => {
+  it('disable path：target watcher 错误后 close 失败 → CLOSE_FAILED(context=target_disable)，disable 主事实保留', async () => {
     const audit = createMockAudit();
     // run 永不自行 resolve（由测试手动了结），让 watcher onError 驱动 disable 分支
     let releaseRun: (() => void) | undefined;
@@ -136,16 +144,14 @@ describe('phase 1952 Step B: interrupt watcher close 次失败留证', () => {
       () => { expect(lastCaptured?.onError).toBeDefined(); },
       { timeout: WAIT_FOR_DEFAULT_BUDGET_MS },
     );
-    for (let i = 0; i < INTERRUPT_POLL_MAX_ERRORS; i++) {
-      lastCaptured!.onError!(new Error(`poll err ${i}`));
-    }
+    lastCaptured!.onError!(new Error('target watch err'));
 
     await vi.waitFor(() => {
-      expect(closeFailedEntries(audit, 'disable').length).toBe(1);
+      expect(closeFailedEntries(audit, 'target_disable').length).toBe(1);
     }, { timeout: WAIT_FOR_DEFAULT_BUDGET_MS });
-    expect(closeFailedEntries(audit, 'disable')[0].some(c => String(c).includes('close boom'))).toBe(true);
+    expect(closeFailedEntries(audit, 'target_disable')[0].some(c => String(c).includes('close boom'))).toBe(true);
     // disable 主事实仍保留，close 次失败独立留证
-    expect(audit.entries.some(e => e[0] === DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_POLLER_DISABLED)).toBe(true);
+    expect(audit.entries.some(e => e[0] === DAEMON_AUDIT_EVENTS.INTERRUPT_UNKNOWN)).toBe(true);
 
     handle.stop();  // 同时清掉 30s recovery timer
     releaseRun?.();

@@ -28,7 +28,7 @@ describe('phase 1365: Runtime inbox delivery boundary', () => {
     ]) {
       expect(body).toContain(`${member}(`);
     }
-    expect(source).toContain('drainAndDeliver(): Promise<InboxDeliveryResult>');
+    expect(source).toContain('drainAndDeliver(options?: InboxDrainOptions): Promise<InboxDeliveryResult>');
     expect(source).toContain('export class InboxReader implements InboxDeliverySession');
     expect(barrel).toContain('InboxDeliverySession');
     expect(barrel).toContain('InboxDeliveryBatch');

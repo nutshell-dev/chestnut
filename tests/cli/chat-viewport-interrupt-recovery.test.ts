@@ -1,25 +1,30 @@
-/** Phase 2135 Step D：恢复 active 后，真实 Esc 写文件经 watcher callback 驱动 abort。 */
+/** Recovered motion Esc targets the recovered trace through the real Daemon entry. */
 import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
   DAEMON_HEARTBEAT_FILE,
   DAEMON_TURN_STATE_FILE,
+  submitInterruptTarget,
 } from '../../src/daemon/index.js';
-import { DAEMON_AUDIT_EVENTS } from '../../src/daemon/audit-events.js';
-import { createInterruptWatcher } from '../../src/daemon/interrupt-watcher.js';
+import { createInterruptTargetStore } from '../../src/daemon/interrupt-target.js';
+import { createInterruptTargetWatcher } from '../../src/daemon/interrupt-watcher.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import type { WatchEvent, WatcherFactory } from '../../src/foundation/file-watcher/index.js';
 import { createTuiInputHandler, type InputHandlerDeps } from '../../src/viewport/chat-viewport-input.js';
 import { recoverMotionTurnState } from '../../src/viewport/chat-viewport-turn-recovery.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../utils/temp.js';
 
+const TRACE = '0123456789abcdef';
+
 describe('chat viewport recovered-turn Esc integration', () => {
-  it('persists a real interrupt file after recovery and aborts through the real watcher callback', () => {
+  it('submits the recovered trace and wakes targeted reconciliation without a legacy file', async () => {
     const agentDir = createTrackedTempDirSync('viewport-esc-recovery-');
     try {
       const now = 1_000_000;
       const agentFs = new NodeFileSystem({ baseDir: agentDir });
+      const store = createInterruptTargetStore({ fs: agentFs, clawId: 'motion' });
+      await store.open(TRACE, 'v1:test-selection');
       agentFs.writeAtomicSync(DAEMON_TURN_STATE_FILE, JSON.stringify({
         schema_version: 1,
         phase: 'active',
@@ -28,6 +33,7 @@ describe('chat viewport recovered-turn Esc integration', () => {
         startedAtMs: now - 2_000,
         clawId: 'motion',
         daemonPid: 4242,
+        traceId: TRACE,
       }));
       agentFs.writeAtomicSync(DAEMON_HEARTBEAT_FILE, JSON.stringify({
         schema_version: 2,
@@ -38,11 +44,15 @@ describe('chat viewport recovered-turn Esc integration', () => {
       }));
 
       let active = false;
+      let visibleTarget: string | undefined;
       const turnTracker = {
-        begin: vi.fn(() => { active = true; }),
-        forceReset: vi.fn(() => { active = false; }),
+        begin: vi.fn((traceId?: string) => { active = true; visibleTarget = traceId; }),
+        forceReset: vi.fn(() => { active = false; visibleTarget = undefined; }),
         isActive: () => active,
-        requestInterrupt: vi.fn(),
+        currentTarget: () => visibleTarget,
+        requestInterrupt: vi.fn(() => ({ target: TRACE, generation: 1 })),
+        resolveInterrupt: vi.fn(),
+        failInterrupt: vi.fn(),
       };
       const audit = { write: vi.fn() };
       recoverMotionTurnState({
@@ -52,9 +62,9 @@ describe('chat viewport recovered-turn Esc integration', () => {
         audit,
         now: () => now,
       });
-      expect(active).toBe(true);
+      expect(visibleTarget).toBe(TRACE);
 
-      const abort = vi.fn();
+      const signalInterrupt = vi.fn();
       const onError = vi.fn();
       let watchCallback: (event: WatchEvent) => void = () => {
         throw new Error('watcher callback not captured');
@@ -64,22 +74,20 @@ describe('chat viewport recovered-turn Esc integration', () => {
         return {
           close: vi.fn(() => Promise.resolve()),
           isActive: () => true,
-          getPath: () => path.join(agentDir, 'interrupt'),
+          getPath: () => path.join(agentDir, 'system', 'interrupts'),
         };
       };
-      createInterruptWatcher({
-        agentFs,
+      createInterruptTargetWatcher({
         agentDir,
-        onInterrupt: abort,
+        onTargets: () => {
+          if (store.accepted(TRACE)) signalInterrupt(TRACE);
+        },
         onError,
-        audit,
         createWatcher,
       });
 
       const input = createTuiInputHandler({
-        fs: agentFs,
         audit: audit as unknown as InputHandlerDeps['audit'],
-        agentDir,
         turnTracker: turnTracker as unknown as InputHandlerDeps['turnTracker'],
         mainUI: {
           enterPhase: vi.fn(),
@@ -91,20 +99,28 @@ describe('chat viewport recovered-turn Esc integration', () => {
         requestRender: vi.fn(),
         resolveExit: vi.fn(),
         setShutdownReason: vi.fn(),
+        submitInterruptTarget: traceId => submitInterruptTarget({
+          fs: agentFs,
+          clawId: 'motion',
+          traceId,
+        }),
       });
 
       expect(input('\x1b')).toEqual({ consume: true });
-      const interruptPath = path.join(agentDir, 'interrupt');
-      expect(fs.existsSync(interruptPath)).toBe(true);
-      expect(turnTracker.requestInterrupt).toHaveBeenCalledWith('esc');
+      await vi.waitFor(() => expect(turnTracker.resolveInterrupt).toHaveBeenCalledWith(
+        { target: TRACE, generation: 1 },
+        'accepted',
+      ));
+      expect(fs.existsSync(path.join(agentDir, 'interrupt'))).toBe(false);
+      expect(store.accepted(TRACE)).toBe(true);
 
-      watchCallback({ type: 'add', path: interruptPath });
+      watchCallback({
+        type: 'addDir',
+        path: path.join(agentDir, 'system', 'interrupts', `stop-${TRACE}`),
+      });
 
-      expect(fs.existsSync(interruptPath)).toBe(false);
-      expect(abort).toHaveBeenCalledTimes(1);
+      expect(signalInterrupt).toHaveBeenCalledExactlyOnceWith(TRACE);
       expect(onError).not.toHaveBeenCalled();
-      expect(audit.write).toHaveBeenCalledWith(DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_FILE_DELETED);
-      expect(audit.write).toHaveBeenCalledWith(DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_ABORT_SUCCEEDED);
     } finally {
       cleanupTempDirSync(agentDir);
     }

@@ -65,6 +65,9 @@ import type { AgentAccessBinding } from '../foundation/tools/index.js';
 interface CoreInfraInput {
   config: AssembleConfig;
   createSkillSystem?: typeof defaultCreateSkillSystem;
+  /** Phase 2476 Step M: narrow real-process test boundaries; production leaves both absent. */
+  providerFactory?: llmProviderCall.ProviderFactory;
+  fsFactory?: (baseDir: string) => FileSystem;
   /** phase 1243 Step B: external production contributions（audit file routing 等） */
   contributions?: AssemblyContributions;
 }
@@ -118,7 +121,7 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
 
   // phase155A + B + C 联合约定：system 组件无权限校验；工具层强制权限校验
   // systemFs: used by AuditWriter / Snapshot / DialogStore / Skill/Contract/Outbox/Inbox/Task/Context/Stream
-  const fsFactory = (baseDir: string): FileSystem => new NodeFileSystem({ baseDir });
+  const fsFactory = input.fsFactory ?? ((baseDir: string): FileSystem => new NodeFileSystem({ baseDir }));
   // Phase 1288 Step B: retention SoT = AuditLog 自家 config store（.chestnut/audit/config.yaml）；
   // missing → null（与旧 root schema default 行为等价、不静默创建）；invalid → throw（fail-loud）。
   const auditMaxSizeMb = readWorkspaceAuditRetentionMaxSizeMb(fsFactory(resolveChestnutRoot(clawDir, isMotion)));
@@ -315,7 +318,7 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
       // setup/assembly 组合闭包内固定创建一次 raw store；公共输出只保留中性 ProviderFactory。
       const authentication = createAuthenticationSetup({ fsFactory, chestnutRoot: resolveChestnutRoot(clawDir, isMotion), env: process.env });
       const credentialStore = llmProviderCredentialRuntime.createStore(authentication);
-      const providerFactory: llmProviderCall.ProviderFactory =
+      const providerFactory: llmProviderCall.ProviderFactory = input.providerFactory ??
         llmProviderCredentialRuntime.createProviderInputFactory(
           { credentialStore },
           { auditLog },

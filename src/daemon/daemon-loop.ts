@@ -12,17 +12,22 @@
 
 import * as path from 'path';
 import { formatErr } from "../foundation/node-utils/index.js";
-import type { FileSystem } from '../foundation/fs/index.js';
-import type { AuditLog } from '../foundation/audit/index.js';
-import { createHourlyHeartbeatAccumulator } from '../foundation/audit/index.js';
+import { isFileNotFound, type FileSystem } from '../foundation/fs/index.js';
+import type { AuditLog, TraceId } from '../foundation/audit/index.js';
+import { createHourlyHeartbeatAccumulator, makeTraceId } from '../foundation/audit/index.js';
 import { DAEMON_AUDIT_EVENTS } from './audit-events.js';
-import { createInterruptWatcher } from './interrupt-watcher.js';
+import { createInterruptTargetWatcher } from './interrupt-watcher.js';
 import {
   DAEMON_STATE_DIR,
   STARTUP_CHECK_TS_FILE,
   MAX_LOOP_FATAL_RESTARTS,
   LOOP_FATAL_BACKOFF_INITIAL_MS,
   LOOP_FATAL_BACKOFF_MAX_MS,
+  INTERRUPT_TARGET_RECHECK_MS,
+  INTERRUPT_DELIVERY_BACKOFF_INITIAL_MS,
+  INTERRUPT_DELIVERY_BACKOFF_MAX_MS,
+  INTERRUPT_TARGET_WATCHER_BACKOFF_INITIAL_MS,
+  INTERRUPT_TARGET_WATCHER_BACKOFF_MAX_MS,
 } from './constants.js';
 import { writeDaemonHeartbeat } from './heartbeat-fact.js';
 import type { DaemonTurnStateStore } from './turn-state.js';
@@ -31,12 +36,9 @@ import type { Heartbeat } from '../core/heartbeat/index.js';
 import { notifyInbox, createInboxReader } from '../foundation/messaging/index.js';
 import { classifyStartupCheckCooldown, startupCheckEnvironmentEligible } from './startup-check.js';
 import { startupCheckMessage } from '../templates/messages/index.js';
-import {
-  INTERRUPT_POLL_MAX_ERRORS,
-  INTERRUPT_POLL_RECOVERY_BACKOFF_MS,
-  INTERRUPT_POLL_WARN_EVERY,
-} from './constants.js';
 import type { EventLoop } from '../core/event-loop/index.js';
+import type { InterruptDelivery } from './interrupt-delivery.js';
+import type { InterruptTargetStore } from './interrupt-target.js';
 
 /** motion 专用扩展（claw daemon 整体省略此组） */
 interface DaemonMotionExtensions {
@@ -196,6 +198,14 @@ export interface DriverHandle {
   requestStop(): DriverStopHandle;
 }
 
+export interface DaemonInterruptRuntime {
+  readonly targets: InterruptTargetStore;
+  readonly delivery: InterruptDelivery;
+  /** Runtime's current trace; rechecks never enumerate other targets. */
+  readonly currentTarget: () => TraceId | undefined;
+  readonly processGenerationId?: string;
+}
+
 interface DaemonLoopOptions {
   // 核心驱动
   fsFactory: (baseDir: string) => FileSystem;
@@ -217,6 +227,8 @@ interface DaemonLoopOptions {
   /** 与 generation activation 同一次 capture 的身份；缺失时心跳写失败并审计。 */
   heartbeatIdentity?: { generationId: string; startTime: string };
 
+  /** Step K is explicitly optional for legacy narrow test construction. */
+  interrupts?: DaemonInterruptRuntime;
   /** watcher factory。测试可注入 fake 避免真实 chokidar。默认 createWatcher。 */
   createWatcher?: WatcherFactory;
 }
@@ -241,7 +253,6 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
     agentDir,
     audit,
   });
-  let recoveryTimer: ReturnType<typeof setTimeout> | null = null;
   // phase 1873 Step I: fatal 恢复退避 timer/resolver（stop 可中断等待）
   let fatalBackoffTimer: ReturnType<typeof setTimeout> | null = null;
   let fatalBackoffResolve: (() => void) | null = null;
@@ -297,8 +308,33 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
     }
   };
 
+  const auditLegacyInterruptFile = (workRef?: string): void => {
+    try {
+      const stat = agentFs.statSync('interrupt', { followSymlinks: false });
+      writeAuditObserved(
+        'legacy_interrupt_audit',
+        workRef,
+        DAEMON_AUDIT_EVENTS.LEGACY_INTERRUPT_FILE_RETAINED,
+        `kind=${stat.isDirectory ? 'directory' : 'file'}`,
+        'action=retained',
+        'reason=missing_target_identity',
+      );
+    } catch (error) {
+      if (!isFileNotFound(error)) {
+        writeAuditObserved(
+          'legacy_interrupt_audit',
+          workRef,
+          DAEMON_AUDIT_EVENTS.INTERRUPT_UNKNOWN,
+          'stage=legacy_file_scan',
+          'action=retained',
+          `error=${formatErr(error)}`,
+        );
+      }
+    }
+  };
+
   const observeWatcherCloseFailure = (
-    stage: 'interrupt_watcher_disable' | 'interrupt_watcher_cleanup' | 'interrupt_watcher_error',
+    stage: 'interrupt_watcher_disable' | 'interrupt_target_watcher_cleanup',
     workRef: string,
     closeError: unknown,
   ): void => {
@@ -332,6 +368,380 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
       maybeComplete();
     }
   };
+
+  // Phase 2476 Step K/L: one protected target watcher and one independent
+  // delivery worker. Untargeted legacy files never enter the cancellation path.
+  const interrupts = options.interrupts;
+  let targetWatcher: Watcher | null = null;
+  let targetWatcherRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  let targetWatcherBackoff = INTERRUPT_TARGET_WATCHER_BACKOFF_INITIAL_MS;
+  let targetRecheckTimer: ReturnType<typeof setTimeout> | null = null;
+  let deliveryRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let deliveryBackoff = INTERRUPT_DELIVERY_BACKOFF_INITIAL_MS;
+  let deliveryRunning = false;
+  let deliveryAgain = false;
+  let deliveryActive: Promise<void> | null = null;
+  let finishInterruptRuntime: () => void = () => undefined;
+  let interruptRuntimePromise: Promise<void> = Promise.resolve();
+  const acceptedAuditTargets = new Set<string>();
+  const signaledTargets = new Set<string>();
+
+  const auditInterrupt = (
+    type: string,
+    target: string,
+    stage: string,
+    workRef: string | undefined,
+    ...cols: (string | number)[]
+  ): void => {
+    writeAuditObserved(
+      `interrupt_${stage}_audit`,
+      workRef,
+      type,
+      `event_id=${target ? `interrupt-${target}` : ''}`,
+      `trace_id=${target}`,
+      `claw_id=${options.clawId}`,
+      `generation=${interrupts?.processGenerationId ?? 'unknown'}`,
+      `stage=${stage}`,
+      ...cols,
+    );
+  };
+
+  const signalTarget = (traceId: TraceId, stage: string, workRef?: string): void => {
+    if (!interrupts || signaledTargets.has(traceId)) return;
+    try {
+      if (!interrupts.targets.accepted(traceId)) return;
+      if (!acceptedAuditTargets.has(traceId)) {
+        acceptedAuditTargets.add(traceId);
+        auditInterrupt(DAEMON_AUDIT_EVENTS.INTERRUPT_ACCEPTED, traceId, stage, workRef);
+      }
+      // This is the only cancellation handoff. Delivery runs independently and
+      // cannot delay or manufacture this signal.
+      eventLoop.signalInterrupt(traceId);
+      signaledTargets.add(traceId);
+      auditInterrupt(DAEMON_AUDIT_EVENTS.INTERRUPT_SIGNAL, traceId, stage, workRef);
+    } catch (error) {
+      auditInterrupt(
+        DAEMON_AUDIT_EVENTS.INTERRUPT_UNKNOWN,
+        traceId,
+        stage,
+        workRef,
+        `error=${formatErr(error)}`,
+      );
+    }
+  };
+
+  const signalCurrentTarget = (stage: string): void => {
+    if (!interrupts) return;
+    try {
+      const current = interrupts.currentTarget();
+      if (current) signalTarget(current, stage);
+    } catch (error) {
+      auditInterrupt(
+        DAEMON_AUDIT_EVENTS.INTERRUPT_UNKNOWN,
+        '',
+        stage,
+        undefined,
+        `error=${formatErr(error)}`,
+      );
+    }
+  };
+
+  const scanStoppedTargets = async (stage: string, workRef?: string): Promise<void> => {
+    if (!interrupts) return;
+    const stops = await interrupts.targets.stoppedTargets();
+    for (const target of stops) signalTarget(makeTraceId(target.traceId), stage, workRef);
+  };
+
+  const waitForDelivery = async (): Promise<void> => {
+    while (deliveryActive) await deliveryActive;
+  };
+
+  const startDelivery = (): void => {
+    if (!interrupts || stopping || deliveryRunning || deliveryRetryTimer) return;
+    deliveryRunning = true;
+    deliveryAgain = false;
+    const active = trackWork('interrupt_delivery', async workRef => {
+      let retryError: string | undefined;
+      try {
+        const outcomes = await interrupts.delivery.reconcile();
+        for (const outcome of outcomes) {
+          if (outcome.kind === 'delivered') {
+            auditInterrupt(
+              DAEMON_AUDIT_EVENTS.INTERRUPT_DELIVERY,
+              outcome.target,
+              'delivery',
+              workRef,
+              `location=${outcome.location}`,
+            );
+          } else if (outcome.kind === 'in_flight') {
+            deliveryAgain = true;
+          } else {
+            retryError ??= `${outcome.target}: ${outcome.kind}: ${outcome.error ?? 'unknown'}`;
+            auditInterrupt(
+              DAEMON_AUDIT_EVENTS.INTERRUPT_RETRY,
+              outcome.target,
+              'delivery',
+              workRef,
+              `error=${outcome.error ?? outcome.kind}`,
+            );
+          }
+        }
+        if (retryError === undefined) {
+          await interrupts.targets.archiveSettled();
+          deliveryBackoff = INTERRUPT_DELIVERY_BACKOFF_INITIAL_MS;
+        }
+      } catch (error) {
+        retryError = formatErr(error);
+        auditInterrupt(
+          DAEMON_AUDIT_EVENTS.INTERRUPT_RETRY,
+          '',
+          'delivery',
+          workRef,
+          `error=${retryError}`,
+        );
+      } finally {
+        deliveryRunning = false;
+        if (retryError !== undefined) {
+          if (!stopping) {
+            const delay = deliveryBackoff;
+            deliveryBackoff = Math.min(
+              deliveryBackoff * 2,
+              INTERRUPT_DELIVERY_BACKOFF_MAX_MS,
+            );
+            deliveryRetryTimer = setTimeout(() => {
+              deliveryRetryTimer = null;
+              startDelivery();
+            }, delay);
+            deliveryRetryTimer.unref();
+          }
+        } else if (deliveryAgain && !stopping) {
+          startDelivery();
+        }
+      }
+    }).catch(error => {
+      // trackWork retains unexpected adapter failures; keep the driver alive and
+      // preserve a structured K audit without starting an unbounded retry loop.
+      auditInterrupt(
+        DAEMON_AUDIT_EVENTS.INTERRUPT_UNKNOWN,
+        '',
+        'delivery_work',
+        undefined,
+        `error=${formatErr(error)}`,
+      );
+    });
+    deliveryActive = active;
+    void active.finally(() => {
+      if (deliveryActive === active) deliveryActive = null;
+    });
+  };
+
+  const wakeDelivery = (): void => {
+    if (!interrupts || stopping) return;
+    if (deliveryRunning) {
+      deliveryAgain = true;
+      return;
+    }
+    // A scheduled failure retry owns its original deadline; frequent ordinary
+    // events neither clear nor postpone it.
+    if (deliveryRetryTimer) return;
+    startDelivery();
+  };
+
+  const handleTargetWake = (): void => {
+    signalCurrentTarget('notify');
+    wakeDelivery();
+  };
+
+  const scheduleTargetWatcherRecovery = (): void => {
+    if (!interrupts || stopping || targetWatcherRecoveryTimer) return;
+    const delay = targetWatcherBackoff;
+    targetWatcherBackoff = Math.min(
+      targetWatcherBackoff * 2,
+      INTERRUPT_TARGET_WATCHER_BACKOFF_MAX_MS,
+    );
+    targetWatcherRecoveryTimer = setTimeout(() => {
+      targetWatcherRecoveryTimer = null;
+      installTargetWatcher();
+      if (targetWatcher && !stopping) {
+        void trackWork('interrupt_target_recovery_scan', async workRef => {
+          try {
+            await scanStoppedTargets('watcher_recovery', workRef);
+            handleTargetWake();
+          } catch (error) {
+            auditInterrupt(
+              DAEMON_AUDIT_EVENTS.INTERRUPT_UNKNOWN,
+              '',
+              'watcher_recovery',
+              workRef,
+              `error=${formatErr(error)}`,
+            );
+          }
+        }).catch(() => {
+          // silent: trackWork retains unexpected failures in the driver stop observation.
+        });
+      }
+    }, delay);
+    targetWatcherRecoveryTimer.unref();
+  };
+
+  const disableTargetWatcher = (error: unknown): void => {
+    auditInterrupt(
+      DAEMON_AUDIT_EVENTS.INTERRUPT_UNKNOWN,
+      '',
+      'watcher',
+      undefined,
+      `error=${formatErr(error)}`,
+    );
+    const closing = targetWatcher;
+    targetWatcher = null;
+    if (closing) {
+      void trackWork('interrupt_watcher_disable', async workRef => {
+        try {
+          await closing.close();
+        } catch (closeError) {
+          observeWatcherCloseFailure('interrupt_watcher_disable', workRef, closeError);
+          writeAuditObserved(
+            'interrupt_target_watcher_disable_audit',
+            workRef,
+            DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_WATCHER_CLOSE_FAILED,
+            'context=target_disable',
+            `reason=${formatErr(closeError)}`,
+          );
+        }
+      }).catch(() => {
+        // silent: trackWork retains unexpected close adapter failures in the stop observation.
+      });
+    }
+    scheduleTargetWatcherRecovery();
+  };
+
+  function installTargetWatcher(): void {
+    if (!interrupts || stopping || targetWatcher) return;
+    try {
+      agentFs.ensureDirSync('system/interrupts');
+      targetWatcher = createInterruptTargetWatcher({
+        agentDir,
+        createWatcher,
+        onTargets: handleTargetWake,
+        onError: disableTargetWatcher,
+      });
+      targetWatcherBackoff = INTERRUPT_TARGET_WATCHER_BACKOFF_INITIAL_MS;
+    } catch (error) {
+      auditInterrupt(
+        DAEMON_AUDIT_EVENTS.INTERRUPT_UNKNOWN,
+        '',
+        'watcher_install',
+        undefined,
+        `error=${formatErr(error)}`,
+      );
+      scheduleTargetWatcherRecovery();
+    }
+  }
+
+  const reconcileInterruptStartup = async (workRef: string): Promise<void> => {
+    if (!interrupts) return;
+    // Install first, then scan. No startup cleanup deletes or synthesizes targets.
+    installTargetWatcher();
+    try {
+      const opens = await interrupts.targets.pendingOpens();
+      for (const target of opens) {
+        try {
+          const decision = await interrupts.targets.close(target.traceId);
+          if (decision === 'accepted') {
+            signalTarget(makeTraceId(target.traceId), 'startup_close', workRef);
+          } else {
+            auditInterrupt(
+              decision === 'ended' ? DAEMON_AUDIT_EVENTS.INTERRUPT_END : DAEMON_AUDIT_EVENTS.INTERRUPT_UNKNOWN,
+              target.traceId,
+              'startup_close',
+              workRef,
+              ...(decision === 'unknown' ? ['error=close decision unknown'] : []),
+            );
+          }
+        } catch (error) {
+          auditInterrupt(
+            DAEMON_AUDIT_EVENTS.INTERRUPT_UNKNOWN,
+            target.traceId,
+            'startup_close',
+            workRef,
+            `error=${formatErr(error)}`,
+          );
+        }
+      }
+      await scanStoppedTargets('startup_scan', workRef);
+    } catch (error) {
+      auditInterrupt(
+        DAEMON_AUDIT_EVENTS.INTERRUPT_UNKNOWN,
+        '',
+        'startup_scan',
+        workRef,
+        `error=${formatErr(error)}`,
+      );
+    }
+    wakeDelivery();
+  };
+
+  const startTargetRecheck = (): void => {
+    if (!interrupts || stopping || targetRecheckTimer) return;
+    const recheck = (): void => {
+      targetRecheckTimer = null;
+      if (stopping) return;
+      // Only the current T is read on this bounded-interval fallback. No inbox
+      // enumeration, archive history scan, or delivery work blocks this hot path.
+      signalCurrentTarget('recheck');
+      targetRecheckTimer = setTimeout(recheck, INTERRUPT_TARGET_RECHECK_MS);
+      targetRecheckTimer.unref();
+    };
+    targetRecheckTimer = setTimeout(recheck, INTERRUPT_TARGET_RECHECK_MS);
+    targetRecheckTimer.unref();
+  };
+
+  const stopTargetRecheck = (): void => {
+    const timer = targetRecheckTimer;
+    targetRecheckTimer = null;
+    if (timer) attemptStopAction('interrupt_recheck_clear', () => clearTimeout(timer));
+  };
+
+  const clearInterruptTimers = (): void => {
+    for (const timer of [targetWatcherRecoveryTimer, targetRecheckTimer, deliveryRetryTimer]) {
+      if (timer) attemptStopAction('interrupt_timer_clear', () => clearTimeout(timer));
+    }
+    targetWatcherRecoveryTimer = null;
+    targetRecheckTimer = null;
+    deliveryRetryTimer = null;
+  };
+
+  if (interrupts) {
+    interruptRuntimePromise = trackWork('interrupt_runtime', async workRef => {
+      await new Promise<void>(resolve => { finishInterruptRuntime = resolve; });
+      clearInterruptTimers();
+      await waitForDelivery();
+      const closing = targetWatcher;
+      targetWatcher = null;
+      if (closing) {
+        try {
+          await closing.close();
+        } catch (error) {
+          observeWatcherCloseFailure('interrupt_target_watcher_cleanup', workRef, error);
+          writeAuditObserved(
+            'interrupt_target_watcher_cleanup_audit',
+            workRef,
+            DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_WATCHER_CLOSE_FAILED,
+            'context=target_cleanup',
+            `reason=${formatErr(error)}`,
+          );
+        }
+      }
+    }).catch(error => {
+      auditInterrupt(
+        DAEMON_AUDIT_EVENTS.INTERRUPT_UNKNOWN,
+        '',
+        'runtime_cleanup',
+        undefined,
+        `error=${formatErr(error)}`,
+      );
+    });
+  }
 
   // phase 1154 r+ derive: 60s liveness 心跳（B + 心跳混合方案）
   const LIVENESS_HEARTBEAT_MS = 60_000;
@@ -399,12 +809,6 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
     if (timer) attemptStopAction(stage, () => clearInterval(timer));
   };
 
-  const clearRecoveryTimer = (stage: string): void => {
-    const timer = recoveryTimer;
-    recoveryTimer = null;
-    if (timer) attemptStopAction(stage, () => clearTimeout(timer));
-  };
-
   const requestStop = (): DriverStopHandle => {
     if (stopState) return stopState.handle;
     stopping = true;
@@ -420,7 +824,7 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
 
     attemptStopAction('eventloop_abort', () => eventLoop.abort());
     clearLiveness('liveness_clear');
-    clearRecoveryTimer('recovery_timer_clear');
+    clearInterruptTimers();
     const backoffTimer = fatalBackoffTimer;
     fatalBackoffTimer = null;
     if (backoffTimer) {
@@ -454,6 +858,11 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
   let consecutiveFatal = 0;
 
   const promise = (async () => {
+    try {
+    if (!stopped) auditLegacyInterruptFile();
+    if (interrupts && !stopped) {
+      await trackWork('interrupt_startup', reconcileInterruptStartup);
+    }
     while (!stopped) {
       // phase 1794: Startup 两阶段投递——typed outcome；失败阶段留证据、下 tick 重试
       // phase 1838: deliver 异步——以真实消息记录确认 fired；查询未知 = pending_retry
@@ -483,132 +892,21 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
       }
       if (stopped) break;
 
-      let interruptWatcher: Watcher | null = null;
-
-      if (recoveryTimer) {
-        clearTimeout(recoveryTimer);
-        recoveryTimer = null;
-      }
-
       let fatalExhausted = false;
       await trackWork('eventloop_iteration', async workRef => {
       try {
-        // Event-driven interrupt watcher (phase 361: 替原 setInterval polling)
-        let interruptErrCount = 0;
-        const onInterrupt = (): void => {
-          eventLoop.abort();
-          interruptErrCount = 0;
-        };
-        const onInterruptError = (err: Error): void => {
-          interruptErrCount++;
-          // phase 123: per-WARN_EVERY audit emit (DP「不丢弃静默」)
-          if (interruptErrCount % INTERRUPT_POLL_WARN_EVERY === 0) {
-            audit.write(
-              DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_POLLER_ERROR,
-              `error_count=${interruptErrCount}`,
-              `last_error=${formatErr(err)}`,
-            );
-          }
-          if (interruptErrCount >= INTERRUPT_POLL_MAX_ERRORS) {
-            audit.write(DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_POLLER_DISABLED, `error_count=${interruptErrCount}`, `last_error=${formatErr(err)}`);
-            const closingWatcher = interruptWatcher;
-            if (closingWatcher) {
-              void trackWork('interrupt_watcher_disable', async disableWorkRef => {
-                try {
-                  await closingWatcher.close();
-                } catch (closeErr) {
-                  observeWatcherCloseFailure('interrupt_watcher_disable', disableWorkRef, closeErr);
-                  writeAuditObserved(
-                    'interrupt_watcher_disable_audit',
-                    disableWorkRef,
-                    DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_WATCHER_CLOSE_FAILED,
-                    `context=disable`,
-                    `reason=${formatErr(closeErr)}`,
-                  );
-                }
-              }).catch(() => {
-                // silent: trackWork retains registration and unexpected adapter failures.
-              });
-            }
-            interruptWatcher = null;
-            // phase 229: DP「中断可恢复」+ DP「系统能自己做的就自己做好」delayed retry recovery
-            // phase 1072: wrap recovery in try/catch + bounded exponential backoff + cancel on stop.
-            const MAX_RECOVERY_RETRIES = 5;
-            const INITIAL_BACKOFF = INTERRUPT_POLL_RECOVERY_BACKOFF_MS;
-            const MAX_BACKOFF = 5 * 60 * 1000;
-            let recoveryFailures = 0;
-            let backoff = INITIAL_BACKOFF;
-
-            const tryRecover = () => {
-              if (stopping) return;
-              try {
-                interruptErrCount = 0;
-                audit.write(DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_POLLER_RECOVERY_ATTEMPT, `backoff_ms=${backoff}`);
-                interruptWatcher = createInterruptWatcher({
-                  agentFs, agentDir, onInterrupt, onError: onInterruptError, createWatcher, audit,
-                });
-                audit.write(DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_POLLER_RECOVERED);
-                backoff = INITIAL_BACKOFF;
-                recoveryFailures = 0;
-              } catch (err) {
-                recoveryFailures++;
-                audit.write(
-                  DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_POLLER_RECOVERY_FAILED,
-                  `attempt=${recoveryFailures}`,
-                  `reason=${formatErr(err)}`,
-                );
-                if (recoveryFailures < MAX_RECOVERY_RETRIES && !stopping) {
-                  backoff = Math.min(backoff * 2, MAX_BACKOFF);
-                  recoveryTimer = setTimeout(tryRecover, backoff);
-                }
-              }
-            };
-            recoveryTimer = setTimeout(tryRecover, backoff);
-          }
-        };
-
-        interruptWatcher = createInterruptWatcher({
-          agentFs, agentDir, onInterrupt, onError: onInterruptError, createWatcher, audit,
-        });
-
+        startTargetRecheck();
         try {
           // 核心变更：委托 EventLoop 处理所有调度逻辑
           await eventLoop.run();
           // phase 1873 Step I: 一次正常返回（本 tick 未被 fatal 中断）→ 恢复预算归零
           consecutiveFatal = 0;
         } finally {
-          if (interruptWatcher) {
-            // cleanup path; close 失败不影响 finally 后续，但次失败必须留证（phase 1952 Step B）
-            await interruptWatcher.close().catch((closeErr: unknown) => {
-              observeWatcherCloseFailure('interrupt_watcher_cleanup', workRef, closeErr);
-              writeAuditObserved(
-                'interrupt_watcher_cleanup_audit',
-                workRef,
-                DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_WATCHER_CLOSE_FAILED,
-                `context=cleanup`,
-                `reason=${formatErr(closeErr)}`,
-              );
-            });
-            interruptWatcher = null;
-          }
+          stopTargetRecheck();
         }
       } catch (err) {
         // 只处理进程级错误（EventLoop 自身异常）
         // 不再做 LLM 错误分类和 retry 决策
-        if (interruptWatcher) {
-          // error path; close 失败不影响 dispatchError，但次失败必须留证（phase 1952 Step B）
-          await interruptWatcher.close().catch((closeErr: unknown) => {
-            observeWatcherCloseFailure('interrupt_watcher_error', workRef, closeErr);
-            writeAuditObserved(
-              'interrupt_watcher_error_audit',
-              workRef,
-              DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_WATCHER_CLOSE_FAILED,
-              `context=error`,
-              `reason=${formatErr(closeErr)}`,
-            );
-          });
-          interruptWatcher = null;
-        }
         // phase 1873 Step I（daemon-loop-fatal-unbounded-retry）：fatal 恢复有界——
         // 连续计数 + 指数退避（可被 stop 中断）；达上限 → 显式退出交 Watchdog 接管
         // （不再无退避紧循环）。单次 fatal 的既有「恢复」语义不变。
@@ -650,7 +948,12 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
         process.exit(1);
       }
     }
-    clearLiveness('loop_final_liveness_clear');
+    } finally {
+      clearInterruptTimers();
+      finishInterruptRuntime();
+      await interruptRuntimePromise;
+      clearLiveness('loop_final_liveness_clear');
+    }
   })();
 
   return { promise, stop, requestStop };

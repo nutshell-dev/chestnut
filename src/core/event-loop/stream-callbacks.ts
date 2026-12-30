@@ -11,6 +11,7 @@
  */
 
 import type { StreamLog } from '../../foundation/stream/index.js';
+import type { TraceId } from '../../foundation/audit/index.js';
 import type { EventLoopStreamCallbacks, EventLoopTraceSource } from './types.js';
 import type { llmProviderProtocol } from '../../foundation/llm-provider/index.js';
 type ToolUseId = llmProviderProtocol.ToolUseId;
@@ -27,8 +28,11 @@ export function createStreamCallbacks(
   sink: StreamLog,
   runtime: EventLoopTraceSource,
 ): EventLoopStreamCallbacks {
-  const checkWrite = (event: import('../../foundation/stream/index.js').StreamEvent) => {
-    const traceId = runtime.getCurrentTraceId();
+  const checkWrite = (
+    event: import('../../foundation/stream/index.js').StreamEvent,
+    explicitTraceId?: TraceId,
+  ) => {
+    const traceId = explicitTraceId ?? runtime.getCurrentTraceId();
     if (traceId) {
       (event as Record<string, unknown>).trace_id = traceId;
     }
@@ -81,21 +85,21 @@ export function createStreamCallbacks(
         maxSteps,
       });
     },
-    onTurnStart: (sources: Array<{ text: string; type: string; body?: string; id?: string }>) => {
+    onTurnStart: (sources: Array<{ text: string; type: string; body?: string; id?: string }>, traceId?: TraceId) => {
       checkWrite({
         ts: Date.now(),
         type: SUBAGENT_EVENTS.TURN_START,
         sources: sources.length > 0 ? sources : undefined,
-      });
+      }, traceId);
     },
-    onTurnEnd: () => {
-      checkWrite({ ts: Date.now(), type: SUBAGENT_EVENTS.TURN_END });
+    onTurnEnd: (traceId?: TraceId) => {
+      checkWrite({ ts: Date.now(), type: SUBAGENT_EVENTS.TURN_END }, traceId);
     },
-    onTurnError: (error: string) => {
-      checkWrite({ ts: Date.now(), type: SUBAGENT_EVENTS.TURN_ERROR, error });
+    onTurnError: (error: string, traceId?: TraceId) => {
+      checkWrite({ ts: Date.now(), type: SUBAGENT_EVENTS.TURN_ERROR, error }, traceId);
     },
-    onTurnInterrupted: (cause: string, message?: string) => {
-      checkWrite({ ts: Date.now(), type: SUBAGENT_EVENTS.TURN_INTERRUPTED, cause, ...(message ? { message } : {}) });
+    onTurnInterrupted: (cause: string, message?: string, traceId?: TraceId) => {
+      checkWrite({ ts: Date.now(), type: SUBAGENT_EVENTS.TURN_INTERRUPTED, cause, ...(message ? { message } : {}) }, traceId);
     },
     onProviderInfo: (info: { name: string; model: string; isFallback: boolean }) => {
       checkWrite({ ts: Date.now(), type: STREAM_EVENT_NAMES.PROVIDER_INFO, ...info });

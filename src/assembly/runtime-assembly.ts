@@ -365,6 +365,9 @@ export async function createRuntimeAssembly(
     inbox: { clawRoot: clawDir },
     streamWriter,
     turnState: config.turnState,
+    ...(config.createInterruptTargets !== undefined
+      ? { interruptTargets: config.createInterruptTargets(auditWriter) }
+      : {}),
     executionRecovery,
   });
   // 初始化须在「驱动前」完成；装配序整体先于 daemon 驱动（风险项照应）。

@@ -9,6 +9,7 @@ import {
   createDaemonTurnStateStore,
   readDaemonTurnState,
 } from '../../src/daemon/turn-state.js';
+import { makeTraceId } from '../../src/foundation/audit/index.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 
@@ -169,6 +170,34 @@ describe('daemon turn-state store (phase 2135 Step B)', () => {
     });
     const read = readDaemonTurnState(agentFs);
     expect(read.kind === 'ok' && read.fact.phase === 'active' && read.fact.traceId).toBe('trace-1');
+  });
+
+  it('连续 turnStart 替换本轮 traceId，refreshActive 保留且旧无参形态不合成身份', () => {
+    let now = 1_000;
+    const store = makeStore(() => now);
+    store.turnStart(makeTraceId('0123456789abcdef'));
+    store.turnStart(makeTraceId('fedcba9876543210'));
+
+    now = 2_000;
+    store.refreshActive();
+    let read = readDaemonTurnState(agentFs);
+    expect(read).toEqual({
+      kind: 'ok',
+      fact: {
+        schema_version: 1,
+        phase: 'active',
+        revision: 2,
+        updatedAtMs: 2_000,
+        startedAtMs: 1_000,
+        traceId: 'fedcba9876543210',
+        clawId: 'motion',
+        daemonPid: 4242,
+      },
+    });
+
+    store.turnStart();
+    read = readDaemonTurnState(agentFs);
+    expect(read.kind === 'ok' && read.fact.phase === 'active' && 'traceId' in read.fact).toBe(false);
   });
 
   it('JSON 损坏与 stale schema 均返回 corrupt', () => {

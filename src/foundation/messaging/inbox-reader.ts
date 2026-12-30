@@ -109,6 +109,33 @@ function compareInboxEntries(a: InboxEntry, b: InboxEntry): number {
   return ta - tb;
 }
 
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (typeof value !== 'object' || value === null) return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, nested]) => [key, canonicalize(nested)]),
+  );
+}
+
+/** Delivery bookkeeping is not part of the stable business identity of a message. */
+function inboxBusinessIdentity(message: InboxMessage): string {
+  const metadata = message.metadata === undefined
+    ? undefined
+    : Object.fromEntries(Object.entries(message.metadata).filter(
+        ([key]) => key !== 'delivery_attempts' && key !== 'last_redelivered_at',
+      ));
+  return JSON.stringify(canonicalize({ ...message, ...(metadata !== undefined && { metadata }) }));
+}
+
+class InboxIdentityConflictError extends Error {
+  constructor(id: string, detail: string) {
+    super(`Inbox identity "${id}" is not unique: ${detail}`);
+    this.name = 'InboxIdentityConflictError';
+  }
+}
+
 // phase 196: inbox 状态机状态空间单源、扫描语义决策编入 switch。
 // 未来加新态（如 'archived'）必触 INBOX_LOCATIONS 扩 + 编译期 assertNever
 // catch missing case、自动暴露所有 helper（如本 findByExtraMeta）需做语义决策的点。
@@ -141,6 +168,12 @@ interface PendingView {
 }
 
 type RestoreOutcome = 'restored' | 'vanished' | 'deduped' | 'conflict';
+
+/** Optional drain routing controls; omitted options preserve legacy taskId dedupe. */
+export interface InboxDrainOptions {
+  /** Excluded messages are delivered normally but neither claim nor match a taskId dedupe slot. */
+  readonly excludeFromTaskDedup?: (message: InboxMessage) => boolean;
+}
 
 /** Claimed inbox entries and their durable settlement handles. */
 export interface InboxDeliveryBatch {
@@ -178,6 +211,24 @@ export type InboxDeliveryResult =
       readonly failures: readonly { readonly file: string; readonly error: unknown }[];
     });
 
+/** Exact-ID lookup/claim outcome. Failures never collapse into `absent`. */
+export type InboxIdentityResult =
+  | { kind: 'claimed'; message: InboxMessage; handle: InboxHandle }
+  | { kind: 'pending' | 'inflight' | 'done'; message: InboxMessage }
+  | { kind: 'absent' }
+  | { kind: 'unknown' | 'conflict'; error: unknown };
+
+interface InboxIdentityHit {
+  message: InboxMessage;
+  filePath: string;
+  location: 'pending' | 'inflight' | 'done';
+  identity: string;
+}
+
+type PendingClaimResult =
+  | { kind: 'claimed'; entry: InboxEntry; handle: InboxHandle }
+  | { kind: 'failed'; stage: 'claim' | 'move'; error: unknown };
+
 /**
  * Minimal session used by an inbox delivery consumer.
  *
@@ -186,7 +237,7 @@ export type InboxDeliveryResult =
  */
 export interface InboxDeliverySession {
   init(): Promise<InboxInitResult>;
-  drainAndDeliver(): Promise<InboxDeliveryResult>;
+  drainAndDeliver(options?: InboxDrainOptions): Promise<InboxDeliveryResult>;
   ack(handle: InboxHandle): Promise<void>;
   nack(handle: InboxHandle, reason?: string): Promise<void>;
   /**
@@ -879,7 +930,10 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
    * the view; callers decide whether to fail-closed (peek) or apply consumptive handling
    * (drain).
    */
-  private async _readPendingView(opts?: { emitObservability?: boolean }): Promise<PendingView> {
+  private async _readPendingView(opts?: {
+    emitObservability?: boolean;
+    excludeFromTaskDedup?: (message: InboxMessage) => boolean;
+  }): Promise<PendingView> {
     let files: { name: string }[] = [];
     try {
       files = await this.fs.list(this.pendingDir, { includeDirs: false });
@@ -928,7 +982,9 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
           }
         }
 
-        const { key, shortTaskId, fullTaskId } = extractTaskDedupKey(message);
+        const { key, shortTaskId, fullTaskId } = opts?.excludeFromTaskDedup?.(message)
+          ? {}
+          : extractTaskDedupKey(message);
         const duplicateOf = key ? firstPathByTaskId.get(key) : undefined;
         if (duplicateOf) {
           issues.push({
@@ -1083,12 +1139,142 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
     };
   }
 
+  private async _listIdentityEntries(dir: string): Promise<{ name: string }[]> {
+    try {
+      return await this.fs.list(dir, { includeDirs: false });
+    } catch (error) {
+      if (isFileNotFound(error)) return [];
+      throw error;
+    }
+  }
+
+  private _identityNames(entries: readonly { name: string }[]): string[] {
+    return entries
+      .map(entry => entry.name)
+      .filter(name => name.endsWith('.md') || name.endsWith('.staging'))
+      .sort();
+  }
+
+  /**
+   * Read actual message bodies in all durable inbox locations. A second directory
+   * listing and hit re-read reject cross-location movement instead of treating a
+   * moving or unreadable copy as absence.
+   */
+  private async _readIdentityHits(id: string): Promise<InboxIdentityHit[]> {
+    const locations = [
+      { location: 'pending', dir: this.pendingDir },
+      { location: 'inflight', dir: this.inflightDir },
+      { location: 'done', dir: this.doneDir },
+    ] as const;
+    const listedNames = new Map<InboxIdentityHit['location'], string[]>();
+    const hits: InboxIdentityHit[] = [];
+
+    for (const { location, dir } of locations) {
+      const entries = await this._listIdentityEntries(dir);
+      listedNames.set(location, this._identityNames(entries));
+      for (const entry of entries) {
+        if (entry.name.endsWith('.staging') || entry.name.startsWith('.tmp_')) {
+          if (entry.name.endsWith('.md') || entry.name.endsWith('.staging')) {
+            throw new Error(`Inbox identity lookup encountered an in-flight stage file: ${entry.name}`);
+          }
+          continue;
+        }
+        if (!entry.name.endsWith('.md')) continue;
+        const filePath = hostPath.join(dir, entry.name);
+        const message = decodeInbox(await this.fs.read(filePath));
+        if (message.id === id) {
+          hits.push({ message, filePath, location, identity: inboxBusinessIdentity(message) });
+        }
+      }
+    }
+
+    for (const { location, dir } of locations) {
+      const currentNames = this._identityNames(await this._listIdentityEntries(dir));
+      if (JSON.stringify(currentNames) !== JSON.stringify(listedNames.get(location))) {
+        throw new Error(`Inbox identity lookup was unstable in ${location}`);
+      }
+    }
+    for (const hit of hits) {
+      const current = decodeInbox(await this.fs.read(hit.filePath));
+      if (current.id !== id) {
+        throw new Error(`Inbox identity lookup was unstable at ${hit.filePath}`);
+      }
+      const identity = inboxBusinessIdentity(current);
+      if (identity !== hit.identity) {
+        throw new InboxIdentityConflictError(id, 'a copy changed during lookup');
+      }
+      hit.message = current;
+    }
+    return hits;
+  }
+
+  /**
+   * Resolve one exact message ID without consuming a whole batch. `inspect` is
+   * read-only. `claim` first applies the existing recovery protocol, then claims
+   * only a pending hit; live/unknown inflight owners are never taken over.
+   */
+  async byId(id: string, mode: 'inspect' | 'claim'): Promise<InboxIdentityResult> {
+    try {
+      if (mode === 'claim') {
+        const recovery = await this._reconcileInflight();
+        if (recovery.kind === 'degraded') return { kind: 'unknown', error: recovery.error };
+        await this._recoverStaged();
+      }
+
+      const hits = await this._readIdentityHits(id);
+      if (hits.length === 0) return { kind: 'absent' };
+      if (new Set(hits.map(hit => hit.identity)).size !== 1) {
+        throw new InboxIdentityConflictError(id, 'copies have different business content');
+      }
+      const hit = hits.find(candidate => candidate.location === 'inflight')
+        ?? hits.find(candidate => candidate.location === 'pending')
+        ?? hits[0];
+      if (mode === 'inspect' || hit.location !== 'pending') {
+        return { kind: hit.location, message: hit.message };
+      }
+
+      const claimed = await this._claimPendingEntry(
+        { message: hit.message, filePath: hit.filePath },
+        createBatchClaimCaptureScope(),
+      );
+      if (claimed.kind === 'failed') return { kind: 'unknown', error: claimed.error };
+
+      // Once the move succeeds, a failed reread/identity check must not strand a
+      // live claim without its handle. Return it to pending without redelivery
+      // bookkeeping, preserving both failures if settlement itself cannot finish.
+      try {
+        const message = decodeInbox(await this.fs.read(claimed.handle.filePath));
+        if (message.id !== id || inboxBusinessIdentity(message) !== hit.identity) {
+          throw new InboxIdentityConflictError(id, 'claimed content failed verification');
+        }
+        return { kind: 'claimed', message, handle: claimed.handle };
+      } catch (verificationError) {
+        try {
+          await this.defer(claimed.handle, 'post_move_verification_failed');
+        } catch (restoreError) {
+          throw new AggregateError(
+            [verificationError, restoreError],
+            'Selective claim verification and pending restore failed',
+            { cause: verificationError },
+          );
+        }
+        throw verificationError;
+      }
+    } catch (error) {
+      // silent: the original failure is returned as typed unknown/conflict evidence.
+      return {
+        kind: error instanceof InboxIdentityConflictError ? 'conflict' : 'unknown',
+        error,
+      };
+    }
+  }
+
   /**
    * Drain pending messages and move them to inflight/ (delivered but not yet acked).
    * Returns both decoded entries and handles for subsequent ack/nack.
    * Crash before ack → init() reconcile moves inflight/ back to pending/.
    */
-  async drainAndDeliver(): Promise<InboxDeliveryResult> {
+  async drainAndDeliver(options: InboxDrainOptions = {}): Promise<InboxDeliveryResult> {
     // Reconcile on every active recovery pass, not only during init(). A degraded
     // reconcile is already audited; keep draining the entries that are available.
     try {
@@ -1110,7 +1296,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
     // Pending 读取失败：尚未 claim 任何 entry，保留原始 error 交 caller。
     let view: PendingView;
     try {
-      view = await this._readPendingView();
+      view = await this._readPendingView(options);
     } catch (err) {
       // silent: the original pending-view error is returned as typed partial_failure evidence.
       return {
@@ -1185,69 +1371,74 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
 
     const batchScope = createBatchClaimCaptureScope();
     for (const entry of entries) {
-      const fileName = hostPath.basename(entry.filePath);
-      let prepared: Awaited<ReturnType<typeof prepareClaimRecord>>;
-      try {
-        prepared = await prepareClaimRecord(this.fs, this.inflightDir, 'inbox', fileName, batchScope);
-      } catch (error) {
-        // silent: the original preparation error is returned as typed partial_failure evidence.
+      const claimed = await this._claimPendingEntry(entry, batchScope);
+      if (claimed.kind === 'failed') {
+        // Phase 1782: preserve earlier deliveries and the original failure. The
+        // failed and later entries remain pending instead of becoming a false success.
         return {
           kind: 'partial_failure',
           entries: deliveredEntries,
           handles,
           transientErrors,
           permanentErrors,
-          stage: 'claim',
-          entry: fileName,
-          error,
+          stage: claimed.stage,
+          entry: hostPath.basename(entry.filePath),
+          error: claimed.error,
         };
       }
-      const inflightPath = hostPath.join(this.inflightDir, prepared.claimName);
-      try {
-        await this.fs.move(entry.filePath, inflightPath);
-      } catch (err) {
-        const reason = formatErr(err);
-        emitInboxMoveFailed(this.audit, {
-          file: fileName,
-          op: 'deliver_inflight',
-          errorCode: classifyErrno(err),
-          reason,
-        });
-        // Phase 1782: 首个 move 失败即停止并返回 typed partial_failure ——
-        // 已 claim entries/handles 保留 evidence，失败及后续 entries 留在
-        // pending/（不丢、不重复 claim），不再压平为完整成功。
-        return {
-          kind: 'partial_failure',
-          entries: deliveredEntries,
-          handles,
-          transientErrors,
-          permanentErrors,
-          stage: 'move',
-          entry: fileName,
-          error: err,
-        };
-      }
-
-      // mtime update is best-effort; failure does not invalidate the delivery
-      try {
-        const now = new Date();
-        await this.fs.utimes(inflightPath, now, now);
-      } catch (err) {
-        emitInboxMoveFailed(this.audit, {
-          file: fileName,
-          op: 'deliver_utimes',
-          errorCode: classifyErrno(err),
-          reason: formatErr(err),
-        });
-        // Continue — delivery is still valid
-      }
-
-      handles.push(this._makeHandle(inflightPath, fileName));
-      deliveredEntries.push({ message: entry.message, filePath: inflightPath });
+      handles.push(claimed.handle);
+      deliveredEntries.push(claimed.entry);
     }
 
     return { kind: 'complete', entries: deliveredEntries, handles, transientErrors, permanentErrors };
 
+  }
+
+  /** Shared single-entry claim path used by batch drain and exact-ID claim. */
+  private async _claimPendingEntry(
+    entry: InboxEntry,
+    batchScope: ReturnType<typeof createBatchClaimCaptureScope>,
+  ): Promise<PendingClaimResult> {
+    const fileName = hostPath.basename(entry.filePath);
+    let prepared: Awaited<ReturnType<typeof prepareClaimRecord>>;
+    try {
+      prepared = await prepareClaimRecord(this.fs, this.inflightDir, 'inbox', fileName, batchScope);
+    } catch (error) {
+      // silent: the original preparation error is returned as typed claim evidence.
+      return { kind: 'failed', stage: 'claim', error };
+    }
+
+    const inflightPath = hostPath.join(this.inflightDir, prepared.claimName);
+    try {
+      await this.fs.move(entry.filePath, inflightPath);
+    } catch (error) {
+      emitInboxMoveFailed(this.audit, {
+        file: fileName,
+        op: 'deliver_inflight',
+        errorCode: classifyErrno(error),
+        reason: formatErr(error),
+      });
+      return { kind: 'failed', stage: 'move', error };
+    }
+
+    // mtime update is best-effort; failure does not invalidate the delivery.
+    try {
+      const now = new Date();
+      await this.fs.utimes(inflightPath, now, now);
+    } catch (error) {
+      emitInboxMoveFailed(this.audit, {
+        file: fileName,
+        op: 'deliver_utimes',
+        errorCode: classifyErrno(error),
+        reason: formatErr(error),
+      });
+    }
+
+    return {
+      kind: 'claimed',
+      entry: { message: entry.message, filePath: inflightPath },
+      handle: this._makeHandle(inflightPath, fileName),
+    };
   }
 
   /** Acknowledge handle: move from inflight/ to done/ */

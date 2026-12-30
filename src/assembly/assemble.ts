@@ -119,6 +119,8 @@ export async function assemble(
     const coreInfra = await createCoreInfrastructure({
       config,
       createSkillSystem: overrides?.createSkillSystem,
+      providerFactory: overrides?.providerFactory,
+      fsFactory: overrides?.fsFactory,
       contributions,
     });
     core = coreInfra;

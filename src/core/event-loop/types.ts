@@ -6,20 +6,33 @@ import type { llmProviderProtocol } from '../../foundation/llm-provider/index.js
 type ToolDefinition = llmProviderProtocol.ToolDefinition;
 import type { Message } from '../../foundation/dialog-store/index.js';
 import type { ReactiveTrimOutcome } from '../context_manager/index.js';
-import type { TurnResult, RuntimeTurnCallbacks } from '../runtime/index.js';
+import type { TurnResult, RuntimeTurnCallbacks, RuntimeTurnSignal } from '../runtime/index.js';
 import type { LLMFailureDisposition, LLMRecoveryFacts, LLMRecoverySchedule } from '../../foundation/llm-orchestrator/index.js';
 // Phase 1847: 原始批次交接 / 可失败格式化边界类型（自 Runtime barrel 导入，type-only，
 // 不新增对 Runtime 类的运行依赖）。
-import type { PreparedInboxBatch, FormattedInboxBatch } from '../runtime/index.js';
+import type { PreparedInboxBatch, FormattedInboxBatch, InterruptedInputSink } from '../runtime/index.js';
 
 /** Phase 2135 Step B：consumer-owned turn 持久事实写面；实现归 Daemon。 */
 export interface EventLoopTurnStateSink {
-  turnStart(): void;
+  turnStart(traceId?: TraceId): void;
   turnEnd(): void;
   turnInterrupted(): void;
   turnError(): void;
   /** processTurn finally 的兜底收束；与 terminal callback 重复调用须幂等。 */
   turnFinish(): void;
+}
+
+/**
+ * Phase 2476 Step I: Daemon-owned target decisions and durable input receipts.
+ * Selection is an EventLoop-encoded, versioned opaque payload.
+ */
+export interface InterruptTargets {
+  open(t: TraceId, selection: string): Promise<void>;
+  /** Synchronous read-only query for this target's protected stop/archive decision. */
+  accepted(t: TraceId): boolean;
+  close(t: TraceId): Promise<'ended' | 'accepted' | 'unknown'>;
+  pendingInputs(): Promise<readonly { target: TraceId; selection: string }[]>;
+  inputsDone(t: TraceId): Promise<void>;
 }
 
 /** Consumer-owned trace capability used by EventLoop stream projection. */
@@ -32,14 +45,27 @@ export interface EventLoopTraceSource {
  * event-loop.ts 的 turn_start_callback 阶段（此前由 L3 StreamCallbacks 跨层持有）。
  */
 export interface TurnStartCallback {
-  onTurnStart?: (sources: Array<{ text: string; type: string; body?: string; id?: string }>) => void;
+  onTurnStart?: (
+    sources: Array<{ text: string; type: string; body?: string; id?: string }>,
+    traceId?: TraceId,
+  ) => void;
+}
+
+/** EventLoop 可为单轮终态显式绑定目标；Runtime 直接调用时仍沿用当前 trace 回退。 */
+export interface EventLoopTerminalCallbacks {
+  onTurnEnd?: (traceId?: TraceId) => void;
+  onTurnError?: (error: string, traceId?: TraceId) => void;
+  onTurnInterrupted?: (cause: string, message?: string, traceId?: TraceId) => void;
 }
 
 /**
  * EventLoop 装配的完整 stream 投影面：Runtime turn sink（stream 段 + turn/provider
  * 生命周期，各归 owner）+ 本模块 invoke 的 onTurnStart。
  */
-export type EventLoopStreamCallbacks = RuntimeTurnCallbacks & TurnStartCallback;
+export type EventLoopStreamCallbacks =
+  Omit<RuntimeTurnCallbacks, keyof EventLoopTerminalCallbacks>
+  & EventLoopTerminalCallbacks
+  & TurnStartCallback;
 
 /**
  * Runtime capability actually consumed by EventLoop.
@@ -86,6 +112,10 @@ export interface EventLoopRuntime extends EventLoopTraceSource {
   getMessages(): Promise<Message[]>;
   getSystemPrompt(): Promise<string>;
   getToolsForLLM(): ToolDefinition[];
+  /** Required whenever interruptTargets is injected; optional for legacy narrow doubles. */
+  ensureInterruptedInputs?: InterruptedInputSink['ensureInterruptedInputs'];
+  ackInterruptedInput?: InterruptedInputSink['ackInterruptedInput'];
+  peekPendingInterruptControlIds?: () => Promise<string[]>;
   proactiveTrimIfNeeded(
     messages: Message[],
     systemPrompt: string,
@@ -98,6 +128,7 @@ export interface EventLoopRuntime extends EventLoopTraceSource {
     callbacks?: RuntimeTurnCallbacks,
     reuseTraceId?: TraceId,
     recoveryFacts?: LLMRecoveryFacts,
+    turnSignal?: RuntimeTurnSignal,
   ): Promise<TurnResult>;
   reactiveTrim(error?: unknown): Promise<ReactiveTrimOutcome>;
   /**
@@ -222,6 +253,8 @@ export interface EventLoopOptions {
   inbox: { clawRoot: string; fallbackTimeoutMs?: number };
   streamWriter?: StreamWriter;
   turnState?: EventLoopTurnStateSink;
+  /** Step I only exposes the injectable capability; production wiring belongs to Step K. */
+  interruptTargets?: InterruptTargets;
   onBatchComplete?: () => Promise<void>;
   executionRecovery?: EventLoopExecutionRecoveryDeps;
   recoveryDelays?: EventLoopRecoveryDelays;

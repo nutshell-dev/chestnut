@@ -7,7 +7,7 @@
  */
 
 import * as path from 'path';
-import { EventLoop, type EventLoopRecoveryDelays } from '../../src/core/event-loop/index.js';
+import { EventLoop, type EventLoopRecoveryDelays, type InterruptTargets } from '../../src/core/event-loop/index.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
 import type { Runtime } from '../../src/core/runtime/index.js';
 import type { AuditLog } from '../../src/foundation/audit/index.js';
@@ -35,6 +35,8 @@ export interface TestEventLoopOptions {
   streamWriter?: { write(event: StreamEvent): void };
   fsFactory?: (baseDir: string) => FileSystem;
   recoveryDelays?: EventLoopRecoveryDelays;
+  /** Explicit Step I production-shaped capability; omitted by legacy fixtures. */
+  interruptTargets?: InterruptTargets;
 }
 
 /** 装配真实 EventLoop，驱动一次 run() = 一轮 begin → drain/chain → finish。 */
@@ -46,6 +48,7 @@ export function createTestEventLoop(options: TestEventLoopOptions): EventLoop {
     clawId: options.clawId,
     audit: options.audit ?? (options.runtime as unknown as RuntimeTestInternals).auditWriter,
     recoveryDelays: options.recoveryDelays ?? TEST_EVENT_LOOP_RECOVERY_DELAYS,
+    ...(options.interruptTargets ? { interruptTargets: options.interruptTargets } : {}),
     inbox: {
       clawRoot: options.clawDir,
       fallbackTimeoutMs: options.fallbackTimeoutMs ?? 20,

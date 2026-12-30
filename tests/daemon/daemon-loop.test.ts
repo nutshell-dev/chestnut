@@ -175,11 +175,11 @@ describe('daemon-loop dedicated unit (phase 1157 / r127 H fork)', () => {
 
       expect(run).toHaveBeenCalledTimes(1);
       expect(abort).toHaveBeenCalledTimes(1);
-      expect(fakeWatcher.close).toHaveBeenCalledTimes(1);
+      expect(fakeWatcher.close).not.toHaveBeenCalled();
       expect(onFatalExhausted).not.toHaveBeenCalled();
     });
 
-    it('interrupt watcher 触发时调用 eventLoop.abort()', async () => {
+    it('旧空 interrupt 文件仅审计保留，不触发 abort 或删除', async () => {
       const audit = createMockAudit();
       const fakeWatcher = createFakeWatcher();
       let markRunEntered!: () => void;
@@ -191,6 +191,8 @@ describe('daemon-loop dedicated unit (phase 1157 / r127 H fork)', () => {
       });
       const abort = vi.fn();
       const eventLoop = { run, abort } as unknown as EventLoop;
+      const legacyPath = path.join(agentDir, 'interrupt');
+      fsNative.writeFileSync(legacyPath, '');
 
       const { promise, stop } = startDaemonLoop({
         fsFactory,
@@ -207,17 +209,73 @@ describe('daemon-loop dedicated unit (phase 1157 / r127 H fork)', () => {
       });
 
       await runEntered;
-
-      // 模拟 interrupt 文件出现，触发 watcher callback
-      fsNative.writeFileSync(path.join(agentDir, 'interrupt'), 'abort');
-      fakeWatcher._trigger({ type: 'add', path: path.join(agentDir, 'interrupt') });
-      expect(abort).toHaveBeenCalledTimes(1);
+      fakeWatcher._trigger({ type: 'add', path: legacyPath });
+      expect(abort).not.toHaveBeenCalled();
+      expect(fsNative.readFileSync(legacyPath, 'utf8')).toBe('');
+      expect(audit.entries).toContainEqual([
+        DAEMON_AUDIT_EVENTS.LEGACY_INTERRUPT_FILE_RETAINED,
+        'kind=file',
+        'action=retained',
+        'reason=missing_target_identity',
+      ]);
 
       stop();
-      expect(releaseRun).toBeDefined();
       releaseRun!();
       await promise;
+      expect(abort).toHaveBeenCalledTimes(1); // normal driver stop only
+      expect(fakeWatcher.close).not.toHaveBeenCalled();
+    });
 
+    it('新目录事件只 signal 已受理的当前 trace，不走旧 abort', async () => {
+      const audit = createMockAudit();
+      const fakeWatcher = createFakeWatcher();
+      const traceId = '0123456789abcdef' as never;
+      let markRunEntered!: () => void;
+      let releaseRun: (() => void) | undefined;
+      const runEntered = new Promise<void>(r => { markRunEntered = r; });
+      const run = vi.fn().mockImplementation(() => {
+        markRunEntered();
+        return new Promise<void>(r => { releaseRun = r; });
+      });
+      const abort = vi.fn();
+      const signalInterrupt = vi.fn();
+      const eventLoop = { run, abort, signalInterrupt } as unknown as EventLoop;
+
+      const { promise, stop } = startDaemonLoop({
+        fsFactory,
+        eventLoop,
+        agentDir,
+        clawId: 'test-claw',
+        label: '[test daemon]',
+        audit,
+        createWatcher: (_path, callback) => {
+          fakeWatcher._setCallback(callback);
+          return fakeWatcher;
+        },
+        interrupts: {
+          targets: {
+            pendingOpens: vi.fn(async () => []),
+            stoppedTargets: vi.fn(async () => []),
+            archiveSettled: vi.fn(async () => {}),
+            accepted: vi.fn(() => true),
+          },
+          delivery: { reconcile: vi.fn(async () => []) },
+          currentTarget: () => traceId,
+        } as never,
+        onFatalExhausted: vi.fn().mockResolvedValue(undefined),
+      });
+
+      await runEntered;
+      fakeWatcher._trigger({
+        type: 'addDir',
+        path: path.join(agentDir, 'system', 'interrupts', 'stop-0123456789abcdef'),
+      });
+      expect(signalInterrupt).toHaveBeenCalledWith(traceId);
+      expect(abort).not.toHaveBeenCalled();
+
+      stop();
+      releaseRun!();
+      await promise;
       expect(fakeWatcher.close).toHaveBeenCalledTimes(1);
     });
 

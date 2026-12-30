@@ -8,7 +8,7 @@ import { EventLoop } from '../../../src/core/event-loop/index.js';
 import type { EventLoopTurnStateSink } from '../../../src/core/event-loop/types.js';
 import { EVENTLOOP_AUDIT_EVENTS } from '../../../src/core/event-loop/audit-events.js';
 import type { Runtime, RuntimeTurnCallbacks, TurnResult } from '../../../src/core/runtime/index.js';
-import type { AuditLog } from '../../../src/foundation/audit/index.js';
+import type { AuditLog, TraceId } from '../../../src/foundation/audit/index.js';
 import type { StreamWriter } from '../../../src/foundation/stream/index.js';
 import type { InboxHandle, InboxMessage } from '../../../src/foundation/messaging/index.js';
 import type { Message } from '../../../src/foundation/dialog-store/index.js';
@@ -47,6 +47,7 @@ describe('EventLoop turn-state (phase 2135 Step B)', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     fs.rmSync(agentDir, { recursive: true, force: true });
   });
 
@@ -54,6 +55,7 @@ describe('EventLoop turn-state (phase 2135 Step B)', () => {
     terminal?: Terminal;
     reject?: boolean;
     order?: string[];
+    turns?: number;
   } = {}) {
     const message = {
       id: 'message-1',
@@ -71,6 +73,7 @@ describe('EventLoop turn-state (phase 2135 Step B)', () => {
       _systemPrompt: string,
       _tools: unknown[],
       callbacks?: RuntimeTurnCallbacks,
+      _reuseTraceId?: TraceId,
     ): Promise<TurnResult> => {
       options.order?.push('processTurn');
       if (options.reject) throw new Error('processTurn rejected');
@@ -84,7 +87,9 @@ describe('EventLoop turn-state (phase 2135 Step B)', () => {
     const ackHandles = vi.fn().mockResolvedValue(undefined);
     const nackHandles = vi.fn().mockResolvedValue(undefined);
     const runtime = {
-      prepareInbox: vi.fn().mockImplementation(async () => ({ entries: prepareCalls++ === 0 ? [entry] : [] })),
+      prepareInbox: vi.fn().mockImplementation(async () => ({
+        entries: prepareCalls++ < (options.turns ?? 1) ? [entry] : [],
+      })),
       formatPreparedInbox: vi.fn().mockResolvedValue({
         injected: [{ role: 'user', content: 'hi' } as Message],
         sources: [{ text: 'hi', type: 'user_chat' }],
@@ -160,6 +165,19 @@ describe('EventLoop turn-state (phase 2135 Step B)', () => {
     expect(turnState.turnStart).toHaveBeenCalledTimes(1);
     expect(turnState[method]).toHaveBeenCalledTimes(1);
     expect(turnState.turnFinish).toHaveBeenCalledTimes(1);
+  });
+
+  it('同毫秒连续轮次向 active 与 processTurn 传递不同的本轮身份', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    const turnState = makeSink();
+    const { runtime, processTurn } = makeRuntime({ turns: 2 });
+    await makeLoop({ runtime, turnState }).run();
+
+    const startedTraceIds = vi.mocked(turnState.turnStart).mock.calls.map(([traceId]) => traceId);
+    expect(startedTraceIds).toHaveLength(2);
+    expect(startedTraceIds.every(traceId => /^[0-9a-f]{16}$/.test(traceId ?? ''))).toBe(true);
+    expect(new Set(startedTraceIds).size).toBe(2);
+    expect(processTurn.mock.calls.map(call => call[4])).toEqual(startedTraceIds);
   });
 
   it('processTurn reject 时 finally 仍收束 idle', async () => {

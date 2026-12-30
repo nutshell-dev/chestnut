@@ -68,6 +68,6 @@ export function recoverMotionTurnState(deps: MotionTurnRecoveryDeps): void {
     )
     && turn.fact.startedAtMs <= now;
 
-  if (recoverActive) deps.turnTracker.begin();
+  if (recoverActive) deps.turnTracker.begin(turn.kind === 'ok' && turn.fact.phase === 'active' ? turn.fact.traceId : undefined);
   else deps.turnTracker.forceReset();
 }

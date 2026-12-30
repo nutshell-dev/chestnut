@@ -84,10 +84,12 @@ export function initOwnStateFromHistory(deps: InitOwnStateDeps): void {
         const raw: unknown = JSON.parse(line);
         if (typeof raw !== 'object' || raw === null) continue;
         const ev = raw as Partial<StreamEvent>;
-        if (ev.type === 'turn_start')       { deps.turnTracker.begin(); }
-        else if (ev.type === 'turn_end' || ev.type === 'turn_interrupted' || ev.type === 'turn_error') {
-          deps.turnTracker.forceReset();
-        }
+        const traceId = typeof ev.trace_id === 'string' ? ev.trace_id : undefined;
+        if (ev.type === 'turn_start') deps.turnTracker.begin(traceId);
+        else if (ev.type === 'llm_start') deps.turnTracker.llmStart(traceId);
+        else if (ev.type === 'turn_end') deps.turnTracker.end(traceId);
+        else if (ev.type === 'turn_interrupted') deps.turnTracker.interrupted(traceId);
+        else if (ev.type === 'turn_error') deps.turnTracker.abort(traceId);
       } catch { /* silent: stream 行 corrupt → skip 单行 */ }
     }
   } catch (err) {

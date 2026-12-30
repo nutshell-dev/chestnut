@@ -53,3 +53,16 @@ export {
   ensureMotionLLMIdentity,
 } from './llm-ready-fact.js';
 export type { MotionLLMReadyFact, MotionLLMIdentityFailure } from './llm-ready-fact.js';
+
+// Phase 2476 Step E: Viewport 只提交可见目标；目录协议与 EventLoop 消费能力不进入 UI barrel。
+export { submitInterruptTarget } from './interrupt-target.js';
+export type { DaemonInterruptResult, InterruptDecision } from './interrupt-target.js';
+
+// Phase 2476 Step G: stop 副本的独立补投/复查能力；生产调度接入归 Step K。
+export { createInterruptDelivery } from './interrupt-delivery.js';
+export type {
+  InterruptDelivery,
+  InterruptDeliveryLocation,
+  InterruptDeliveryOptions,
+  InterruptDeliveryOutcome,
+} from './interrupt-delivery.js';

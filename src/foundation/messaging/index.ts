@@ -26,11 +26,14 @@ export type {
   InboxEntry,
   ScannedInboxLocation,
   InboxDeliveryBatch,
+  InboxDrainOptions,
   InboxDeliverySession,
   InboxReaderOptions,
 } from './inbox-reader.js';
 // delivery batch typed outcome — claim/quarantine/move partial failure 不再压平为成功
 export type { InboxDeliveryResult } from './inbox-reader.js';
+// exact-ID inspect/selective-claim outcome — unavailable/conflict 不得折叠为 absent
+export type { InboxIdentityResult } from './inbox-reader.js';
 // phase 1804: Messaging-owned pending cleanup（Daemon 不见目录/文件名/删除动作）
 export type { CleanupPendingResult, InboxMaintenance } from './inbox-reader.js';
 export { PendingViewError } from './inbox-reader.js';

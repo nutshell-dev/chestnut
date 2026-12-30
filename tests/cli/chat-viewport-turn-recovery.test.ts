@@ -13,6 +13,7 @@ import type { FileSystem } from '../../src/foundation/fs/index.js';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 
 const NOW = 1_000_000;
+const TRACE = '0123456789abcdef';
 
 describe('motion viewport turn recovery (phase 2135 Step B)', () => {
   let agentDir: string;
@@ -38,6 +39,7 @@ describe('motion viewport turn recovery (phase 2135 Step B)', () => {
       startedAtMs: NOW - 2_000,
       clawId: 'motion',
       daemonPid: 4242,
+      traceId: TRACE,
       ...overrides,
     }));
   }
@@ -79,7 +81,7 @@ describe('motion viewport turn recovery (phase 2135 Step B)', () => {
     writeTurn();
     writeHeartbeat();
     const { turnTracker } = recover();
-    expect(turnTracker.begin).toHaveBeenCalledTimes(1);
+    expect(turnTracker.begin).toHaveBeenCalledWith(TRACE);
     expect(turnTracker.forceReset).not.toHaveBeenCalled();
   });
 
@@ -159,7 +161,14 @@ describe('motion viewport turn recovery (phase 2135 Step B)', () => {
     expectReset(recover({ turnStateFreshnessMs: 10 }).turnTracker);
 
     const { turnTracker } = recover({ turnStateFreshnessMs: 11, heartbeatFreshnessMs: 10 });
-    expect(turnTracker.begin).toHaveBeenCalledTimes(1);
+    expect(turnTracker.begin).toHaveBeenCalledWith(TRACE);
     expect(turnTracker.forceReset).not.toHaveBeenCalled();
+  });
+
+  it('旧 active 无 traceId 仅恢复展示状态，不制造可中断目标', () => {
+    writeTurn({ traceId: undefined });
+    writeHeartbeat();
+    const { turnTracker } = recover();
+    expect(turnTracker.begin).toHaveBeenCalledWith(undefined);
   });
 });

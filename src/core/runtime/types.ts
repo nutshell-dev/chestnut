@@ -53,6 +53,19 @@ export interface PreparedInboxBatch {
   readonly entries: readonly PreparedInboxEntry[];
 }
 
+/** Phase 2476 Step H: durable per-input evidence for an interrupted selection. */
+export interface InputEvidence {
+  readonly id: string;
+  readonly state: 'present' | 'saved';
+}
+
+/** Narrow Runtime capabilities consumed by the interrupted-event owner. */
+export interface InterruptedInputSink {
+  ensureInterruptedInputs(inputs: readonly Message[]): Promise<readonly InputEvidence[]>;
+  /** Settle one live handle; unlike legacy ackHandles, failures are delivered to the caller. */
+  ackInterruptedInput(handle: InboxHandle): Promise<void>;
+}
+
 /**
  * Phase 1847: Runtime.formatPreparedInbox 的返回 —— 已领取批次的注入数据。
  * 格式化是可失败的后续动作；任一拒绝则整体抛原 error（不返回不完整 injected）。
@@ -375,6 +388,12 @@ export type RuntimeProductionOptions = Omit<RuntimeOptions,
  *   失败 / 未知系统错误）；EventLoop 必须阻断自动重试，等待人工/恢复器处理。
  */
 export type TurnStepSettlement = 'failed_step_discarded' | 'recovery_required';
+
+/** Phase 2476 Step J: caller-owned signal and synchronous protected-decision recheck for one turn. */
+export interface RuntimeTurnSignal {
+  readonly signal: AbortSignal;
+  readonly recheck: () => void;
+}
 
 export interface TurnResult {
   status: 'success' | 'failed' | 'interrupted';

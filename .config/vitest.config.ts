@@ -349,6 +349,11 @@ const VI_GLOBALS_FILES: string[] = [];
  * These run in a dedicated vitest project with isolate:true and limited concurrency.
  */
 const INTEGRATION_PROCESS_FILES = [
+  // Phase 2476 Step M: real Assembly/Runtime/EventLoop/Daemon/CLI across independent PIDs.
+  'tests/daemon/interrupt-lifecycle.integration.test.ts',
+  'tests/cli/interrupt-target-escape.test.ts',
+  // Phase 2476 Step E: real Node processes arbitrate one atomic interrupt target directory.
+  'tests/daemon/interrupt-target.test.ts',
   // Phase 2321 Step D: real built CLI subprocess queries durable response evidence.
   'tests/cli/audit-query-response-evidence.test.ts',
   // Phase 2322: real built ESM/CJS tokenizer demand loading and private asset failures.

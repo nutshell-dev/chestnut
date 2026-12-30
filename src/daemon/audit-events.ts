@@ -22,8 +22,18 @@ export const DAEMON_AUDIT_EVENTS = {
   LOOP_INTERRUPT_FILE_DELETE_FAILED: 'daemon_loop_interrupt_file_delete_failed',
   LOOP_INTERRUPT_ABORT_SUCCEEDED: 'daemon_loop_interrupt_abort_succeeded',
   LOOP_INTERRUPT_ABORT_FAILED: 'daemon_loop_interrupt_abort_failed',
+  // Phase 2476 Step L: untargeted legacy input is evidence only, never cancellation.
+  LEGACY_INTERRUPT_FILE_RETAINED: 'daemon_legacy_interrupt_file_retained',
   // Phase 1952 Step B: interrupt watcher close 次失败（不阻塞主流程，但不得静默丢弃）
   LOOP_INTERRUPT_WATCHER_CLOSE_FAILED: 'daemon_loop_interrupt_watcher_close_failed',
+  // Phase 2476 Step K: protected target reconciliation, notification and durable handoff.
+  INTERRUPT_ACCEPTED: 'daemon_interrupt_accepted',
+  INTERRUPT_DELIVERY: 'daemon_interrupt_delivery',
+  INTERRUPT_END: 'daemon_interrupt_end',
+  INTERRUPT_INPUT: 'daemon_interrupt_input',
+  INTERRUPT_RETRY: 'daemon_interrupt_retry',
+  INTERRUPT_SIGNAL: 'daemon_interrupt_signal',
+  INTERRUPT_UNKNOWN: 'daemon_interrupt_unknown',
   LOOP_FATAL: 'daemon_loop_fatal',
   LIVENESS_HEARTBEAT: 'daemon_liveness_heartbeat',
   LIVENESS_HOURLY: 'daemon_liveness_hourly',

@@ -7,6 +7,7 @@
  */
 import * as path from 'path';
 import type { EventLoopTurnStateSink } from '../core/event-loop/index.js';
+import type { TraceId } from '../foundation/audit/index.js';
 import type { FileSystem } from '../foundation/fs/index.js';
 import { isFileNotFound } from '../foundation/fs/index.js';
 import { formatErr } from '../foundation/node-utils/index.js';
@@ -104,7 +105,7 @@ export interface DaemonTurnStateStore extends EventLoopTurnStateSink {
 export function createDaemonTurnStateStore(options: DaemonTurnStateStoreOptions): DaemonTurnStateStore {
   const now = options.now ?? Date.now;
 
-  const write = (phase: 'idle' | 'active', revision: number): void => {
+  const write = (phase: 'idle' | 'active', revision: number, traceId?: TraceId): void => {
     const updatedAtMs = now();
     const base = {
       schema_version: 1 as const,
@@ -115,7 +116,7 @@ export function createDaemonTurnStateStore(options: DaemonTurnStateStoreOptions)
       daemonPid: options.daemonPid,
     };
     const fact: DaemonTurnState = phase === 'active'
-      ? { ...base, phase, startedAtMs: updatedAtMs }
+      ? { ...base, phase, startedAtMs: updatedAtMs, ...(traceId ? { traceId } : {}) }
       : { ...base, phase };
     options.fs.writeAtomicSync(DAEMON_TURN_STATE_FILE, JSON.stringify(fact));
   };
@@ -147,9 +148,9 @@ export function createDaemonTurnStateStore(options: DaemonTurnStateStoreOptions)
         updatedAtMs: now(),
       }));
     },
-    turnStart() {
+    turnStart(traceId?: TraceId) {
       const latest = readDaemonTurnState(options.fs);
-      write('active', nextRevision(latest));
+      write('active', nextRevision(latest), traceId);
     },
     turnEnd: finish,
     turnInterrupted: finish,
