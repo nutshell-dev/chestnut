@@ -17,6 +17,10 @@ import { DAEMON_INTERRUPTS_DIR, submitInterruptTarget } from '../../src/daemon/i
 import { createInboxReader } from '../../src/foundation/messaging/index.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
+import {
+  TEST_ESBUILD_BUNDLE_SETUP_TIMEOUT_MS,
+  WAIT_FOR_DEFAULT_BUDGET_MS,
+} from '../helpers/test-timeouts.js';
 
 const CLAW_ID = 'interrupt-lifecycle';
 const ABC: readonly SeedInterruptMessage[] = [
@@ -75,7 +79,7 @@ async function inboxState(id: string) {
 
 async function expectInboxDone(ids: readonly string[]): Promise<void> {
   for (const id of ids) {
-    await expect.poll(() => inboxState(id), { timeout: 5_000, interval: 20 }).toBe('done');
+    await expect.poll(() => inboxState(id), { timeout: WAIT_FOR_DEFAULT_BUDGET_MS, interval: 20 }).toBe('done');
   }
 }
 
@@ -101,7 +105,7 @@ beforeAll(async () => {
   bundleDir = await createTrackedTempDir('interrupt-runtime-build-');
   childBundle = path.join(bundleDir, 'interrupt-runtime-child.mjs');
   buildInterruptRuntimeChild(childBundle);
-}, 40_000);
+}, TEST_ESBUILD_BUNDLE_SETUP_TIMEOUT_MS);
 
 beforeEach(async () => {
   root = await createTrackedTempDir('interrupt-lifecycle-');

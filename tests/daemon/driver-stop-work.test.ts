@@ -91,6 +91,7 @@ describe('Phase 2257 Step G: daemon driver stop work', () => {
       label: '[test daemon]',
       audit,
       createWatcher: () => watcher,
+      legacyWatcherLifecycle: true,
     });
   }
 
@@ -158,6 +159,7 @@ describe('Phase 2257 Step G: daemon driver stop work', () => {
       label: '[test daemon]',
       audit: makeAudit().audit,
       createWatcher: () => watcher.watcher,
+      legacyWatcherLifecycle: true,
       onFatalExhausted,
     });
 

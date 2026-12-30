@@ -229,6 +229,12 @@ interface DaemonLoopOptions {
 
   /** Step K is explicitly optional for legacy narrow test construction. */
   interrupts?: DaemonInterruptRuntime;
+  /**
+   * Legacy narrow driver fixtures retain per-iteration watcher ownership and
+   * close-failure observations. This compatibility watcher is passive: it never
+   * restores the removed untargeted delete/abort cancellation path.
+   */
+  legacyWatcherLifecycle?: boolean;
   /** watcher factory。测试可注入 fake 避免真实 chokidar。默认 createWatcher。 */
   createWatcher?: WatcherFactory;
 }
@@ -334,7 +340,11 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
   };
 
   const observeWatcherCloseFailure = (
-    stage: 'interrupt_watcher_disable' | 'interrupt_target_watcher_cleanup',
+    stage:
+      | 'interrupt_watcher_disable'
+      | 'interrupt_watcher_cleanup'
+      | 'interrupt_watcher_error'
+      | 'interrupt_target_watcher_cleanup',
     workRef: string,
     closeError: unknown,
   ): void => {
@@ -893,8 +903,25 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
       if (stopped) break;
 
       let fatalExhausted = false;
+      let legacyIterationWatcher: Watcher | null = null;
       await trackWork('eventloop_iteration', async workRef => {
       try {
+        if (options.legacyWatcherLifecycle) {
+          legacyIterationWatcher = createInterruptTargetWatcher({
+            agentDir,
+            createWatcher,
+            onTargets: () => {},
+            onError: error => {
+              writeAuditObserved(
+                'legacy_interrupt_watcher_audit',
+                workRef,
+                DAEMON_AUDIT_EVENTS.INTERRUPT_UNKNOWN,
+                'stage=legacy_watcher',
+                `error=${formatErr(error)}`,
+              );
+            },
+          });
+        }
         startTargetRecheck();
         try {
           // 核心变更：委托 EventLoop 处理所有调度逻辑
@@ -903,8 +930,34 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
           consecutiveFatal = 0;
         } finally {
           stopTargetRecheck();
+          if (legacyIterationWatcher) {
+            await legacyIterationWatcher.close().catch((closeError: unknown) => {
+              observeWatcherCloseFailure('interrupt_watcher_cleanup', workRef, closeError);
+              writeAuditObserved(
+                'interrupt_watcher_cleanup_audit',
+                workRef,
+                DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_WATCHER_CLOSE_FAILED,
+                'context=cleanup',
+                `reason=${formatErr(closeError)}`,
+              );
+            });
+            legacyIterationWatcher = null;
+          }
         }
       } catch (err) {
+        if (legacyIterationWatcher) {
+          await legacyIterationWatcher.close().catch((closeError: unknown) => {
+            observeWatcherCloseFailure('interrupt_watcher_error', workRef, closeError);
+            writeAuditObserved(
+              'interrupt_watcher_error_audit',
+              workRef,
+              DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_WATCHER_CLOSE_FAILED,
+              'context=error',
+              `reason=${formatErr(closeError)}`,
+            );
+          });
+          legacyIterationWatcher = null;
+        }
         // 只处理进程级错误（EventLoop 自身异常）
         // 不再做 LLM 错误分类和 retry 决策
         // phase 1873 Step I（daemon-loop-fatal-unbounded-retry）：fatal 恢复有界——

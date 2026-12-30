@@ -42,3 +42,22 @@ export const TEST_CLI_PROCESS_TIMEOUT_MS = 10_000;
 
 /** Short CLI child-probe budget (5s is ample for a process that only prints JSON). */
 export const TEST_CLI_PROBE_TIMEOUT_MS = 5_000;
+
+/**
+ * Local esbuild fixture budget (30s covers cold compiler startup and bundled dependency traversal).
+ * The owner is the build operation itself, so both execFileSync and same-sized runner hooks reuse it.
+ */
+export const TEST_ESBUILD_BUNDLE_TIMEOUT_MS = 30_000;
+
+/**
+ * Fixture-build hook budget: esbuild plus one real-process startup allowance for temp-dir setup.
+ * Value derive: 30s bundle + 10s process/setup slack = 40s.
+ */
+export const TEST_ESBUILD_BUNDLE_SETUP_TIMEOUT_MS =
+  TEST_ESBUILD_BUNDLE_TIMEOUT_MS + TEST_CLI_PROCESS_TIMEOUT_MS;
+
+/**
+ * Default visible-turn interrupt cleanup budget in UI tests.
+ * Value derive: ordinary local submission settles within one poll quantum; 5s retains CI scheduling slack.
+ */
+export const TEST_INTERRUPT_CLEANUP_TIMEOUT_MS = 5_000;

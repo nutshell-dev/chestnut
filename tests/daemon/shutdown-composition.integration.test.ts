@@ -245,6 +245,7 @@ async function createRealDriver(options: {
     label: '[phase2257 integration]',
     audit: audit.audit,
     createWatcher: () => watcher,
+    legacyWatcherLifecycle: true,
     ...(options.fatal ? {
       onFatalExhausted: async () => {
         for (const request of fatalRequests) await request();

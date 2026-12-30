@@ -186,12 +186,17 @@ export function createEventHandler(deps: EventHandlerDeps) {
         break;
       }
 
-      case 'turn_end':
-        if (!deps.turnTracker.end(event.trace_id)) break;
+      case 'turn_end': {
+        const ended = deps.turnTracker.end(event.trace_id);
+        // Only an explicitly stale trace is suppressed. Legacy terminal events
+        // without identity keep their display semantics; the tracker still
+        // refuses to reset a different visible target.
+        if (event.trace_id !== undefined && ended === false) break;
         // Cursor disappearance signals completion; no extra separator needed
         // phase 1277: 成功 turn 重置 ALL_FAILED 去重标记（失败轮次无 turn_end）。
         allFailedReported = false;
         break;
+      }
 
       case 'turn_interrupted': {
         const interruptSrc = deps.turnTracker.getInterruptSource();
@@ -206,7 +211,8 @@ export function createEventHandler(deps: EventHandlerDeps) {
       }
 
       case 'turn_error': {
-        if (!deps.turnTracker.abort(event.trace_id)) break;
+        const aborted = deps.turnTracker.abort(event.trace_id);
+        if (event.trace_id !== undefined && aborted === false) break;
         const errorMsg = event.error;
         const errStr = typeof errorMsg === 'string' ? errorMsg : String(errorMsg);
         // Phase 1978: context exceeded 是可恢复态（EventLoop 随后 trim + 有界重试），

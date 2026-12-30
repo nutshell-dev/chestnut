@@ -87,7 +87,7 @@ describe('chat-viewport Phase 72', () => {
 
     it('cleanupUI 应包含 flushStreaming 和 flushThinking，且 flush 在 clearPreview 之前', () => {
       const cleanupUIMatch = sourceCode.match(
-        /const cleanupUI = \(\) => \{[\s\S]{0,400}?\};/
+        /const cleanupUI = \(\)(?:: void)? => \{[\s\S]{0,400}?\};/
       );
       expect(cleanupUIMatch).toBeTruthy();
       const cleanupUIBlock = cleanupUIMatch![0];
@@ -107,7 +107,7 @@ describe('chat-viewport Phase 72', () => {
   // Step 6: ESC 超时 flush
   // ==========================================================================
   describe('Step 6: ESC 5s 超时 flush buffer', () => {
-    it('ESC 超时回调应调用 cleanupUI', () => {
+    it('ESC 超时回调应经 restoreUnconfirmed 调用 cleanupUI', () => {
       // 找到 ESC 超时处理逻辑（5秒超时）
       const escTimeoutMatch = sourceCode.match(
         /escTimeoutId = setTimeout\(\(\) => \{[\s\S]{0,600}?\}, INTERRUPT_CLEANUP_TIMEOUT_MS\)/
@@ -116,7 +116,12 @@ describe('chat-viewport Phase 72', () => {
       
       const escTimeoutBlock = escTimeoutMatch![0];
       
-      expect(escTimeoutBlock).toContain('cleanupUI()');
+      expect(escTimeoutBlock).toContain('restoreUnconfirmed(');
+      const restoreMatch = sourceCode.match(
+        /const restoreUnconfirmed = \(text: string\): void => \{[\s\S]{0,400}?\};/
+      );
+      expect(restoreMatch).toBeTruthy();
+      expect(restoreMatch![0]).toContain('cleanupUI()');
     });
   });
 

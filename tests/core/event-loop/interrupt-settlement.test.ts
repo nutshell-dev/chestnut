@@ -173,9 +173,14 @@ describe('EventLoop interrupt settlement decisions (Phase 2476 Step I)', () => {
   }
 
   async function expectBoundedShutdown(run: Promise<void>): Promise<void> {
+    // Value derive: resolved in-memory mocks need no I/O; 50 × 10ms scheduler quanta = 500ms CI slack.
+    const INTERRUPT_SETTLEMENT_SHUTDOWN_TIMEOUT_MS = 500;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => reject(new Error('interrupt settlement shutdown did not finish')), 500);
+      timer = setTimeout(
+        () => reject(new Error('interrupt settlement shutdown did not finish')),
+        INTERRUPT_SETTLEMENT_SHUTDOWN_TIMEOUT_MS,
+      );
     });
     try {
       await expect(Promise.race([run, timeout])).resolves.toBeUndefined();

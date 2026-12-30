@@ -14,6 +14,10 @@ import {
   stopAllInterruptRuntimeChildren,
 } from '../helpers/interrupt-runtime-driver.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
+import {
+  TEST_ESBUILD_BUNDLE_SETUP_TIMEOUT_MS,
+  TEST_INTERRUPT_CLEANUP_TIMEOUT_MS,
+} from '../helpers/test-timeouts.js';
 
 const A = 'aaaaaaaaaaaaaaaa';
 const B = 'bbbbbbbbbbbbbbbb';
@@ -24,7 +28,7 @@ beforeAll(async () => {
   cliBundleDir = await createTrackedTempDir('interrupt-cli-child-build-');
   cliChildBundle = path.join(cliBundleDir, 'interrupt-runtime-child.mjs');
   buildInterruptRuntimeChild(cliChildBundle);
-}, 40_000);
+}, TEST_ESBUILD_BUNDLE_SETUP_TIMEOUT_MS);
 
 afterAll(async () => {
   await stopAllInterruptRuntimeChildren();
@@ -49,7 +53,7 @@ function createMainUI() {
   };
 }
 
-function createTracker(timeout = 5_000) {
+function createTracker(timeout = TEST_INTERRUPT_CLEANUP_TIMEOUT_MS) {
   const mainUI = createMainUI();
   const tracker = createTurnTracker({
     mainUI: mainUI as unknown as MainTurnUIController,

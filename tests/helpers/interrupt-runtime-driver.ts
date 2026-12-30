@@ -14,6 +14,7 @@ import { writeInboxAsync } from '../../src/foundation/messaging/index.js';
 import { createTurnTracker } from '../../src/viewport/chat-viewport-turn-tracker.js';
 import { createTuiInputHandler, type InputHandlerDeps } from '../../src/viewport/chat-viewport-input.js';
 import type { MainTurnUIController } from '../../src/viewport/main-turn-ui.js';
+import { TEST_ESBUILD_BUNDLE_TIMEOUT_MS } from './test-timeouts.js';
 
 export const INTERRUPT_RUNTIME_CHILD_SOURCE = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -133,7 +134,7 @@ export function buildInterruptRuntimeChild(bundlePath: string): void {
   execFileSync(resolveEsbuildBin(), [
     INTERRUPT_RUNTIME_CHILD_SOURCE, '--bundle', '--platform=node', '--format=esm',
     '--target=node20', `--outfile=${bundlePath}`,
-  ], { stdio: 'pipe', timeout: 30_000 });
+  ], { stdio: 'pipe', timeout: TEST_ESBUILD_BUNDLE_TIMEOUT_MS });
 }
 
 function deferred<T>() {

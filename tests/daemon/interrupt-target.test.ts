@@ -14,7 +14,10 @@ import {
 } from '../../src/daemon/interrupt-target.js';
 import { NodeFileSystem, type FileSystem } from '../../src/foundation/fs/index.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
-import { WAIT_FOR_DEFAULT_POLL_MS } from '../helpers/test-timeouts.js';
+import {
+  TEST_ESBUILD_BUNDLE_TIMEOUT_MS,
+  WAIT_FOR_DEFAULT_POLL_MS,
+} from '../helpers/test-timeouts.js';
 
 const CHILD_SOURCE = path.join(path.dirname(fileURLToPath(import.meta.url)), '../helpers/interrupt-target-child.mjs');
 const CHILD_TIMEOUT_MS = 15_000;
@@ -141,7 +144,7 @@ beforeAll(async () => {
     '--target=node20',
     `--outfile=${childBundle}`,
   ], { stdio: 'pipe' });
-}, 30_000);
+}, TEST_ESBUILD_BUNDLE_TIMEOUT_MS);
 
 beforeEach(async () => {
   agentDir = await createTrackedTempDir('interrupt-target-');
