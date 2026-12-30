@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   createWatcher,
@@ -14,6 +15,36 @@ const REAL_WATCH_EVENT_TIMEOUT_MS = 5_000;
 const REAL_WATCH_FALLBACK_POLL_MS = 50;
 // Per-append settle probe window after close(): 10 iterations * 50ms = 500ms >= 10x fallback poll cadence.
 const AFTER_CLOSE_PROBE_SETTLE_MS = 50;
+// Below the 10s disabled-fallback horizon: long enough to observe absent-path false positives.
+const ABSENT_SILENCE_PROBE_MS = 100;
+// Below chokidar's 100ms stability threshold: the second chunk must join the same stable write.
+const STABLE_SEGMENT_GAP_MS = 25;
+
+type WatcherOptions = NonNullable<Parameters<typeof createWatcher>[2]>;
+
+async function createReadyWatcher(
+  watchers: Watcher[],
+  watchedPath: string,
+  callback: (evt: WatchEvent) => void,
+  options: Omit<WatcherOptions, 'onReady'> = {},
+): Promise<Watcher> {
+  let markReady!: () => void;
+  const ready = new Promise<void>(resolve => { markReady = resolve; });
+  const handle = createWatcher(watchedPath, callback, { ...options, onReady: markReady });
+  watchers.push(handle);
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      ready,
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('timed out waiting for watcher ready')), REAL_WATCH_EVENT_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+  }
+  return handle;
+}
 
 function waitForEvent(
   predicate: (evt: WatchEvent) => boolean,
@@ -111,6 +142,122 @@ describe('FileWatcher real OS integration (FW-OS)', () => {
     expect(received).toHaveLength(countAfterClose);
   });
 
+  it('delivers the trailing append inside the native coalescing window without fallback polling', async () => {
+    const dir = await fs.realpath(await createTrackedTempDir('fw-trailing-'));
+    dirs.push(dir);
+    const targetFile = path.join(dir, 'watched.log');
+    await fs.writeFile(targetFile, '', 'utf8');
+    const listeners = new Set<(evt: WatchEvent) => void>();
+    const failures: Error[] = [];
+    await createReadyWatcher(watchers, targetFile, evt => {
+      for (const fn of listeners) fn(evt);
+    }, {
+      stability: 'immediate',
+      fallbackPollMs: 2 * REAL_WATCH_EVENT_TIMEOUT_MS,
+      persistent: false,
+      onError: error => { failures.push(error); },
+    });
+
+    const firstLine = 'first\n';
+    const finalLine = 'last-line-with-a-different-length\n';
+    const firstSize = Buffer.byteLength(firstLine);
+    const finalSize = firstSize + Buffer.byteLength(finalLine);
+    const subscribe = (fn: (evt: WatchEvent) => void): (() => void) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    };
+    const finalEvent = waitForEvent(
+      evt => evt.type === 'change' && evt.stats?.size === finalSize,
+      subscribe,
+    );
+
+    const firstWriteStarted = performance.now();
+    await fs.appendFile(targetFile, firstLine, 'utf8');
+    const secondWriteStarted = performance.now();
+    expect(secondWriteStarted - firstWriteStarted).toBeLessThan(50);
+    await fs.appendFile(targetFile, finalLine, 'utf8');
+
+    const trailing = await finalEvent;
+    expect(trailing.stats?.size).toBe(finalSize);
+    expect(await fs.readFile(targetFile, 'utf8')).toBe(firstLine + finalLine);
+    expect(failures).toEqual([]);
+  });
+
+  it('keeps watching the path after atomic replacement and delivers a later append', async () => {
+    const dir = await fs.realpath(await createTrackedTempDir('fw-replace-'));
+    dirs.push(dir);
+    const targetFile = path.join(dir, 'watched.log');
+    const replacement = path.join(dir, 'replacement.tmp');
+    await fs.writeFile(targetFile, '', 'utf8');
+    await fs.writeFile(replacement, '', 'utf8');
+    const listeners = new Set<(evt: WatchEvent) => void>();
+    const failures: Error[] = [];
+    await createReadyWatcher(watchers, targetFile, evt => {
+      for (const fn of listeners) fn(evt);
+    }, {
+      stability: 'immediate',
+      fallbackPollMs: 2 * REAL_WATCH_EVENT_TIMEOUT_MS,
+      persistent: false,
+      onError: error => { failures.push(error); },
+    });
+    const subscribe = (fn: (evt: WatchEvent) => void): (() => void) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    };
+
+    const replaced = waitForEvent(
+      evt => (evt.type === 'add' || evt.type === 'change') &&
+        path.resolve(evt.path) === path.resolve(targetFile) && evt.stats?.size === 0,
+      subscribe,
+    );
+    await fs.rename(replacement, targetFile);
+    await replaced;
+
+    const appendedLine = 'after-replacement\n';
+    const appended = waitForEvent(
+      evt => evt.type === 'change' && path.resolve(evt.path) === path.resolve(targetFile) &&
+        evt.stats?.size === Buffer.byteLength(appendedLine),
+      subscribe,
+    );
+    await fs.appendFile(targetFile, appendedLine, 'utf8');
+    await appended;
+
+    expect(await fs.readFile(targetFile, 'utf8')).toBe(appendedLine);
+    expect(failures).toEqual([]);
+  });
+
+  it('delivers first creation after ready on an initially absent path', async () => {
+    const dir = await fs.realpath(await createTrackedTempDir('fw-absent-'));
+    dirs.push(dir);
+    const targetFile = path.join(dir, 'created-after-ready.log');
+    const listeners = new Set<(evt: WatchEvent) => void>();
+    const received: WatchEvent[] = [];
+    const failures: Error[] = [];
+    await createReadyWatcher(watchers, targetFile, evt => {
+      received.push(evt);
+      for (const fn of listeners) fn(evt);
+    }, {
+      stability: 'immediate',
+      fallbackPollMs: 2 * REAL_WATCH_EVENT_TIMEOUT_MS,
+      persistent: false,
+      onError: error => { failures.push(error); },
+    });
+
+    await new Promise<void>(resolve => setTimeout(resolve, ABSENT_SILENCE_PROBE_MS));
+    expect(received).toEqual([]);
+    const added = waitForEvent(
+      evt => evt.type === 'add' && path.resolve(evt.path) === path.resolve(targetFile) &&
+        evt.stats?.size === Buffer.byteLength('created\n'),
+      fn => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+    );
+    await fs.writeFile(targetFile, 'created\n', 'utf8');
+    await added;
+    expect(failures).toEqual([]);
+  });
+
   it('delivers add event for a new file inside a watched directory in stable mode', async () => {
     const dir = await fs.realpath(await createTrackedTempDir('fw-dir-'));
     dirs.push(dir);
@@ -141,12 +288,69 @@ describe('FileWatcher real OS integration (FW-OS)', () => {
         return () => listeners.delete(fn);
       },
     );
-    await fs.writeFile(createdFile, 'hello-stable\n', 'utf8');
+    await fs.writeFile(createdFile, 'hello-', 'utf8');
+    await new Promise<void>(resolve => setTimeout(resolve, STABLE_SEGMENT_GAP_MS));
+    await fs.appendFile(createdFile, 'stable\n', 'utf8');
     const addEvt = await addP;
     expect(addEvt.type).toBe('add');
     expect(path.basename(addEvt.path)).toBe('new-entry.txt');
+    expect(await fs.readFile(createdFile, 'utf8')).toBe('hello-stable\n');
 
     await watcher.close();
     expect(watcher.isActive()).toBe(false);
+  });
+
+  it('reports the concrete renamed directory in recursive immediate mode', async () => {
+    const dir = await fs.realpath(await createTrackedTempDir('fw-recursive-'));
+    dirs.push(dir);
+    const openDir = path.join(dir, 'open-T');
+    const stopDir = path.join(dir, 'stop-T');
+    await fs.mkdir(openDir);
+    const listeners = new Set<(evt: WatchEvent) => void>();
+    await createReadyWatcher(watchers, dir, evt => {
+      for (const fn of listeners) fn(evt);
+    }, {
+      recursive: true,
+      stability: 'immediate',
+      fallbackPollMs: 2 * REAL_WATCH_EVENT_TIMEOUT_MS,
+      persistent: false,
+    });
+
+    const renamed = waitForEvent(
+      evt => evt.type === 'addDir' && path.resolve(evt.path) === path.resolve(stopDir),
+      fn => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+    );
+    await fs.rename(openDir, stopDir);
+    expect((await renamed).path).toBe(stopDir);
+  });
+
+  it('reports task.json rather than only its parent in non-recursive immediate mode', async () => {
+    const dir = await fs.realpath(await createTrackedTempDir('fw-task-file-'));
+    dirs.push(dir);
+    const temporary = path.join(dir, 'task.json.tmp');
+    const taskFile = path.join(dir, 'task.json');
+    await fs.writeFile(temporary, '{}\n', 'utf8');
+    const listeners = new Set<(evt: WatchEvent) => void>();
+    await createReadyWatcher(watchers, dir, evt => {
+      for (const fn of listeners) fn(evt);
+    }, {
+      recursive: false,
+      stability: 'immediate',
+      fallbackPollMs: 2 * REAL_WATCH_EVENT_TIMEOUT_MS,
+      persistent: false,
+    });
+
+    const added = waitForEvent(
+      evt => evt.type === 'add' && path.resolve(evt.path) === path.resolve(taskFile),
+      fn => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+    );
+    await fs.rename(temporary, taskFile);
+    expect((await added).path).toBe(taskFile);
   });
 });
