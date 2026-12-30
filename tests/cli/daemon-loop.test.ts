@@ -123,6 +123,43 @@ describe('waitForInbox', () => {
     expect(mockWatcher.close).toHaveBeenCalled();
   });
 
+  it('V9 lost wakeup: snapshot 内已有消息但业务复查可见时，watcher 安装后立即唤醒', async () => {
+    vi.useFakeTimers();
+
+    const mockWatcher = { close: vi.fn().mockResolvedValue(undefined) };
+    vi.mocked(createWatcher).mockReturnValue(mockWatcher as unknown as Watcher);
+    const mockFs = {
+      ensureDirSync: vi.fn(),
+      resolve: vi.fn((p: string) => p),
+      // reload 在 snapshot 前到达，因此文件差分永远无法把它视为新文件。
+      listSync: vi.fn().mockReturnValue([{ name: 'reload-1.md', isDirectory: false }]),
+    } as unknown as FileSystem;
+    const mockAudit = { write: vi.fn(), preview: vi.fn((s: string) => s), message: vi.fn((s: string) => s), summary: vi.fn((s: string) => s) } as unknown as AuditLog;
+    const hasPendingWork = vi.fn().mockResolvedValue(true);
+    const controller = new AbortController();
+    let settled = false;
+
+    const promise = waitForInbox(
+      mockFs,
+      mockAudit,
+      '/tmp',
+      60_000,
+      controller.signal,
+      hasPendingWork,
+    ).then(outcome => {
+      settled = true;
+      return outcome;
+    });
+
+    // 只冲刷微任务，不推进等待超时；旧实现需由 abort 清理并在此暴露丢失唤醒。
+    await vi.advanceTimersByTimeAsync(0);
+    if (!settled) controller.abort();
+
+    await expect(promise).resolves.toEqual({ kind: 'new_file' });
+    expect(hasPendingWork).toHaveBeenCalledTimes(1);
+    expect(mockWatcher.close).toHaveBeenCalledTimes(1);
+  });
+
   it('resolves on timeout when no file arrives', async () => {
     vi.useFakeTimers();
 

@@ -285,7 +285,11 @@ export class EventLoop {
 
       // Phase 1826: 空工作不烧准入（用户干预权留给真消息）。
       if (!(await this._hasPendingWork())) {
-        await this._waitInboxObserved(this.fallbackTimeoutMs, this.waitAbortController.signal);
+        await this._waitInboxObserved(
+          this.fallbackTimeoutMs,
+          this.waitAbortController.signal,
+          () => this._hasPendingWork(),
+        );
         return;
       }
 
@@ -681,8 +685,19 @@ export class EventLoop {
    * 观察失败（observation_failed）显式 FATAL 留证后按原控制流继续（不折叠为正常
    * idle），new_file/timeout/aborted 无需额外动作。
    */
-  private async _waitInboxObserved(timeoutMs: number, signal?: AbortSignal): Promise<void> {
-    const outcome = await waitForInbox(this.loopFs, this.audit, this.inboxClawRoot, timeoutMs, signal);
+  private async _waitInboxObserved(
+    timeoutMs: number,
+    signal?: AbortSignal,
+    hasPendingWork?: () => Promise<boolean>,
+  ): Promise<void> {
+    const outcome = await waitForInbox(
+      this.loopFs,
+      this.audit,
+      this.inboxClawRoot,
+      timeoutMs,
+      signal,
+      hasPendingWork,
+    );
     this._auditInboxWaitOutcome(outcome);
   }
 

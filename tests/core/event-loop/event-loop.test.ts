@@ -325,6 +325,58 @@ describe('EventLoop.run', () => {
     expect(fatalEntries.length).toBeGreaterThan(0);
   });
 
+  it('V9 lost wakeup: EventLoop 在 idle 检查后、inbox snapshot 前到达的消息会触发业务复查', async () => {
+    const audit = createMockAudit();
+    const parentDir = path.join(agentDir, '..');
+    let pendingWork = false;
+    let snapshotTaken = false;
+    const wrappedFsFactory = (dir: string): FileSystem => {
+      const base = fsFactory(dir);
+      if (path.resolve(dir) !== path.resolve(parentDir)) return base;
+      return new Proxy(base, {
+        get(target, prop) {
+          if (prop === 'listSync') {
+            return (p: string) => {
+              if (!snapshotTaken && p.includes(path.join('inbox', 'pending'))) {
+                // 精确交错在首次 pending=false 之后、watcher snapshot 之内：
+                // 文件进入 existingFiles，只有第二次业务事实检查能够发现它。
+                snapshotTaken = true;
+                pendingWork = true;
+                require('fs').writeFileSync(path.join(inboxPendingDir, 'reload-1.md'), 'reload');
+              }
+              return target.listSync(p);
+            };
+          }
+          const value = (target as unknown as Record<string | symbol, unknown>)[prop];
+          return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+        },
+      }) as FileSystem;
+    };
+    const peekPendingTurnFacts = vi.fn().mockImplementation(async () => ({
+      addressed: pendingWork ? [{ id: 'reload-1' } as InboxMessage] : [],
+      controls: [],
+    }));
+    const runtime = {
+      computeTurnRequestFingerprint: vi.fn().mockResolvedValue('fp'),
+      peekPendingTurnFacts,
+      abort: vi.fn(),
+    } as unknown as Runtime;
+
+    const eventLoop = new EventLoop({
+      recoveryDelays: TEST_EVENT_LOOP_RECOVERY_DELAYS,
+      runtime,
+      fsFactory: wrappedFsFactory,
+      agentDir,
+      clawId: 'test-claw',
+      audit,
+      inbox: { clawRoot: agentDir, fallbackTimeoutMs: 50 },
+    });
+    await eventLoop.run();
+
+    expect(snapshotTaken).toBe(true);
+    expect(peekPendingTurnFacts).toHaveBeenCalledTimes(2);
+  });
+
   it('Phase 1958 Step D: inbox 观察失败显式上交 —— observation_failed 留 FATAL 证据，不折叠为正常 idle', async () => {
     const audit = createMockAudit();
     // loopFs（agentDir/..）的 inbox pending 目录 listSync 注入非 ENOENT 失败

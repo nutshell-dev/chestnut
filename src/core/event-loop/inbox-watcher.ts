@@ -36,7 +36,8 @@ export type InboxWaitResult =
 /**
  * Wait for a new file to appear in the inbox directory, or until timeout.
  * Respects an optional AbortSignal so EventLoop.abort() can break the wait
- * without waiting for the full timeout.
+ * without waiting for the full timeout. The optional pending-work recheck runs
+ * after watcher installation to close the snapshot/business-check race.
  */
 export function waitForInbox(
   fs: FileSystem,
@@ -44,6 +45,7 @@ export function waitForInbox(
   clawRoot: string,
   timeoutMs: number,
   signal?: AbortSignal,
+  hasPendingWork?: () => Promise<boolean>,
 ): Promise<InboxWaitResult> {
   const inboxPendingDir = makeInboxTarget(clawRoot).pendingDir;
   return new Promise(resolve => {
@@ -125,7 +127,29 @@ export function waitForInbox(
       void settleAndClose({ kind: 'new_file' });
     };
 
-    // 5. Timeout with last check；最终检查失败 = 观察失败（不是干净 timeout）
+    // 5. Watcher 安装后的业务复查：消息可能已进入 snapshot，文件名差分永远
+    //    看不到它，但业务事实已变为 pending。无 callback 时保持旧文件差分行为。
+    const recheckAfterWatch = async () => {
+      if (settled) return;
+      if (hasPendingWork) {
+        let pending: boolean;
+        try {
+          pending = await hasPendingWork();
+        } catch (err) {
+          void settleAndClose({ kind: 'observation_failed', error: formatErr(err), context: 'pending_work' });
+          return;
+        }
+        if (settled) return;
+        if (pending) {
+          void settleAndClose({ kind: 'new_file' });
+          return;
+        }
+      }
+      // 保留原有 snapshot → watcher 安装窗口的文件差分复查。
+      tryDone();
+    };
+
+    // 6. Timeout with last check；最终检查失败 = 观察失败（不是干净 timeout）
     timer = systemClock.scheduleAfter(Math.max(0, timeoutMs), () => {
       if (settled) return;
       let outcome: InboxWaitResult = { kind: 'timeout' };
@@ -175,8 +199,8 @@ export function waitForInbox(
           },
         },
       );
-      // 6. Re-check after watcher setup (close race: file arrived between snapshot and watcher start)
-      void tryDone();
+      // 7. Re-check after watcher setup (close race: file arrived between snapshot and watcher start)
+      void recheckAfterWatch();
     } catch (err) {
       audit.write(
         MESSAGING_AUDIT_EVENTS.INBOX_WATCHER_FAILED,
