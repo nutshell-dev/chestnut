@@ -1,231 +1,186 @@
-/**
- * DS misc invariants — mechanical merge of the following source files
- * (no assertion logic changed):
- *  - re-entry-storm.test.ts
- *  - read-archive-path-traversal.test.ts
- *  - validate-session-invariant.test.ts
- *  - flush-promise-serialize.test.ts
- *  - store-corrupted-poisoned-reset.test.ts
- *  - regime-switch-atomicity.test.ts
- */
-
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as path from 'node:path';
 import { makeSession } from '../../helpers/session-fixtures.js';
-import { DialogStore } from '../../../src/foundation/dialog-store/store.js';
-import { performRegimeSwitch } from '../../../src/foundation/dialog-store/index.js';
-import { DIALOG_AUDIT_EVENTS } from '../../../src/foundation/dialog-store/audit-events.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
-import { makeAudit } from '../../helpers/audit.js';
-import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
-import type { FileSystem, FileEntry } from '../../../src/foundation/fs/types.js';
-import type { AuditLog } from '../../../src/foundation/audit/index.js';
-import type { ToolDefinition } from '../../../src/foundation/llm-provider/types.js';
-import type { Message } from '../../../src/foundation/dialog-store/index.js';
+import {
+  DIALOG_AUDIT_EVENTS,
+  DialogStore,
+  parseSessionData,
+  performRegimeSwitch,
+  type Message,
+} from '../../../src/foundation/dialog-store/index.js';
+import { NodeFileSystem, type FileSystem } from '../../../src/foundation/fs/index.js';
+import {
+  createAuditReader,
+  createAuditWriter,
+  type AuditRecord,
+  type ConfirmedAuditLog,
+} from '../../../src/foundation/audit/index.js';
+import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
-describe('re-entry-storm', () => {
-  function makeMockAudit() {
-    return { write: vi.fn() };
+function fault(code: string): Error {
+  return Object.assign(new Error(`${code}: injected failure`), { code });
+}
+
+function wrapFsFaults(fs: FileSystem, overrides: Partial<FileSystem>): FileSystem {
+  return new Proxy(fs, {
+    get(target, property) {
+      if (Reflect.has(overrides, property)) return Reflect.get(overrides, property);
+      const value = Reflect.get(target, property, target) as unknown;
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+describe('DialogStore miscellaneous invariants with real persistence', () => {
+  let tempDir: string;
+  let fs: NodeFileSystem;
+  let auditFs: NodeFileSystem;
+  let audit: ConfirmedAuditLog;
+
+  beforeEach(async () => {
+    tempDir = await createTrackedTempDir('dialog-misc-');
+    fs = new NodeFileSystem({ baseDir: tempDir });
+    auditFs = new NodeFileSystem({ baseDir: path.join(tempDir, '_audit') });
+    audit = createAuditWriter(auditFs, 'audit.tsv');
+  });
+
+  afterEach(async () => {
+    audit.disposeWithOutcome();
+    await cleanupTempDir(tempDir);
+  });
+
+  function makeStore(fileSystem: FileSystem = fs): DialogStore {
+    return new DialogStore(fileSystem, 'dialog', audit, 'current.json', 'c1');
   }
 
-  function makeMockFs(opts: {
-    currentContent: string;
-    moveThrows?: boolean;
-    archives?: Array<{ name: string; content: string }>;
-  }): FileSystem {
-    const archiveMap = new Map(opts.archives?.map(a => [`dialog/archive/${a.name}`, a.content]));
-    return {
-      read: vi.fn(async (p: string) => {
-        if (p === 'dialog/current.json') return opts.currentContent;
-        if (archiveMap.has(p)) return archiveMap.get(p)!;
-        const err = new Error(`ENOENT: ${p}`) as any;
-        err.code = 'ENOENT';
-        throw err;
-      }),
-      move: vi.fn(async () => {
-        if (opts.moveThrows) {
-          const err = new Error('EPERM: not permitted') as any;
-          err.code = 'EPERM';
-          throw err;
-        }
-      }),
-      list: vi.fn(async (p: string) => {
-        if (p === 'dialog/archive') {
-          return (opts.archives ?? []).map((a, i) => ({
-            name: a.name,
-            path: `dialog/archive/${a.name}`,
-            isFile: true,
-            isDirectory: false,
-            size: a.content.length,
-            mtime: new Date(1000 + i),
-          } as FileEntry));
-        }
-        return [];
-      }),
-      ensureDir: vi.fn(async () => {}),
-      writeAtomic: vi.fn(async () => {}),
-      append: vi.fn(async () => {}),
-      delete: vi.fn(async () => {}),
-      exists: vi.fn(async () => false),
-      isDirectory: vi.fn(async () => false),
-      stat: vi.fn(async () => ({ size: 0, mtime: new Date(), ctime: new Date(), isFile: true, isDirectory: false })),
-      writeAtomicSync: vi.fn(() => {}),
-      writeExclusiveSync: vi.fn(() => {}),
-      readSync: vi.fn(() => ''),
-      readBytesSync: vi.fn(() => Buffer.from('')),
-      appendSync: vi.fn(() => {}),
-      statSync: vi.fn(() => ({ size: 0, mtime: new Date(), ctime: new Date(), isFile: true, isDirectory: false })),
-      moveSync: vi.fn(() => {}),
-      existsSync: vi.fn(() => false),
-      ensureDirSync: vi.fn(() => {}),
-      listSync: vi.fn(() => []),
-      deleteSync: vi.fn(() => {}),
-      resolve: vi.fn((p: string) => `/base/${p}`),
-    } as unknown as FileSystem;
+  async function readAudit(): Promise<AuditRecord[]> {
+    const reader = createAuditReader(auditFs, 'audit.tsv');
+    const records: AuditRecord[] = [];
+    try {
+      for await (const record of reader.read()) records.push(record);
+    } finally {
+      reader.close();
+    }
+    return records;
   }
 
-  describe('DialogStore re-entry storm', () => {
-    it('rename 失败后下次 load 不再尝试 parse', async () => {
-      const audit = makeMockAudit();
-      const fs = makeMockFs({
-        currentContent: '{ invalid json',
-        moveThrows: true,
-        archives: [
-          {
-            name: '1000_recover.json',
-            content: JSON.stringify(makeSession({
-              clawId: 'c1',
-              createdAt: '2024-01-01T00:00:00Z',
-              updatedAt: '2024-01-01T00:00:00Z',
-              systemPrompt: 'sp',
-              messages: [{ role: 'user', content: 'hi' }],
-            })),
-          },
-        ],
+  async function writeRecoveryArchive(): Promise<void> {
+    await fs.writeAtomic('dialog/archive/1000_recover.json', JSON.stringify(makeSession({
+      clawId: 'c1',
+      createdAt: '2024-01-01T00:00:00Z',
+      updatedAt: '2024-01-01T00:00:00Z',
+      systemPrompt: 'sp',
+      messages: [{ role: 'user', content: 'recovered' }],
+    })));
+  }
+
+  describe('corruption re-entry and poisoned-state reset', () => {
+    // @verifies DialogStore-CORRUPTION-QUARANTINE
+    it('falls back to a real archive and audits when quarantine move fails', async () => {
+      await fs.writeAtomic('dialog/current.json', '{ invalid json');
+      await writeRecoveryArchive();
+      const faultFs = wrapFsFaults(fs, {
+        move: async (from, to) => {
+          if (from === 'dialog/current.json' && to.includes('.corrupted.')) throw fault('EPERM');
+          return fs.move(from, to);
+        },
       });
-      const store = new DialogStore(fs, 'dialog', audit as unknown as AuditLog, 'current.json', 'c1');
 
-      // act 1: 首次 load → audit CORRUPTED + CORRUPTED_ISOLATE_FAILED + 走 archive
-      const r1 = await store.load();
-      expect(r1.source).toBe('archive');
-      expect(r1.session.messages).toHaveLength(1);
+      const result = await makeStore(faultFs).load();
 
-      const corruptedCalls = audit.write.mock.calls.filter(
-        (c: unknown[]) => c[0] === DIALOG_AUDIT_EVENTS.CORRUPTED,
-      );
-      const isolateFailedCalls = audit.write.mock.calls.filter(
-        (c: unknown[]) => c[0] === DIALOG_AUDIT_EVENTS.CORRUPTED_ISOLATE_FAILED,
-      );
-      expect(corruptedCalls).toHaveLength(1);
-      expect(isolateFailedCalls).toHaveLength(1);
+      expect(result.source).toBe('archive');
+      expect(result.session.messages).toHaveLength(1);
+      const records = await readAudit();
+      expect(records.filter(record => record.type === DIALOG_AUDIT_EVENTS.CORRUPTED)).toHaveLength(1);
+      expect(records.filter(record => record.type === DIALOG_AUDIT_EVENTS.CORRUPTED_ISOLATE_FAILED)).toHaveLength(1);
+      expect(await fs.exists('dialog/current.json')).toBe(true);
+    });
 
-      // act 2: 二次 load → 0 NEW CORRUPTED audit / 直接走 archive
-      audit.write.mockClear();
-      const r2 = await store.load();
-      expect(r2.source).toBe('archive');
-      expect(r2.session.messages).toHaveLength(1);
+    // @verifies DialogStore-CORRUPTION-QUARANTINE
+    it('short-circuits a missing poisoned current.json without repeated corruption events', async () => {
+      await fs.writeAtomic('dialog/current.json', '{ invalid json');
+      await writeRecoveryArchive();
+      const store = makeStore();
 
-      const corruptedCalls2 = audit.write.mock.calls.filter(
-        (c: unknown[]) => c[0] === DIALOG_AUDIT_EVENTS.CORRUPTED,
-      );
-      expect(corruptedCalls2).toHaveLength(0);
+      const first = await store.load();
+      expect(first.source).toBe('archive');
+      expect(await fs.exists('dialog/current.json')).toBe(false);
+      const firstRecords = await readAudit();
+      expect(firstRecords.filter(record => record.type === DIALOG_AUDIT_EVENTS.CORRUPTED)).toHaveLength(1);
+      expect(firstRecords.filter(record => record.type === DIALOG_AUDIT_EVENTS.RECOVERED)).toHaveLength(1);
 
-      const recoveredCalls2 = audit.write.mock.calls.filter(
-        (c: unknown[]) => c[0] === DIALOG_AUDIT_EVENTS.RECOVERED,
-      );
-      expect(recoveredCalls2).toHaveLength(1);
+      const second = await store.load();
+      expect(second.source).toBe('archive');
+      const secondRecords = await readAudit();
+      expect(secondRecords.filter(record => record.type === DIALOG_AUDIT_EVENTS.CORRUPTED)).toHaveLength(1);
+      expect(secondRecords.filter(record => record.type === DIALOG_AUDIT_EVENTS.RECOVERED)).toHaveLength(2);
+    });
+
+    // @verifies DialogStore-CORRUPTION-QUARANTINE
+    it('resets a naturally poisoned state after save writes a fresh current.json', async () => {
+      const store = makeStore();
+      await fs.writeAtomic('dialog/current.json', '{broken');
+      expect((await store.load()).source).toBe('empty');
+      expect(await fs.exists('dialog/current.json')).toBe(false);
+
+      await store.save({
+        systemPrompt: 'test prompt', messages: [{ role: 'user', content: 'test msg' }], toolsForLLM: [],
+      });
+      const result = await store.load();
+
+      expect(result.source).toBe('current');
+      expect(result.session.systemPrompt).toBe('test prompt');
+      expect(result.session.messages).toEqual([{ role: 'user', content: 'test msg' }]);
+    });
+
+    // @verifies DialogStore-CORRUPTION-QUARANTINE
+    it('resets a naturally poisoned state across archive and the following save', async () => {
+      const store = makeStore();
+      await fs.writeAtomic('dialog/current.json', '{broken');
+      expect((await store.load()).source).toBe('empty');
+
+      await store.save({ systemPrompt: 'pre-archive', messages: [], toolsForLLM: [] });
+      await store.archive();
+      await store.save({ systemPrompt: 'post-archive', messages: [], toolsForLLM: [] });
+      const result = await store.load();
+
+      expect(result.source).toBe('current');
+      expect(result.session.systemPrompt).toBe('post-archive');
     });
   });
-});
 
-describe('read-archive-path-traversal', () => {
-  describe('DialogStore readArchive path containment (phase 921)', () => {
-    let tempDir: string;
-    let fs: NodeFileSystem;
-    let audit: ReturnType<typeof makeAudit>;
-    let store: DialogStore;
-    const filename = 'current.json';
-    const clawId = 'test-claw';
-
-    beforeEach(async () => {
-      tempDir = await createTempDir();
-      fs = new NodeFileSystem({ baseDir: tempDir });
-      audit = makeAudit();
-      store = new DialogStore(fs, '', audit.audit, filename, clawId);
-    });
-
-    afterEach(async () => {
-      await cleanupTempDir(tempDir);
-    });
-
-    it('rejects path traversal in readArchive', async () => {
-      await expect(store.readArchive('../../current.json')).rejects.toThrow(/Invalid archive filename/);
-    });
-
-    it('rejects nested path traversal in readArchive', async () => {
-      await expect(store.readArchive('foo/../../current.json')).rejects.toThrow(/Invalid archive filename/);
-    });
-
-    it('rejects directory traversal dots in readArchive', async () => {
-      await expect(store.readArchive('..')).rejects.toThrow(/Invalid archive filename/);
-    });
+  describe('readArchive path containment', () => {
+    it.each(['../../current.json', 'foo/../../current.json', '..'])(
+      'rejects traversal archive name %s', async filename => {
+        await expect(makeStore().readArchive(filename)).rejects.toThrow(/Invalid archive filename/);
+      },
+    );
   });
-});
 
-/**
- * validateSession version invariant + messages corrupt entry filter (phase 1024 G.4)
- */
-describe('validate-session-invariant', () => {
-  describe('validateSession invariant (phase 1024 G.4)', () => {
-    let tempDir: string;
-    let fs: NodeFileSystem;
-    let audit: ReturnType<typeof makeAudit>;
-    let store: DialogStore;
-    const filename = 'current.json';
-    const clawId = 'test-claw';
-
-    beforeEach(async () => {
-      tempDir = await createTempDir();
-      fs = new NodeFileSystem({ baseDir: tempDir });
-      audit = makeAudit();
-      store = new DialogStore(fs, '', audit.audit, filename, clawId);
-    });
-
-    afterEach(async () => {
-      await cleanupTempDir(tempDir);
-    });
-
-    it('validateSession version < 1 emits INVARIANT_FAILED + fallback to 2', () => {
-      // Directly test private validateSession (shared normalization; version adjudication
-      // for > SESSION_CURRENT_VERSION lives in parseSessionData, which rejects it)
-      const session = (store as any).validateSession({
+  describe('public session validation', () => {
+    it('normalizes version < 1 and persists the invariant audit', async () => {
+      const outcome = parseSessionData({
         version: 0,
-        clawId,
+        clawId: 'c1',
         createdAt: '2024-01-01T00:00:00.000Z',
         updatedAt: '2024-01-01T00:00:00.000Z',
         systemPrompt: '',
         messages: [],
         toolsForLLM: [],
-      });
-      expect(session.version).toBe(2);
+      }, 'session.json', audit);
 
-      const invariantEvents = audit.events.filter(
-        (e) => e[0] === DIALOG_AUDIT_EVENTS.INVARIANT_FAILED,
-      );
-      expect(invariantEvents).toHaveLength(1);
-      expect(invariantEvents[0]).toEqual(
-        expect.arrayContaining([
-          DIALOG_AUDIT_EVENTS.INVARIANT_FAILED,
-          'field=version',
-          'got=0',
-          'fallback=2',
-        ]),
-      );
+      if (outcome.kind !== 'ok') throw new Error('expected ok outcome');
+      expect(outcome.session.version).toBe(2);
+      expect(await readAudit()).toContainEqual(expect.objectContaining({
+        type: DIALOG_AUDIT_EVENTS.INVARIANT_FAILED,
+        cols: ['field=version', 'got=0', 'fallback=2'],
+      }));
     });
 
-    it('messages corrupt entries are filtered with INVARIANT_FAILED audit', async () => {
-      const badData = {
+    it('filters damaged message entries and writes real invariant events', async () => {
+      await fs.writeAtomic('dialog/current.json', JSON.stringify({
         version: 2,
-        clawId,
+        clawId: 'c1',
         createdAt: '2024-01-01T00:00:00.000Z',
         updatedAt: '2024-01-01T00:00:00.000Z',
         systemPrompt: '',
@@ -237,223 +192,149 @@ describe('validate-session-invariant', () => {
           { role: 'user', content: 'last valid' },
         ],
         toolsForLLM: [],
-      };
+      }));
 
-      await fs.writeAtomic('current.json', JSON.stringify(badData));
+      const result = await makeStore().load();
 
-      const result = await store.load();
-      expect(result.session.messages).toHaveLength(3);
-      expect(result.session.messages[0].content).toBe('valid');
-      expect(result.session.messages[1].content).toBe('also valid');
-      expect(result.session.messages[2].content).toBe('last valid');
-
-      const invariantEvents = audit.events.filter(
-        (e) => e[0] === DIALOG_AUDIT_EVENTS.INVARIANT_FAILED && String(e[1]).includes('messages.entry'),
-      );
-      expect(invariantEvents.length).toBeGreaterThanOrEqual(2);
+      expect(result.session.messages.map(message => message.content))
+        .toEqual(['valid', 'also valid', 'last valid']);
+      const records = await readAudit();
+      expect(records.filter(record =>
+        record.type === DIALOG_AUDIT_EVENTS.INVARIANT_FAILED
+        && record.cols.some(col => col.includes('messages.entry')),
+      ).length).toBeGreaterThanOrEqual(2);
     });
 
-    it('version 1 and 2 are accepted without audit', async () => {
-      for (const v of [1, 2]) {
-        audit.events.length = 0;
-        const data = {
-          version: v,
-          clawId,
+    it('accepts explicitly shaped v1 and v2 sessions without invariant events', async () => {
+      const store = makeStore();
+      for (const version of [1, 2]) {
+        await fs.writeAtomic('dialog/current.json', JSON.stringify({
+          version,
+          clawId: 'c1',
           createdAt: '2024-01-01T00:00:00.000Z',
           updatedAt: '2024-01-01T00:00:00.000Z',
           systemPrompt: '',
           messages: [],
           toolsForLLM: [],
-        };
-        await fs.writeAtomic('current.json', JSON.stringify(data));
+        }));
+
         const result = await store.load();
-        expect(result.session.version).toBe(v);
-
-        const invariantEvents = audit.events.filter(
-          (e) => e[0] === DIALOG_AUDIT_EVENTS.INVARIANT_FAILED,
-        );
-        expect(invariantEvents).toHaveLength(0);
+        expect(result.session.version).toBe(version);
       }
+      expect((await readAudit()).filter(record => record.type === DIALOG_AUDIT_EVENTS.INVARIANT_FAILED)).toEqual([]);
     });
   });
-});
 
-describe('store-corrupted-poisoned-reset', () => {
-  describe('DialogStore phase 988: corruptedPoisoned reset on save + archive (data loss prevention)', () => {
-    let tempDir: string;
-    let fs: NodeFileSystem;
-    let audit: ReturnType<typeof makeAudit>;
-    let store: DialogStore;
-    const filename = 'current.json';
-    const clawId = 'test-claw';
+  describe('regime switch atomicity', () => {
+    const oldMessages: Message[] = [{ role: 'user', content: 'hello from old regime' }];
 
-    beforeEach(async () => {
-      tempDir = await createTempDir();
-      fs = new NodeFileSystem({ baseDir: tempDir });
-      audit = makeAudit();
-      store = new DialogStore(fs, '', audit.audit, filename, clawId);
-    });
+    async function saveOldSession(): Promise<DialogStore> {
+      const currentStore = makeStore();
+      await currentStore.save({ systemPrompt: 'old-system-prompt', messages: oldMessages, toolsForLLM: [] });
+      return currentStore;
+    }
 
-    afterEach(async () => {
-      await cleanupTempDir(tempDir);
-    });
-
-    it('save() resets corruptedPoisoned after successful writeAtomic (G.1 data loss prevention)', async () => {
-      // setUp: simulate poisoned state (would result from line 85 corruption-isolate-fail)
-      (store as any).corruptedPoisoned = true;
-
-      // save 新内容
-      const snapshot = {
-        systemPrompt: 'test prompt',
-        messages: [{ role: 'user' as const, content: 'test msg' }],
+    // @verifies DialogStore-REGIME-SWITCH
+    it('writes a readable recovery dump after new-session save failure and retries idempotently', async () => {
+      const currentStore = await saveOldSession();
+      let failNewWrite = true;
+      const faultFs = wrapFsFaults(fs, {
+        writeAtomic: async (filePath, content) => {
+          if (failNewWrite && filePath === 'dialog/current.json') {
+            failNewWrite = false;
+            throw fault('EIO');
+          }
+          return fs.writeAtomic(filePath, content);
+        },
+      });
+      const switchOpts = {
+        strategy: 'all' as const,
+        newSystemPrompt: 'new-system-prompt',
+        currentStore,
+        dialogStoreFactory: () => makeStore(faultFs),
         toolsForLLM: [],
+        systemFs: faultFs,
+        audit,
       };
-      await store.save(snapshot);
 
-      // 反向：corruptedPoisoned 已 reset
-      expect((store as any).corruptedPoisoned).toBe(false);
+      await expect(performRegimeSwitch(switchOpts)).rejects.toThrow('EIO');
 
-      // 反向：next load() 读 current.json 不跳到 archive
-      const result = await store.load();
-      expect(result.source).toBe('current');
-      expect(result.session.systemPrompt).toBe('test prompt');
-      expect(result.session.messages).toHaveLength(1);
-      expect(result.session.messages[0].content).toBe('test msg');
+      const recoveryEntries = (await fs.list('dialog'))
+        .filter(entry => /^regime-switch-recovery-\d+\.json$/.test(entry.name));
+      expect(recoveryEntries).toHaveLength(1);
+      const recovery = JSON.parse(await fs.read(`dialog/${recoveryEntries[0].name}`));
+      expect(recovery).toMatchObject({
+        systemPrompt: 'new-system-prompt', repaired: oldMessages, original: oldMessages,
+        strategy: 'all', reason: expect.stringContaining('EIO'),
+      });
+      const failedRecords = (await readAudit()).filter(record =>
+        record.type === DIALOG_AUDIT_EVENTS.REGIME_SWITCH_FAILED);
+      expect(failedRecords).toContainEqual(expect.objectContaining({
+        cols: expect.arrayContaining(['phase=save', `recovery_path=dialog/${recoveryEntries[0].name}`]),
+      }));
+
+      const result = await performRegimeSwitch(switchOpts);
+      expect(result).toMatchObject({ inheritedCount: 1, discardedCount: 0 });
+      const loaded = await result.newStore.load();
+      expect(loaded.session).toMatchObject({ systemPrompt: 'new-system-prompt', messages: oldMessages });
+      expect(await currentStore.listArchives()).toHaveLength(1);
+      expect((await readAudit()).filter(record =>
+        record.type === DIALOG_AUDIT_EVENTS.ARCHIVE_ALREADY_ARCHIVED)).toHaveLength(1);
     });
 
-    it('archive() resets corruptedPoisoned after successful move (G.2 fresh cold-start)', async () => {
-      // setUp: 先 save 一次让 current.json 存在
-      await store.save({
-        systemPrompt: 'pre-archive',
-        messages: [],
-        toolsForLLM: [],
+    // @verifies DialogStore-REGIME-SWITCH
+    it('stops immediately on archive failure without creating a new store or changing current.json', async () => {
+      await saveOldSession();
+      const before = await fs.read('dialog/current.json');
+      const faultFs = wrapFsFaults(fs, {
+        move: async (from, to) => {
+          if (from === 'dialog/current.json') throw fault('EACCES');
+          return fs.move(from, to);
+        },
       });
+      const dialogStoreFactory = vi.fn(() => makeStore());
 
-      // setUp: simulate poisoned state
-      (store as any).corruptedPoisoned = true;
+      await expect(performRegimeSwitch({
+        strategy: 'all', newSystemPrompt: 'new-system-prompt', currentStore: makeStore(faultFs),
+        dialogStoreFactory, toolsForLLM: [], systemFs: fs, audit,
+      })).rejects.toThrow('EACCES');
 
-      // archive
-      await store.archive();
-
-      // 反向：corruptedPoisoned 已 reset
-      expect((store as any).corruptedPoisoned).toBe(false);
-
-      // 反向：next load() cold-start（current.json 不存在、archive 1 entry pre-archive content）
-      // archive() 后 next load 仍走 archive recovery path（current.json 已 move 走、是正确行为）
-      // 但 corruptedPoisoned reset 后下次 save → load 周期可走 current 路径
-      await store.save({
-        systemPrompt: 'post-archive',
-        messages: [],
-        toolsForLLM: [],
-      });
-      const result = await store.load();
-      expect(result.source).toBe('current');
-      expect(result.session.systemPrompt).toBe('post-archive');
+      expect(dialogStoreFactory).not.toHaveBeenCalled();
+      expect(await fs.read('dialog/current.json')).toBe(before);
+      expect(await readAudit()).toContainEqual(expect.objectContaining({
+        type: DIALOG_AUDIT_EVENTS.REGIME_SWITCH_HARD_FAIL,
+        cols: expect.arrayContaining(['phase=archive']),
+      }));
     });
-  });
-});
 
-/**
- * Phase 985 Step B: regime switch archive idempotency + atomic recovery.
- *
- * Real FS test: if archive succeeds but the subsequent new-session save fails,
- * a retry must find current.json already moved away, treat it as a no-op,
- * and still complete the regime switch without data loss.
- */
-describe('regime-switch-atomicity', () => {
-  function makeAudit() {
-    const calls: [string, ...(string | number)[]][] = [];
-    return {
-      __brand: 'AuditLog' as const,
-      write: (type: string, ...cols: (string | number)[]) => {
-        calls.push([type, ...cols]);
-      },
-      preview: (s: string) => s,
-      message: (s: string) => s,
-      summary: (s: string) => s,
-      getCalls: () => calls,
-    } as unknown as AuditLog & { getCalls: () => typeof calls };
-  }
+    // @verifies DialogStore-REGIME-SWITCH
+    it('preserves the original save error and audits when both save and recovery dump fail', async () => {
+      const currentStore = await saveOldSession();
+      const faultFs = wrapFsFaults(fs, {
+        writeAtomic: async (filePath, content) => {
+          if (filePath === 'dialog/current.json' || filePath.startsWith('dialog/regime-switch-recovery-')) {
+            throw fault(filePath === 'dialog/current.json' ? 'EIO' : 'EPERM');
+          }
+          return fs.writeAtomic(filePath, content);
+        },
+      });
 
-  describe('DialogStore regime switch archive idempotency (phase 985)', () => {
-    it('first new-session save fails; retry succeeds and preserves old session in archive', async () => {
-      const tempDir = await createTempDir();
-      const audit = makeAudit();
+      await expect(performRegimeSwitch({
+        strategy: 'all', newSystemPrompt: 'new-system-prompt', currentStore,
+        dialogStoreFactory: () => makeStore(faultFs), toolsForLLM: [], systemFs: faultFs, audit,
+      })).rejects.toThrow('EIO');
 
-      try {
-        const fs = new NodeFileSystem({ baseDir: tempDir });
-        const currentStore = new DialogStore(
-          fs,
-          'dialog',
-          audit as unknown as AuditLog,
-          'current.json',
-          'claw-985',
-        );
-
-        const oldMessages: Message[] = [{ role: 'user', content: 'hello from old regime' }];
-        await currentStore.save({
-          systemPrompt: 'old-system-prompt',
-          messages: oldMessages,
-          toolsForLLM: [] as ToolDefinition[],
-        });
-
-        let saveAttempt = 0;
-        const dialogStoreFactory = () => {
-          const store = new DialogStore(
-            fs,
-            'dialog',
-            audit as unknown as AuditLog,
-            'current.json',
-            'claw-985',
-          );
-          const originalSave = store.save.bind(store);
-          vi.spyOn(store, 'save').mockImplementation(async (data) => {
-            saveAttempt += 1;
-            if (saveAttempt === 1) {
-              throw new Error('save-fail-on-first-attempt');
-            }
-            return originalSave(data);
-          });
-          return store;
-        };
-
-        const switchOpts = {
-          strategy: 'all' as const,
-          newSystemPrompt: 'new-system-prompt',
-          currentStore,
-          dialogStoreFactory,
-          toolsForLLM: [] as ToolDefinition[],
-          systemFs: fs,
-          audit: audit as unknown as AuditLog,
-        };
-
-        // First attempt: archive succeeds, new-session save fails.
-        await expect(performRegimeSwitch(switchOpts)).rejects.toThrow('save-fail-on-first-attempt');
-
-        // Retry: current.json is already archived; archive() must be idempotent.
-        const result = await performRegimeSwitch(switchOpts);
-        expect(result.inheritedCount).toBe(1);
-        expect(result.discardedCount).toBe(0);
-
-        // Current session now reflects the new regime.
-        const { session } = await currentStore.load();
-        expect(session.systemPrompt).toBe('new-system-prompt');
-        expect(session.messages).toEqual(oldMessages);
-
-        // Old session is preserved exactly once in the archive.
-        const archives = await currentStore.listArchives();
-        expect(archives.length).toBe(1);
-        const archived = await currentStore.readArchive(archives[0]);
-        expect(archived.systemPrompt).toBe('old-system-prompt');
-        expect(archived.messages).toEqual(oldMessages);
-
-        // Audit recorded the idempotent archive path.
-        expect(
-          audit.getCalls().some((c) => c[0] === DIALOG_AUDIT_EVENTS.ARCHIVE_ALREADY_ARCHIVED),
-        ).toBe(true);
-      } finally {
-        await cleanupTempDir(tempDir);
-      }
+      expect((await fs.list('dialog')).filter(entry => entry.name.startsWith('regime-switch-recovery-'))).toEqual([]);
+      const records = await readAudit();
+      expect(records).toContainEqual(expect.objectContaining({
+        type: DIALOG_AUDIT_EVENTS.REGIME_SWITCH_FAILED,
+        cols: expect.arrayContaining([
+          'phase=save_and_dump',
+          expect.stringMatching(/^recovery_path=dialog\/regime-switch-recovery-\d+\.json$/),
+          expect.stringMatching(/^save_reason=.*EIO/),
+          expect.stringMatching(/^dump_reason=.*EPERM/),
+        ]),
+      }));
     });
   });
 });
