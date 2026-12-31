@@ -288,6 +288,19 @@ module.exports = {
       to: { path: '^(chokidar(/|$)|node_modules/.*[/]chokidar(/|$))' },
     },
     {
+      name: 'file-watcher-only-neutral-dependencies',
+      comment: [
+        'FW-DEPS: FileWatcher only wraps its backend and NodeUtils diagnostics.',
+        'FileSystem, AuditLog, upper modules, and type-only dependency edges are forbidden.',
+      ].join(' '),
+      severity: 'error',
+      from: { path: '^src/foundation/file-watcher/' },
+      to: {
+        path: '^src/',
+        pathNot: ['^src/foundation/file-watcher/', '^src/foundation/node-utils/index[.]ts$'],
+      },
+    },
+    {
       name: 'util-only-from-foundation-node-utils',
       comment: 'M#3 资源唯一归属：node:util 直 import 仅 foundation/node-utils/ owner module。其他 src 必经 L1 NodeUtils formatErr 等原语 (phase 2404 step B)。',
       severity: 'error',

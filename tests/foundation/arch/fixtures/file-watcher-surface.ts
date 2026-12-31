@@ -13,3 +13,9 @@ export type NoInterval = Assert<'fallbackPollMs' extends PublicKeys ? false : tr
 type Expected = 'watch' | 'callback' | 'ready';
 export type NoExtra = Assert<[WatcherErrorContext] extends [Expected] ? true : false>;
 export type NoMissing = Assert<[Expected] extends [WatcherErrorContext] ? true : false>;
+
+type Keys = 'recursive' | 'ignored' | 'onReady' | 'onError' | 'stability' | 'persistent';
+// @verifies FW-DEPS
+export type NoStrategy = Assert<[PublicKeys] extends [Keys] ? true : false>;
+export type CompleteFactory = Assert<Keys extends keyof Options<WatcherFactory> ? true : false>;
+export type CompleteFunction = Assert<Keys extends keyof Options<typeof createWatcher> ? true : false>;
