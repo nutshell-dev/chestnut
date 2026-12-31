@@ -27,6 +27,12 @@ describe('FileWatcher public contract surface', () => {
     }
   });
 
+  it('exports the callback error value through the owner barrel', () => {
+    expect(barrel).toMatch(
+      /export\s*\{[^}]*\bWatcherCallbackError\b[^}]*\}\s*from\s*['"]\.\/watcher\.js['"]/s,
+    );
+  });
+
   it('has no deep FileWatcher imports in tests', () => {
     const offenders: string[] = [];
     for (const file of walk(join(repoRoot, 'tests'))) {

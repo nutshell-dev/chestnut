@@ -13,4 +13,5 @@ export type {
 } from './types.js';
 export {
   createWatcher,
+  WatcherCallbackError,
 } from './watcher.js';

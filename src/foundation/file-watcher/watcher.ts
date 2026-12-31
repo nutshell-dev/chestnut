@@ -27,6 +27,26 @@ const CHOKIDAR_STABILITY_THRESHOLD_MS = 100;
  */
 const CHOKIDAR_POLL_INTERVAL_MS = 50;
 
+type CallbackEvent = Readonly<{
+  type: WatchEvent['type'];
+  path: string;
+  stability: 'immediate' | 'stable';
+}>;
+
+export class WatcherCallbackError extends Error {
+  readonly event: CallbackEvent;
+
+  constructor(event: CallbackEvent, cause: unknown) {
+    super(`FileWatcher callback ${JSON.stringify(event)} failed: ${formatErr(cause)}`, { cause });
+    this.name = 'WatcherCallbackError';
+    this.event = Object.freeze({ ...event });
+  }
+}
+
+function diagnostic(error: Error): string {
+  return error instanceof WatcherCallbackError ? error.message : formatErr(error);
+}
+
 function reportWatcherError(
   error: Error,
   context: WatcherErrorContext,
@@ -34,7 +54,7 @@ function reportWatcherError(
 ): void {
   if (!sink) {
     console.error( // console: L1 has no audit dependency; absent sinks retain an observable diagnostic
-      `[file-watcher] ${context} failure: ${formatErr(error)}`,
+      `[file-watcher] ${context} failure: ${diagnostic(error)}`,
     );
     return;
   }
@@ -44,7 +64,7 @@ function reportWatcherError(
     try {
       process.stderr.write(
         `[file-watcher] error sink failed: context=${context}` +
-          ` sink=${formatErr(sinkError)} primary=${formatErr(error)}\n`,
+          ` sink=${formatErr(sinkError)} primary=${diagnostic(error)}\n`,
       );
     } catch (stderrError) {
       queueMicrotask(() => {
@@ -176,12 +196,13 @@ export function createWatcher(
       };
     }
 
+    const reportFailure = (cause: unknown): void => {
+      reportError(new WatcherCallbackError({ type, path: filePath, stability }, cause), 'callback');
+    };
     try {
-      void Promise.resolve(callback(watchEvent)).catch((err: unknown) => {
-        reportError(err, 'callback');
-      });
-    } catch (err) {
-      reportError(err, 'callback');
+      void Promise.resolve(callback(watchEvent)).catch(reportFailure);
+    } catch (cause) {
+      reportFailure(cause);
     }
   });
 

@@ -4,6 +4,7 @@ import { performance } from 'node:perf_hooks';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   createWatcher,
+  WatcherCallbackError,
   type WatchEvent,
   type Watcher,
 } from '../../../src/foundation/file-watcher/index.js';
@@ -354,5 +355,51 @@ describe('FileWatcher real OS integration (FW-OS)', () => {
     );
     await fs.rename(temporary, taskFile);
     expect((await added).path).toBe(taskFile);
+  });
+
+  // @verifies FW-CONTEXT FW-ERROR FW-OS
+  it('reports a real child path on callback failure and delivers a later change', async () => {
+    const dir = await fs.realpath(await createTrackedTempDir('fw-callback-context-'));
+    dirs.push(dir);
+    const firstFile = path.join(dir, 'first.txt');
+    const secondFile = path.join(dir, 'second.txt');
+    const cause = new Error('real child callback failure');
+    const failures: Array<{ error: Error; context: string }> = [];
+    const listeners = new Set<(evt: WatchEvent) => void>();
+    let failed = false;
+    await createReadyWatcher(watchers, dir, evt => {
+      if (!failed && evt.type === 'add' && path.resolve(evt.path) === path.resolve(firstFile)) {
+        failed = true;
+        throw cause;
+      }
+      for (const fn of listeners) fn(evt);
+    }, {
+      stability: 'immediate',
+      persistent: false,
+      onError: (error, context) => { failures.push({ error, context }); },
+    });
+
+    await fs.writeFile(firstFile, 'first\n', 'utf8');
+    await expect.poll(() => failures.length).toBe(1);
+    const failure = failures[0];
+    expect(failure?.context).toBe('callback');
+    expect(failure?.error).toBeInstanceOf(WatcherCallbackError);
+    expect(failure?.error.cause).toBe(cause);
+    expect((failure?.error as WatcherCallbackError).event).toEqual({
+      type: 'add',
+      path: firstFile,
+      stability: 'immediate',
+    });
+
+    const second = waitForEvent(
+      evt => evt.type === 'add' && path.resolve(evt.path) === path.resolve(secondFile),
+      fn => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+    );
+    await fs.writeFile(secondFile, 'second\n', 'utf8');
+    expect((await second).path).toBe(secondFile);
+    expect(failures).toHaveLength(1);
   });
 });

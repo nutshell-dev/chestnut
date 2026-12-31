@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 import { watch as chokidarWatch } from 'chokidar';
-import { createWatcher } from '../../src/foundation/file-watcher/index.js';
+import { createWatcher, WatcherCallbackError } from '../../src/foundation/file-watcher/index.js';
 import { waitFor } from '../helpers/wait-for.js';
 
 class FakeChokidarWatcher extends EventEmitter {
@@ -126,11 +126,12 @@ describe('FileWatcher', () => {
     const errors = makeEventBuffer<{ err: Error; context: string }>();
     const callbackTicks = makeEventBuffer<number>();
     let callCount = 0;
+    const callbackCause = new Error('callback boom');
     const watcher = await waitForReady((onReady) =>
       createWatcher('/fake/path/watch.txt', () => {
         callCount++;
         callbackTicks.push(callCount);
-        if (callCount === 1) throw new Error('callback boom');
+        if (callCount === 1) throw callbackCause;
       }, {
         stability: 'immediate',
         onReady,
@@ -145,7 +146,17 @@ describe('FileWatcher', () => {
 
     expect(errors.arr).toHaveLength(1);
     expect(errors.arr[0]?.context).toBe('callback');
-    expect(errors.arr[0]?.err.message).toBe('callback boom');
+    const failure = errors.arr[0]?.err;
+    expect(failure).toBeInstanceOf(WatcherCallbackError);
+    expect(failure?.cause).toBe(callbackCause);
+    expect((failure as WatcherCallbackError).event).toEqual({
+      type: 'add',
+      path: '/fake/path/watch.txt',
+      stability: 'immediate',
+    });
+    expect(failure?.message).toContain('FileWatcher callback');
+    expect(failure?.message).toContain('/fake/path/watch.txt');
+    expect(failure?.message).toContain('callback boom');
     expect(watcher.isActive()).toBe(true);
     await watcher.close();
   });
@@ -160,7 +171,10 @@ describe('FileWatcher', () => {
     fakeWatcherInstance.emit('all', 'change', '/fake/watch.txt', { size: 1, mtime: new Date() });
     await waitFor(() => consoleError.mock.calls.length === 1);
 
-    expect(String(consoleError.mock.calls[0]?.[0])).toContain('[file-watcher] callback failure: primary');
+    const output = String(consoleError.mock.calls[0]?.[0]);
+    expect(output).toContain('[file-watcher] callback failure: FileWatcher callback');
+    expect(output).toContain('"path":"/fake/watch.txt"');
+    expect(output).toContain('primary');
     expect(watcher.isActive()).toBe(true);
     await watcher.close();
     expect(watcher.isActive()).toBe(false);
@@ -191,8 +205,12 @@ describe('FileWatcher', () => {
     fakeWatcherInstance.emit('all', 'change', '/fake/path/success.txt');
     await delivered.awaitN(1);
 
-    expect(errors.arr.map(entry => entry.err.message).sort()).toEqual(
+    expect(errors.arr.every(entry => entry.err instanceof WatcherCallbackError)).toBe(true);
+    expect(errors.arr.map(entry => (entry.err.cause as Error).message).sort()).toEqual(
       Array.from({ length: 6 }, (_, index) => `failure-${index + 1}`).sort(),
+    );
+    expect(errors.arr.map(entry => (entry.err as WatcherCallbackError).event.path).sort()).toEqual(
+      Array.from({ length: 6 }, (_, index) => `/fake/path/${index + 1}.txt`).sort(),
     );
     expect(errors.arr.every(entry => entry.context === 'callback')).toBe(true);
     expect(delivered.arr).toEqual(['/fake/path/success.txt']);
@@ -359,6 +377,120 @@ describe('FileWatcher', () => {
     expect(fakeWatcherInstance.close).toHaveBeenCalledTimes(1);
   });
 
+  // @verifies FW-CONTEXT
+  it.each([
+    { stability: undefined, effective: 'stable' },
+    { stability: 'stable', effective: 'stable' },
+    { stability: 'immediate', effective: 'immediate' },
+  ] as const)('captures immutable event facts for $effective callbacks sharing one frozen cause', async ({ stability, effective }) => {
+    const shared = Object.freeze(new Error('shared callback cause'));
+    const errors = makeEventBuffer<{ err: Error; context: string }>();
+    const watcher = createWatcher('/fake/root', ev => {
+      ev.type = 'unlink';
+      ev.path = '/tampered/by-callback.txt';
+      throw shared;
+    }, {
+      ...(stability ? { stability } : {}),
+      onError: (err, context) => errors.push({ err, context }),
+    });
+
+    fakeWatcherInstance.emit('all', 'add', '/fake/root/a.txt');
+    fakeWatcherInstance.emit('all', 'change', '/fake/root/b.txt');
+    await errors.awaitN(2);
+
+    expect(errors.arr).toHaveLength(2);
+    const expected = [
+      { type: 'add', path: '/fake/root/a.txt', stability: effective },
+      { type: 'change', path: '/fake/root/b.txt', stability: effective },
+    ];
+    errors.arr.forEach((entry, index) => {
+      expect(entry.context).toBe('callback');
+      expect(entry.err).toBeInstanceOf(WatcherCallbackError);
+      expect(entry.err.cause).toBe(shared);
+      const callbackError = entry.err as WatcherCallbackError;
+      expect(callbackError.event).toEqual(expected[index]);
+      expect(Object.isFrozen(callbackError.event)).toBe(true);
+      expect(callbackError.message).toContain(JSON.stringify(expected[index]));
+      expect(callbackError.message).toContain('shared callback cause');
+      expect(callbackError.message).not.toContain('/tampered/by-callback.txt');
+    });
+    await watcher.close();
+  });
+
+  // @verifies FW-CONTEXT FW-CLOSE
+  it('keeps reverse async failures attached to their own events, including rejection after close', async () => {
+    const first = deferred();
+    const second = deferred();
+    const firstCause = new Error('first cause');
+    const secondCause = 'non-Error second cause';
+    const errors = makeEventBuffer<{ err: Error; context: string }>();
+    const watcher = createWatcher('/fake/root', ev => {
+      return ev.path.endsWith('first.txt') ? first.promise : second.promise;
+    }, {
+      stability: 'immediate',
+      onError: (err, context) => errors.push({ err, context }),
+    });
+
+    fakeWatcherInstance.emit('all', 'change', '/fake/root/first.txt');
+    fakeWatcherInstance.emit('all', 'add', '/fake/root/second.txt');
+    await watcher.close();
+    second.reject(secondCause);
+    await errors.awaitN(1);
+    first.reject(firstCause);
+    await errors.awaitN(2);
+
+    const secondFailure = errors.arr[0]?.err as WatcherCallbackError;
+    const firstFailure = errors.arr[1]?.err as WatcherCallbackError;
+    expect(secondFailure).toBeInstanceOf(WatcherCallbackError);
+    expect(secondFailure.event).toEqual({
+      type: 'add', path: '/fake/root/second.txt', stability: 'immediate',
+    });
+    expect(secondFailure.cause).toBe(secondCause);
+    expect(secondFailure.message).toContain('non-Error second cause');
+    expect(firstFailure).toBeInstanceOf(WatcherCallbackError);
+    expect(firstFailure.event).toEqual({
+      type: 'change', path: '/fake/root/first.txt', stability: 'immediate',
+    });
+    expect(firstFailure.cause).toBe(firstCause);
+  });
+
+  // @verifies FW-ERROR FW-CONTEXT
+  it('retains the wrapper, sink failure and stderr failure when every callback error report fails', async () => {
+    const callbackCause = new Error('callback primary');
+    const sinkCause = new Error('callback sink');
+    const stderrCause = new Error('stderr unavailable');
+    const reported: Error[] = [];
+    let queuedFailure: (() => void) | undefined;
+    vi.spyOn(globalThis, 'queueMicrotask').mockImplementation(callback => {
+      queuedFailure = callback;
+    });
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => { throw stderrCause; });
+    const watcher = createWatcher('/fake/root', () => { throw callbackCause; }, {
+      stability: 'immediate',
+      onError: error => {
+        reported.push(error);
+        throw sinkCause;
+      },
+    });
+
+    fakeWatcherInstance.emit('all', 'change', '/fake/root/child.txt');
+
+    expect(reported).toHaveLength(1);
+    expect(reported[0]).toBeInstanceOf(WatcherCallbackError);
+    expect(reported[0]?.cause).toBe(callbackCause);
+    expect(queuedFailure).toBeDefined();
+    let aggregate: unknown;
+    try {
+      queuedFailure?.();
+    } catch (error) {
+      aggregate = error;
+    }
+    expect(aggregate).toBeInstanceOf(AggregateError);
+    expect((aggregate as AggregateError).errors).toEqual([reported[0], sinkCause, stderrCause]);
+    expect((aggregate as AggregateError).cause).toBe(reported[0]);
+    await watcher.close();
+  });
+
   // @verifies FW-CLOSE
   it('close blocks new all/ready delivery immediately but retains an in-flight callback rejection', async () => {
     const callbackStarted = deferred();
@@ -390,6 +522,14 @@ describe('FileWatcher', () => {
     const rejection = new Error('late callback rejection');
     callbackFailure.reject(rejection);
     await errors.awaitN(1);
-    expect(errors.arr).toEqual([{ err: rejection, context: 'callback' }]);
+    expect(errors.arr).toHaveLength(1);
+    expect(errors.arr[0]?.context).toBe('callback');
+    expect(errors.arr[0]?.err).toBeInstanceOf(WatcherCallbackError);
+    expect(errors.arr[0]?.err.cause).toBe(rejection);
+    expect((errors.arr[0]?.err as WatcherCallbackError).event).toEqual({
+      type: 'change',
+      path: '/fake/before-close.txt',
+      stability: 'immediate',
+    });
   });
 });
