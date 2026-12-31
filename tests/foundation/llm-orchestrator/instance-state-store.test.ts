@@ -17,6 +17,10 @@ import {
 } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import type { LLMEvent } from '../../../src/foundation/llm-orchestrator/types.js';
 import { createInitialRecoveryState } from '../../../src/foundation/llm-orchestrator/recovery-state.js';
+import {
+  LLM_RECOVERY_QUOTA_INITIAL_DELAY_MS,
+  LLM_RECOVERY_RETRY_INITIAL_DELAY_MS,
+} from '../../../src/foundation/llm-orchestrator/defaults.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
 const dirs: string[] = [];
@@ -53,6 +57,7 @@ function wrapAtomic(fs: FileSystem, write: (original: () => AtomicWriteResult) =
 }
 
 describe('InstanceStateStore commits', () => {
+  // @verifies LLMOrchestrator-STATE
   it('owns revision, persists candidates atomically and reloads the same V5', async () => {
     const f = await fixture();
     const store = f.makeStore();
@@ -94,6 +99,7 @@ describe('InstanceStateStore commits', () => {
     expect(f.makeStore().load()).toEqual(store.state);
   });
 
+  // @verifies LLMOrchestrator-STATE
   it('isolates committed evidence and snapshots while equivalent recommits stay unchanged', async () => {
     const f = await fixture();
     const store = f.makeStore();
@@ -144,6 +150,7 @@ describe('InstanceStateStore commits', () => {
     expect(f.makeStore().load().configurationEvidence.views).toHaveLength(1);
   });
 
+  // @verifies LLMOrchestrator-PUBLISH
   it('does not publish memory when the atomic write fails', async () => {
     const f = await fixture();
     let fail = false;
@@ -166,6 +173,7 @@ describe('InstanceStateStore commits', () => {
     expect(JSON.parse(fsNative.readFileSync(f.statePath, 'utf8')).providers).toEqual([]);
   });
 
+  // @verifies LLMOrchestrator-PUBLISH
   it.each(['committed_durability_unknown', 'committed_platform_limited'] as const)(
     'publishes rename-committed degraded writes before emitting durability evidence: %s',
     async durability => {
@@ -213,6 +221,58 @@ describe('InstanceStateStore commits', () => {
 });
 
 describe('InstanceStateStore legacy intake', () => {
+  // @verifies LLMOrchestrator-OLD-FILES
+  it('migrates a legacy retry file once through the live store and preserves its exact bytes', async () => {
+    const f = await fixture();
+    const legacyPath = path.join(f.dir, 'status', 'llm-retry-state.json');
+    const legacyRaw = JSON.stringify({
+      schema_version: 2,
+      llmRetryCount: 0,
+      llmRetryDelayMs: LLM_RECOVERY_RETRY_INITIAL_DELAY_MS,
+      llmQuotaDelayMs: LLM_RECOVERY_QUOTA_INITIAL_DELAY_MS,
+      llmRetryPending: false,
+      waiting: null,
+    });
+    fsNative.mkdirSync(path.dirname(legacyPath), { recursive: true });
+    fsNative.writeFileSync(legacyPath, legacyRaw);
+
+    const migrated = f.makeStore().load();
+    expect(migrated.schema_version).toBe(5);
+    expect(migrated.recovery.importedSources).toContain('status/llm-retry-state.json#schema_version=2');
+    expect(fsNative.existsSync(f.statePath)).toBe(true);
+    expect(fsNative.readFileSync(legacyPath, 'utf8')).toBe(legacyRaw);
+    const evidence = JSON.parse(fsNative.readFileSync(path.join(f.dir, migrated.migration!.evidencePath), 'utf8'));
+    expect(evidence.sources).toEqual([expect.objectContaining({
+      path: 'status/llm-retry-state.json', content: JSON.parse(legacyRaw),
+    })]);
+
+    const currentRaw = fsNative.readFileSync(f.statePath, 'utf8');
+    expect(f.makeStore().load()).toEqual(migrated);
+    expect(fsNative.readFileSync(f.statePath, 'utf8')).toBe(currentRaw);
+    expect(fsNative.readFileSync(legacyPath, 'utf8')).toBe(legacyRaw);
+  });
+
+  // @verifies LLMOrchestrator-OLD-FILES
+  it('rejects an unrepresentable legacy pending wait and preserves the original retry file', async () => {
+    const f = await fixture();
+    const legacyPath = path.join(f.dir, 'status', 'llm-retry-state.json');
+    const legacyRaw = JSON.stringify({
+      schema_version: 2,
+      llmRetryCount: 1,
+      llmRetryDelayMs: LLM_RECOVERY_RETRY_INITIAL_DELAY_MS,
+      llmQuotaDelayMs: LLM_RECOVERY_QUOTA_INITIAL_DELAY_MS,
+      llmRetryPending: true,
+      waiting: null,
+    });
+    fsNative.mkdirSync(path.dirname(legacyPath), { recursive: true });
+    fsNative.writeFileSync(legacyPath, legacyRaw);
+
+    expect(() => f.makeStore().load()).toThrow(/Legacy LLM recovery state is unusable/);
+    expect(fsNative.readFileSync(legacyPath, 'utf8')).toBe(legacyRaw);
+    expect(fsNative.existsSync(f.statePath)).toBe(false);
+  });
+
+  // @verifies LLMOrchestrator-MIGRATE
   it('migrates V4 raw evidence and records every old invocation as legacy_unknown', async () => {
     const f = await fixture();
     const { configurationEvidence: _evidence, ...current } = createEmptyLLMInstanceState('instance-v4');
@@ -256,6 +316,7 @@ describe('InstanceStateStore legacy intake', () => {
     expect(evidence.sources[0].digest).toMatch(/^[0-9a-f]{64}$/);
   });
 
+  // @verifies LLMOrchestrator-MIGRATE
   it('migrates V1 once into authoritative V5 without guessing execution identity', async () => {
     const f = await fixture();
     const legacy: LLMInstanceStateV1 = {
@@ -279,6 +340,8 @@ describe('InstanceStateStore legacy intake', () => {
     expect(JSON.parse(fsNative.readFileSync(f.statePath, 'utf8'))).toEqual(migrated);
   });
 
+  // @verifies LLMOrchestrator-MIGRATE
+  // @verifies LLMOrchestrator-OLD-FILES
   it('preserves legacy facts, provenance, zero/absence and does not migrate V4 twice', async () => {
     const f = await fixture();
     const legacy = createInitialRecoveryState('foreground', {
@@ -321,6 +384,7 @@ describe('InstanceStateStore legacy intake', () => {
     expect(fsNative.readFileSync(legacyPath, 'utf8')).toBe(raw);
   });
 
+  // @verifies LLMOrchestrator-MIGRATE
   it('retains the original V1 record after migration write failure and retries the same import', async () => {
     const f = await fixture();
     const legacy: LLMInstanceStateV1 = {
@@ -354,6 +418,7 @@ describe('InstanceStateStore legacy intake', () => {
     expect(f.makeStore({ fs }).load()).toEqual(migrated);
   });
 
+  // @verifies LLMOrchestrator-MIGRATE
   it('inherits a one-to-one V3 record only with matching execution evidence', async () => {
     const f = await fixture();
     const legacy: LLMInstanceStateV3 = {
@@ -396,6 +461,27 @@ describe('InstanceStateStore legacy intake', () => {
     expect(f.makeStore({ connectionProviderIds: ['old-connection'] }).load()).toEqual(migrated);
   });
 
+  // @verifies LLMOrchestrator-MIGRATE
+  it('rejects a one-to-one V3 record whose execution identity does not match', async () => {
+    const f = await fixture();
+    const legacy: LLMInstanceStateV3 = {
+      schema_version: 3, instanceId: 'instance-old', revision: 2, updatedAt: new Date(1_000).toISOString(),
+      providers: [{
+        providerId: 'old-connection', operationalIdentity: 'op-old', status: 'waiting', retryAt: 50_000,
+      }],
+      recovery: createEmptyLLMInstanceRecoveryState(),
+    };
+    fsNative.mkdirSync(path.dirname(f.statePath), { recursive: true });
+    fsNative.writeFileSync(f.statePath, JSON.stringify(legacy));
+
+    const migrated = f.makeStore({ connectionProviderIds: ['old-connection'] }).load();
+    expect(migrated.providers).toEqual([]);
+    expect(migrated.migration?.transitions).toEqual([{
+      sourceProviderId: 'old-connection', classification: 'execution_identity_mismatch',
+    }]);
+  });
+
+  // @verifies LLMOrchestrator-MIGRATE
   it('does not copy an ambiguous old connection to multiple current entries', async () => {
     const f = await fixture();
     const legacy: LLMInstanceStateV3 = {
@@ -413,6 +499,7 @@ describe('InstanceStateStore legacy intake', () => {
     expect(migrated.migration?.transitions).toEqual([{ sourceProviderId: 'shared', classification: 'ambiguous' }]);
   });
 
+  // @verifies LLMOrchestrator-MIGRATE
   it('writes evidence before replacing legacy state and leaves the old disk unchanged on evidence failure', async () => {
     const f = await fixture();
     const legacy: LLMInstanceStateV3 = {
@@ -429,6 +516,7 @@ describe('InstanceStateStore legacy intake', () => {
     expect(fsNative.readdirSync(path.dirname(f.statePath))).toEqual([LLM_INSTANCE_STATE_FILE]);
   });
 
+  // @verifies LLMOrchestrator-MIGRATE
   it('reuses identical evidence but refuses to overwrite conflicting content', async () => {
     const f = await fixture();
     const legacy: LLMInstanceStateV3 = {
@@ -488,6 +576,7 @@ describe('InstanceStateStore legacy intake', () => {
     expect(f.emitted).toHaveLength(emittedBefore);
   });
 
+  // @verifies LLMOrchestrator-OLD-FILES
   it('does not read legacy recovery when V5 exists', async () => {
     const f = await fixture();
     const initial = f.makeStore().load();

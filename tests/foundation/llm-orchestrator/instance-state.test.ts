@@ -211,6 +211,7 @@ function validV2State(): LLMInstanceStateV2 {
 }
 
 describe('LLM instance state V5', () => {
+  // @verifies LLMOrchestrator-STATE
   it('treats a missing file as empty and round-trips valid state', async () => {
     const { dir, fs } = await fixture();
     expect(loadLLMInstanceState(fs)).toEqual({ kind: 'missing' });
@@ -222,6 +223,7 @@ describe('LLM instance state V5', () => {
     expect(fsNative.existsSync(path.join(dir, 'status', LLM_INSTANCE_STATE_FILE))).toBe(true);
   });
 
+  // @verifies LLMOrchestrator-STATE
   it('uses an explicitly injected state directory', async () => {
     const { dir, fs } = await fixture();
     saveLLMInstanceState(fs, validState(), 'custom-status');
@@ -248,6 +250,7 @@ describe('LLM instance state V5', () => {
     }
   });
 
+  // @verifies LLMOrchestrator-STATE
   it('rejects corrupt or unknown-schema input without rewriting it', async () => {
     const { dir, fs } = await fixture();
     const file = path.join(dir, 'status', LLM_INSTANCE_STATE_FILE);
@@ -262,6 +265,7 @@ describe('LLM instance state V5', () => {
     }
   });
 
+  // @verifies LLMOrchestrator-STATE
   it('strictly rejects invalid V5 numbers, identities and cross-field constraints', async () => {
     const { dir, fs } = await fixture();
     const file = path.join(dir, 'status', LLM_INSTANCE_STATE_FILE);
@@ -300,6 +304,7 @@ describe('LLM instance state V5', () => {
     }
   });
 
+  // @verifies LLMOrchestrator-STATE
   it('rejects broken V5 evidence and cross references without rewriting the source', async () => {
     const { dir, fs } = await fixture();
     const file = path.join(dir, 'status', LLM_INSTANCE_STATE_FILE);
@@ -335,6 +340,7 @@ describe('LLM instance state V5', () => {
     expect(() => saveLLMInstanceState(fs, { ...validState(), configurationEvidence: badTerminal })).toThrow(/invalid LLM instance state V5/);
   });
 
+  // @verifies LLMOrchestrator-MIGRATE
   it('keeps V4 on the evidence migration intake with exact raw bytes', async () => {
     const { dir, fs } = await fixture();
     const { configurationEvidence: _evidence, ...current } = validState();
@@ -347,6 +353,7 @@ describe('LLM instance state V5', () => {
     expect(fsNative.readFileSync(file, 'utf8')).toBe(raw);
   });
 
+  // @verifies LLMOrchestrator-MIGRATE
   it('keeps V3 on the legacy intake instead of treating it as converted', async () => {
     const { dir, fs } = await fixture();
     const legacy: LLMInstanceStateV3 = {
@@ -360,6 +367,7 @@ describe('LLM instance state V5', () => {
     expect(loadLLMInstanceState(fs)).toEqual({ kind: 'legacy', state: legacy });
   });
 
+  // @verifies LLMOrchestrator-MIGRATE
   it('loads V2 as legacy and merges breaker, shared failure and recovery facts once per provider', async () => {
     const { dir, fs } = await fixture();
     const legacy = validV2State();
@@ -415,6 +423,7 @@ describe('LLM instance state V5', () => {
     expect(fsNative.readFileSync(file, 'utf8')).toBe(raw);
   });
 
+  // @verifies LLMOrchestrator-MIGRATE
   it('does not renew legacy cache and only maps complete existing timestamps', () => {
     const withoutTimes = validV2State();
     withoutTimes.lastSuccess = { providerId: 'provider-a' };
@@ -431,6 +440,7 @@ describe('LLM instance state V5', () => {
     });
   });
 
+  // @verifies LLMOrchestrator-MIGRATE
   it('keeps V1 health migration behavior without inventing cache or current providers', () => {
     const health: LLMInstanceStateV1 = {
       schema_version: 1,
@@ -448,6 +458,7 @@ describe('LLM instance state V5', () => {
     expect(upgraded.providers.some(provider => provider.providerId === 'provider-new')).toBe(false);
   });
 
+  // @verifies LLMOrchestrator-MIGRATE
   it('fails closed on duplicate or lossy migration inputs', () => {
     const duplicate = validV2State();
     duplicate.recovery.providers.push(duplicate.recovery.providers[0]);

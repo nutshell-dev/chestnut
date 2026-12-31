@@ -66,6 +66,7 @@ function writeLegacyState(fs: NodeFileSystem, state: LLMRecoveryStateV1, stateDi
 }
 
 describe('recovery state schema', () => {
+  // @verifies LLMOrchestrator-OLD-FILES
   it('initial state validates and round-trips through disk', async () => {
     const { dir, fs } = await makeTrackedDir();
     const state = createInitialRecoveryState(SCOPE, budget(), T0);
@@ -83,6 +84,7 @@ describe('recovery state schema', () => {
     }
   });
 
+  // @verifies LLMOrchestrator-OLD-FILES
   it('custom stateDir writes and reads only in the injected directory', async () => {
     const { dir, fs } = await makeTrackedDir();
     const state = createInitialRecoveryState(SCOPE, budget(), T0);
@@ -102,6 +104,7 @@ describe('recovery state schema', () => {
     expect(loadRecoveryState(fs, SCOPE).kind).toBe('missing');
   });
 
+  // @verifies LLMOrchestrator-OLD-FILES
   it('imports the known schema_version=2 legacy file and preserves its raw text', async () => {
     const { dir, fs } = await makeTrackedDir();
     const legacyPath = path.join(dir, 'status', 'llm-retry-state.json');
@@ -130,6 +133,7 @@ describe('recovery state schema', () => {
     expect(fsNative.existsSync(path.join(dir, 'status', LLM_RECOVERY_STATE_FILE))).toBe(false);
   });
 
+  // @verifies LLMOrchestrator-OLD-FILES
   it('prefers an existing new recovery file over the legacy file', async () => {
     const { dir, fs } = await makeTrackedDir();
     const state = createInitialRecoveryState(SCOPE, budget(), T0);
@@ -142,6 +146,7 @@ describe('recovery state schema', () => {
     expect(loaded).toEqual({ kind: 'ok', state });
   });
 
+  // @verifies LLMOrchestrator-OLD-FILES
   it.each([
     ['pending=true', { llmRetryPending: true }],
     ['waiting is non-null', { waiting: { resumeAt: '2026-09-10T00:01:00.000Z' } }],
@@ -192,6 +197,7 @@ describe('recovery state schema', () => {
     if (loaded.kind === 'unusable') expect(loaded.reason).toBe('schema_invalid');
   });
 
+  // @verifies LLMOrchestrator-OLD-FILES
   it('scope mismatch is rejected (state belongs to another scope)', async () => {
     const { dir, fs } = await makeTrackedDir();
     const state = createInitialRecoveryState('other-scope', budget(), T0);
