@@ -449,16 +449,16 @@ describe('watch barrier cleanup outcome matrix', () => {
     expect(harness.closeCalls()).toBe(1);
   });
 
-  it('fallback_limit_reset context does not settle; subsequent watch error does', async () => {
+  it.each(['callback', 'ready'] as const)('%s context does not settle; subsequent watch error does', async context => {
     const harness = createWatchHarness();
     const targetPath = path.join(tempDir, 'missing.txt');
-    const recoverable = new Error('fallback limit reset');
+    const recoverable = new Error(`${context} failed`);
     const watchError = new Error('watch failed');
 
     const promise = waitForPathExists(targetPath, 5000, { watcherFactory: harness.factory });
     await harness.created;
 
-    harness.emitError(recoverable, 'fallback_limit_reset');
+    harness.emitError(recoverable, context);
 
     let settled = false;
     promise.then(

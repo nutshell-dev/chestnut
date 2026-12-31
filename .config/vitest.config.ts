@@ -474,7 +474,6 @@ const INTEGRATION_IO_FILES = [
   'tests/daemon/shutdown-composition.integration.test.ts',
   // phase 1011: real watcher files
   'tests/daemon/daemon-loop.test.ts',
-  'tests/foundation/file-watcher/fallback-escalation.test.ts',
   'tests/foundation/stream-reader.test.ts',
   'tests/foundation/stream-reader-robustness.test.ts',
   'tests/e2e/chat-viewport-subscribe.test.ts',

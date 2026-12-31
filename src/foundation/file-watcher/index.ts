@@ -2,7 +2,7 @@
  * @module L1.FileWatcher
  * FileWatcher module (L1)
  *
- * 文件系统变化通知。polling 补漏、多平台差异抹平。
+ * 文件系统变化通知。仅交付监听后端实际观察到的事件。
  */
 
 export type {

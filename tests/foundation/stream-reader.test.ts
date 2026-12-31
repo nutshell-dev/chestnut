@@ -360,7 +360,7 @@ describe('StreamReader', () => {
     expect(rows.filter(e => e[0] === STREAM_AUDIT_EVENTS.READER_CORRUPT)).toHaveLength(0);
   });
 
-  it.each(['watch', 'ready', 'fallback_probe'] as const)(
+  it.each(['watch', 'ready'] as const)(
     'watcher failure in context %s records watcher_failed and deactivates reader',
     async (context) => {
       // @verifies Stream-WATCH-ERROR
@@ -388,26 +388,6 @@ describe('StreamReader', () => {
       expect(rows.filter(e => e[0] === STREAM_AUDIT_EVENTS.READER_WATCHER_RESET)).toHaveLength(0);
     },
   );
-
-  it('fallback_limit_reset records watcher_reset without deactivating reader', async () => {
-    // @verifies Stream-WATCH-ERROR
-    fs.writeAtomicSync(STREAM_FILE, '');
-    const ctl = createControlledWatcher();
-    reader = createStreamReader(fs, STREAM_FILE, ec.onEvent, audit, {
-      createWatcher: ctl.factory,
-    });
-    reader.start();
-
-    ctl.emitError(new Error('probe reset'), 'fallback_limit_reset');
-
-    expect(reader.isActive()).toBe(true);
-    const rows = await readAudit();
-    expect(rows.filter(e => e[0] === STREAM_AUDIT_EVENTS.READER_WATCHER_RESET)).toEqual([
-      [STREAM_AUDIT_EVENTS.READER_WATCHER_RESET, 'path=stream.jsonl', 'reason=probe reset'],
-    ]);
-    expect(rows.filter(e => e[0] === STREAM_AUDIT_EVENTS.READER_WATCHER_FAILED)).toHaveLength(0);
-    expect(rows.filter(e => e[0] === STREAM_AUDIT_EVENTS.READER_CALLBACK_FAILED)).toHaveLength(0);
-  });
 
   it('watcher callback context error records watcher_callback_failed separately from business callback failure', async () => {
     // @verifies Stream-WATCH-ERROR

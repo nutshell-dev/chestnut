@@ -123,7 +123,7 @@ export function waitForInbox(
         void settleAndClose({ kind: 'observation_failed', error: formatErr(err), context: 'list' });
         return;
       }
-      if (!found) return;  // fallback poller false positive → ignore
+      if (!found) return;  // Directory-only or stale notifications still require a new concrete file.
       void settleAndClose({ kind: 'new_file' });
     };
 
@@ -192,7 +192,7 @@ export function waitForInbox(
             );
             // watch 致命错误（watcher 已被 disable，观察不再可信）→ 显式上交；
             // callback 类错误由本模块 callback（tryDone）内部转 observation_failed，
-            // ready/fallback_limit_reset 仅留证（观察本身仍有效）。
+            // ready 仅留证（观察本身仍有效）。
             if (context === 'watch') {
               void settleAndClose({ kind: 'observation_failed', error: err.message, context: 'watch' });
             }

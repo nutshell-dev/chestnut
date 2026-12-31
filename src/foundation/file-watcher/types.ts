@@ -27,12 +27,7 @@ export interface Watcher {
   getPath(): string;
 }
 
-export type WatcherErrorContext =
-  | 'watch'
-  | 'callback'
-  | 'ready'
-  | 'fallback_probe'
-  | 'fallback_limit_reset';
+export type WatcherErrorContext = 'watch' | 'callback' | 'ready';
 
 export type WatcherFactory = (
   absolutePath: string,
@@ -44,6 +39,5 @@ export type WatcherFactory = (
     onError?: (err: Error, context: WatcherErrorContext) => void;
     stability?: 'stable' | 'immediate';
     persistent?: boolean;
-    fallbackPollMs?: number;
   },
 ) => Watcher;

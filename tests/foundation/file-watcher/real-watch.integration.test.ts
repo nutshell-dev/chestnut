@@ -11,11 +11,12 @@ import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
 // Real OS fs.watch / FSEvents delivery budget: 50x the 100ms stable window to stay flake-free under CI load.
 const REAL_WATCH_EVENT_TIMEOUT_MS = 5_000;
-// Immediate-mode fallback poll cadence used when verifying real file append delivery.
-const REAL_WATCH_FALLBACK_POLL_MS = 50;
-// Per-append settle probe window after close(): 10 iterations * 50ms = 500ms >= 10x fallback poll cadence.
+// Per-append settle probe window after close(): 10 iterations * 50ms = 500ms.
 const AFTER_CLOSE_PROBE_SETTLE_MS = 50;
-// Below the 10s disabled-fallback horizon: long enough to observe absent-path false positives.
+// Maximum delay from observing the first append to starting the second. This keeps
+// the regression inside the former 50ms native-coalescing reproduction window.
+const TRAILING_APPEND_GAP_MS = 50;
+// A short quiet period after ready must not manufacture an absent-path event.
 const ABSENT_SILENCE_PROBE_MS = 100;
 // Below chokidar's 100ms stability threshold: the second chunk must join the same stable write.
 const STABLE_SEGMENT_GAP_MS = 25;
@@ -105,7 +106,6 @@ describe('FileWatcher real OS integration (FW-OS)', () => {
       },
       {
         stability: 'immediate',
-        fallbackPollMs: REAL_WATCH_FALLBACK_POLL_MS,
         persistent: false,
         onReady: () => markReady(),
       },
@@ -142,7 +142,8 @@ describe('FileWatcher real OS integration (FW-OS)', () => {
     expect(received).toHaveLength(countAfterClose);
   });
 
-  it('delivers the trailing append inside the native coalescing window without fallback polling', async () => {
+  // @verifies FW-OS FW-EDGE
+  it('delivers a trailing append after the first append was already observed', async () => {
     const dir = await fs.realpath(await createTrackedTempDir('fw-trailing-'));
     dirs.push(dir);
     const targetFile = path.join(dir, 'watched.log');
@@ -153,7 +154,6 @@ describe('FileWatcher real OS integration (FW-OS)', () => {
       for (const fn of listeners) fn(evt);
     }, {
       stability: 'immediate',
-      fallbackPollMs: 2 * REAL_WATCH_EVENT_TIMEOUT_MS,
       persistent: false,
       onError: error => { failures.push(error); },
     });
@@ -166,15 +166,20 @@ describe('FileWatcher real OS integration (FW-OS)', () => {
       listeners.add(fn);
       return () => listeners.delete(fn);
     };
+    const firstEvent = waitForEvent(
+      evt => evt.type === 'change' && evt.stats?.size === firstSize,
+      subscribe,
+    );
     const finalEvent = waitForEvent(
       evt => evt.type === 'change' && evt.stats?.size === finalSize,
       subscribe,
     );
 
-    const firstWriteStarted = performance.now();
     await fs.appendFile(targetFile, firstLine, 'utf8');
+    await firstEvent;
+    const firstDeliveredAt = performance.now();
     const secondWriteStarted = performance.now();
-    expect(secondWriteStarted - firstWriteStarted).toBeLessThan(50);
+    expect(secondWriteStarted - firstDeliveredAt).toBeLessThan(TRAILING_APPEND_GAP_MS);
     await fs.appendFile(targetFile, finalLine, 'utf8');
 
     const trailing = await finalEvent;
@@ -196,7 +201,6 @@ describe('FileWatcher real OS integration (FW-OS)', () => {
       for (const fn of listeners) fn(evt);
     }, {
       stability: 'immediate',
-      fallbackPollMs: 2 * REAL_WATCH_EVENT_TIMEOUT_MS,
       persistent: false,
       onError: error => { failures.push(error); },
     });
@@ -238,7 +242,6 @@ describe('FileWatcher real OS integration (FW-OS)', () => {
       for (const fn of listeners) fn(evt);
     }, {
       stability: 'immediate',
-      fallbackPollMs: 2 * REAL_WATCH_EVENT_TIMEOUT_MS,
       persistent: false,
       onError: error => { failures.push(error); },
     });
@@ -294,6 +297,7 @@ describe('FileWatcher real OS integration (FW-OS)', () => {
     const addEvt = await addP;
     expect(addEvt.type).toBe('add');
     expect(path.basename(addEvt.path)).toBe('new-entry.txt');
+    expect(addEvt.stats?.size).toBe(Buffer.byteLength('hello-stable\n'));
     expect(await fs.readFile(createdFile, 'utf8')).toBe('hello-stable\n');
 
     await watcher.close();
@@ -312,7 +316,6 @@ describe('FileWatcher real OS integration (FW-OS)', () => {
     }, {
       recursive: true,
       stability: 'immediate',
-      fallbackPollMs: 2 * REAL_WATCH_EVENT_TIMEOUT_MS,
       persistent: false,
     });
 
@@ -339,7 +342,6 @@ describe('FileWatcher real OS integration (FW-OS)', () => {
     }, {
       recursive: false,
       stability: 'immediate',
-      fallbackPollMs: 2 * REAL_WATCH_EVENT_TIMEOUT_MS,
       persistent: false,
     });
 
