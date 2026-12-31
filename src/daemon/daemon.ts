@@ -23,7 +23,7 @@ import {
   MOTION_CLAW_ID,
 } from '../core/claw-topology/index.js';
 
-import { startDaemonLoop, type DriverHandle } from './daemon-loop.js';
+import { startDaemonLoop } from './daemon-loop.js';
 import { createShutdownCoordinator, type ShutdownBudget } from './shutdown.js';
 import { createSystemAudit, type AuditLog, AUDIT_FILE } from '../foundation/audit/index.js';
 import { summarizeLastExit } from './last-exit-summary.js';
@@ -215,6 +215,7 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
     // invokes this factory with instances.auditWriter; a mocked/minimal assembly can
     // use the same fixed-audit factory below without replacing the instance.
     let interruptTargets: InterruptTargetStore | undefined;
+    let driver: ReturnType<typeof startDaemonLoop> | null = null;
     const createInterruptTargets = (runtimeAudit: AuditLog): InterruptTargetStore => {
       if (interruptTargets) return interruptTargets;
       const generation = processGenerationId ?? 'unknown';
@@ -235,6 +236,18 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
             ...cols,
           );
         } catch { /* audit failure cannot replace an already durable close/input decision */ }
+      };
+      const wakeInterruptDelivery = (traceId: string, stage: string): void => {
+        try {
+          driver?.wakeInterruptDelivery();
+        } catch (error) {
+          auditDecision(
+            DAEMON_AUDIT_EVENTS.INTERRUPT_UNKNOWN,
+            traceId,
+            stage,
+            `error=${formatErr(error)}`,
+          );
+        }
       };
       const raw = createInterruptTargetStore({
         fs: preAssembleFs,
@@ -268,11 +281,13 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
             'close',
             ...(decision === 'unknown' ? ['error=close decision unknown'] : []),
           );
+          if (decision === 'accepted') wakeInterruptDelivery(traceId, 'close_delivery_wake');
           return decision;
         },
         inputsDone: async traceId => {
           await raw.inputsDone(traceId);
           auditDecision(DAEMON_AUDIT_EVENTS.INTERRUPT_INPUT, traceId, 'inputs_done');
+          wakeInterruptDelivery(traceId, 'inputs_delivery_wake');
         },
       };
       return interruptTargets;
@@ -371,7 +386,6 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
     }
 
     const { runtime, snapshot, auditWriter, heartbeat, eventLoop } = instances;
-    let driver: DriverHandle | null = null;
     let shutdownExitClaimed = false;
 
     // Phase 1204 Step C（phase 1873 Step B：协议归 PM capability）：child 激活

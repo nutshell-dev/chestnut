@@ -21,6 +21,13 @@ export interface InterruptTargetWatcherDeps {
 /** Watch the protected namespace itself so open->stop/end directory renames are visible. */
 export function createInterruptTargetWatcher(deps: InterruptTargetWatcherDeps): Watcher {
   const watcherFactory = deps.createWatcher ?? createWatcher;
+  const wakeTargets = (): void => {
+    try {
+      deps.onTargets();
+    } catch (error) {
+      deps.onError(error instanceof Error ? error : new Error(String(error)));
+    }
+  };
   return watcherFactory(
     path.join(deps.agentDir, DAEMON_INTERRUPTS_DIR),
     (event) => {
@@ -28,16 +35,13 @@ export function createInterruptTargetWatcher(deps: InterruptTargetWatcherDeps): 
         event.type !== 'add' && event.type !== 'change' && event.type !== 'addDir'
         && event.type !== 'unlink' && event.type !== 'unlinkDir'
       ) return;
-      try {
-        deps.onTargets();
-      } catch (error) {
-        deps.onError(error instanceof Error ? error : new Error(String(error)));
-      }
+      wakeTargets();
     },
     {
       recursive: true,
       stability: 'immediate',
       persistent: false,
+      onReady: wakeTargets,
       onError: error => deps.onError(error),
     },
   );

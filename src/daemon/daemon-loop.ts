@@ -198,6 +198,11 @@ export interface DriverHandle {
   requestStop(): DriverStopHandle;
 }
 
+interface RunningDriver extends DriverHandle {
+  /** Wake the existing interrupt reconciliation after a durable target decision. */
+  wakeInterruptDelivery(): void;
+}
+
 export interface DaemonInterruptRuntime {
   readonly targets: InterruptTargetStore;
   readonly delivery: InterruptDelivery;
@@ -243,7 +248,7 @@ interface DaemonLoopOptions {
  * Run the daemon event loop.
  * Returns a promise and a stop function.
  */
-export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
+export function startDaemonLoop(options: DaemonLoopOptions): RunningDriver {
   const { fsFactory, eventLoop, agentDir, audit, motion, createWatcher, onFatalExhausted } = options;
   const heartbeat = motion?.heartbeat;
   const agentFs = fsFactory(agentDir);
@@ -383,6 +388,7 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
   // delivery worker. Untargeted legacy files never enter the cancellation path.
   const interrupts = options.interrupts;
   let targetWatcher: Watcher | null = null;
+  let targetWatcherGeneration = 0;
   let targetWatcherRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
   let targetWatcherBackoff = INTERRUPT_TARGET_WATCHER_BACKOFF_INITIAL_MS;
   let targetRecheckTimer: ReturnType<typeof setTimeout> | null = null;
@@ -416,11 +422,13 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
     );
   };
 
-  const signalTarget = (traceId: TraceId, stage: string, workRef?: string): void => {
-    if (!interrupts || signaledTargets.has(traceId)) return;
+  const signalTarget = (traceId: TraceId, stage: string, workRef?: string): boolean => {
+    if (!interrupts || signaledTargets.has(traceId)) return false;
+    let newlyAccepted = false;
     try {
-      if (!interrupts.targets.accepted(traceId)) return;
-      if (!acceptedAuditTargets.has(traceId)) {
+      if (!interrupts.targets.accepted(traceId)) return false;
+      newlyAccepted = !acceptedAuditTargets.has(traceId);
+      if (newlyAccepted) {
         acceptedAuditTargets.add(traceId);
         auditInterrupt(DAEMON_AUDIT_EVENTS.INTERRUPT_ACCEPTED, traceId, stage, workRef);
       }
@@ -438,13 +446,14 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
         `error=${formatErr(error)}`,
       );
     }
+    return newlyAccepted;
   };
 
-  const signalCurrentTarget = (stage: string): void => {
-    if (!interrupts) return;
+  const signalCurrentTarget = (stage: string): boolean => {
+    if (!interrupts) return false;
     try {
       const current = interrupts.currentTarget();
-      if (current) signalTarget(current, stage);
+      return current ? signalTarget(current, stage) : false;
     } catch (error) {
       auditInterrupt(
         DAEMON_AUDIT_EVENTS.INTERRUPT_UNKNOWN,
@@ -453,6 +462,7 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
         undefined,
         `error=${formatErr(error)}`,
       );
+      return false;
     }
   };
 
@@ -627,16 +637,49 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
 
   function installTargetWatcher(): void {
     if (!interrupts || stopping || targetWatcher) return;
+    const generation = ++targetWatcherGeneration;
+    let installed: Watcher | null = null;
+    let installing = true;
+    let pendingWake = false;
+    let pendingError: unknown;
+    let hasPendingError = false;
+    const isCurrent = (): boolean => !stopping
+      && targetWatcherGeneration === generation
+      && targetWatcher !== null
+      && targetWatcher === installed;
+    const onTargets = (): void => {
+      if (installing) {
+        pendingWake = true;
+        return;
+      }
+      if (isCurrent()) handleTargetWake();
+    };
+    const onError = (error: unknown): void => {
+      if (installing) {
+        if (!hasPendingError) {
+          pendingError = error;
+          hasPendingError = true;
+        }
+        return;
+      }
+      if (isCurrent()) disableTargetWatcher(error);
+    };
     try {
       agentFs.ensureDirSync('system/interrupts');
-      targetWatcher = createInterruptTargetWatcher({
+      installed = createInterruptTargetWatcher({
         agentDir,
         createWatcher,
-        onTargets: handleTargetWake,
-        onError: disableTargetWatcher,
+        onTargets,
+        onError,
       });
+      targetWatcher = installed;
+      installing = false;
       targetWatcherBackoff = INTERRUPT_TARGET_WATCHER_BACKOFF_INITIAL_MS;
+      if (hasPendingError) disableTargetWatcher(pendingError);
+      else if (pendingWake) handleTargetWake();
     } catch (error) {
+      installing = false;
+      if (targetWatcher === installed) targetWatcher = null;
       auditInterrupt(
         DAEMON_AUDIT_EVENTS.INTERRUPT_UNKNOWN,
         '',
@@ -698,7 +741,7 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
       if (stopping) return;
       // Only the current T is read on this bounded-interval fallback. No inbox
       // enumeration, archive history scan, or delivery work blocks this hot path.
-      signalCurrentTarget('recheck');
+      if (signalCurrentTarget('recheck')) wakeDelivery();
       targetRecheckTimer = setTimeout(recheck, INTERRUPT_TARGET_RECHECK_MS);
       targetRecheckTimer.unref();
     };
@@ -1009,5 +1052,5 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
     }
   })();
 
-  return { promise, stop, requestStop };
+  return { promise, stop, requestStop, wakeInterruptDelivery: wakeDelivery };
 }

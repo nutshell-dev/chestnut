@@ -4,13 +4,15 @@ import type { Watcher, WatcherFactory, WatchEvent } from '../../src/foundation/f
 
 function captureWatcher() {
   let callback: ((event: WatchEvent) => void) | undefined;
+  let onReady: (() => void) | undefined;
   let onError: ((error: Error) => void) | undefined;
   const factory = vi.fn((
     watchPath: string,
     onEvent: (event: WatchEvent) => void,
-    options?: { onError?: (error: Error) => void },
+    options?: { onReady?: () => void; onError?: (error: Error) => void },
   ) => {
     callback = onEvent;
+    onReady = options?.onReady;
     onError = options?.onError;
     return {
       close: vi.fn(() => Promise.resolve()),
@@ -21,6 +23,7 @@ function captureWatcher() {
   return {
     factory,
     emit: (event: WatchEvent) => callback?.(event),
+    ready: () => onReady?.(),
     fail: (error: Error) => onError?.(error),
   };
 }
@@ -47,6 +50,24 @@ describe('createInterruptTargetWatcher', () => {
     }
     expect(onTargets).toHaveBeenCalledTimes(5);
     expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('uses ready as the same reconciliation wake and preserves callback failures', () => {
+    const captured = captureWatcher();
+    const callbackError = new Error('ready reconcile boom');
+    const onTargets = vi.fn(() => { throw callbackError; });
+    const onError = vi.fn();
+    createInterruptTargetWatcher({
+      agentDir: '/test/agent',
+      onTargets,
+      onError,
+      createWatcher: captured.factory,
+    });
+
+    captured.ready();
+
+    expect(onTargets).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(callbackError);
   });
 
   it('routes watcher errors and callback exceptions to the owner', () => {

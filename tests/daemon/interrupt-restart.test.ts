@@ -27,6 +27,7 @@ interface Harness {
   readonly releaseRun: () => void;
   readonly signalInterrupt: ReturnType<typeof vi.fn>;
   readonly watcherEvents: Map<string, (event: WatchEvent) => void>;
+  readonly watcherReady: Map<string, () => void>;
   readonly audit: ReturnType<typeof makeAudit>;
 }
 
@@ -56,6 +57,7 @@ describe('Phase 2476 Step K daemon interrupt restart wiring', () => {
     readonly delivery?: InterruptDelivery;
     readonly currentTarget?: () => TraceId | undefined;
     readonly closeTargetWatcher?: () => Promise<void>;
+    readonly readyDuringInstall?: boolean;
   } = {}): Harness {
     const targetStore = options.targetStore ?? targets();
     const delivery = options.delivery ?? { reconcile: vi.fn(async () => []) };
@@ -68,6 +70,7 @@ describe('Phase 2476 Step K daemon interrupt restart wiring', () => {
       signalInterrupt,
     } as unknown as EventLoop;
     const watcherEvents = new Map<string, (event: WatchEvent) => void>();
+    const watcherReady = new Map<string, () => void>();
     const audit = makeAudit();
     const driver = startDaemonLoop({
       fsFactory,
@@ -76,9 +79,11 @@ describe('Phase 2476 Step K daemon interrupt restart wiring', () => {
       clawId: 'claw-a',
       label: '[interrupt restart test]',
       audit: audit.audit,
-      createWatcher: (watchPath, callback) => {
+      createWatcher: (watchPath, callback, watcherOptions) => {
         watcherEvents.set(watchPath, callback);
+        if (watcherOptions?.onReady) watcherReady.set(watchPath, watcherOptions.onReady);
         const targetPath = path.join(agentDir, DAEMON_INTERRUPTS_DIR);
+        if (options.readyDuringInstall) watcherOptions?.onReady?.();
         return {
           close: watchPath === targetPath && options.closeTargetWatcher
             ? options.closeTargetWatcher
@@ -100,6 +105,7 @@ describe('Phase 2476 Step K daemon interrupt restart wiring', () => {
       releaseRun: runGate.resolve,
       signalInterrupt,
       watcherEvents,
+      watcherReady,
       audit,
     };
   }
@@ -164,12 +170,47 @@ describe('Phase 2476 Step K daemon interrupt restart wiring', () => {
     }
   });
 
-  it('监听未通知时按有界间隔只重查当前 T，匹配后仍发出取消', async () => {
+  it('ready 在安装后唤醒一次真实补投，不需要目录变化', async () => {
+    const store = targets();
+    const traceId = makeTraceId('0000000000000004');
+    const delivery: InterruptDelivery = { reconcile: vi.fn(async () => []) };
+    const harness = start({ targetStore: store, delivery, currentTarget: () => traceId });
+    await harness.runStarted;
+    try {
+      await expect.poll(() => delivery.reconcile.mock.calls.length).toBe(1);
+      await store.open(traceId, 'v1:selected');
+      await store.submit(traceId);
+      const before = delivery.reconcile.mock.calls.length;
+      harness.watcherReady.get(path.join(agentDir, DAEMON_INTERRUPTS_DIR))?.();
+      await expect.poll(() => delivery.reconcile.mock.calls.length).toBe(before + 1);
+      expect(harness.signalInterrupt).toHaveBeenCalledTimes(1);
+      expect(harness.signalInterrupt).toHaveBeenCalledWith(traceId);
+    } finally {
+      await finish(harness);
+    }
+  });
+
+  it('同步 ready 延迟到句柄安装后，关停后的旧 ready 不再唤醒', async () => {
+    const delivery: InterruptDelivery = { reconcile: vi.fn(async () => []) };
+    const harness = start({ delivery, readyDuringInstall: true });
+    await harness.runStarted;
+    const ready = harness.watcherReady.get(path.join(agentDir, DAEMON_INTERRUPTS_DIR));
+    expect(ready).toBeDefined();
+    await expect.poll(() => delivery.reconcile.mock.calls.length).toBeGreaterThan(0);
+    await finish(harness);
+    const afterStop = delivery.reconcile.mock.calls.length;
+    ready?.();
+    await Promise.resolve();
+    expect(delivery.reconcile).toHaveBeenCalledTimes(afterStop);
+  });
+
+  it('监听未通知时按有界间隔只重查当前 T，首次受理同时唤醒补投且不空转', async () => {
     vi.useFakeTimers();
     const store = targets();
     const traceId = makeTraceId('0000000000000003');
     let current: TraceId | undefined;
-    const harness = start({ targetStore: store, currentTarget: () => current });
+    const delivery: InterruptDelivery = { reconcile: vi.fn(async () => []) };
+    const harness = start({ targetStore: store, delivery, currentTarget: () => current });
     await harness.runStarted;
     try {
       await store.open(traceId, 'v1:selected');
@@ -179,8 +220,34 @@ describe('Phase 2476 Step K daemon interrupt restart wiring', () => {
       await vi.advanceTimersByTimeAsync(INTERRUPT_TARGET_RECHECK_MS);
       expect(harness.signalInterrupt).toHaveBeenCalledTimes(1);
       expect(harness.signalInterrupt).toHaveBeenCalledWith(traceId);
+      expect(delivery.reconcile).toHaveBeenCalledTimes(2);
       await vi.advanceTimersByTimeAsync(INTERRUPT_TARGET_RECHECK_MS * 5);
       expect(harness.signalInterrupt).toHaveBeenCalledTimes(1);
+      expect(delivery.reconcile).toHaveBeenCalledTimes(2);
+    } finally {
+      await finish(harness);
+    }
+  });
+
+  it('首次取消发送失败仍留下受理并补投，下次重查可重试取消', async () => {
+    vi.useFakeTimers();
+    const store = targets();
+    const traceId = makeTraceId('0000000000000005');
+    const delivery: InterruptDelivery = { reconcile: vi.fn(async () => []) };
+    const harness = start({ targetStore: store, delivery, currentTarget: () => traceId });
+    await harness.runStarted;
+    harness.signalInterrupt.mockImplementationOnce(() => { throw new Error('signal boom'); });
+    try {
+      await store.open(traceId, 'v1:selected');
+      await store.submit(traceId);
+      await vi.advanceTimersByTimeAsync(INTERRUPT_TARGET_RECHECK_MS);
+      expect(harness.signalInterrupt).toHaveBeenCalledTimes(1);
+      expect(delivery.reconcile).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(INTERRUPT_TARGET_RECHECK_MS);
+      expect(harness.signalInterrupt).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(INTERRUPT_TARGET_RECHECK_MS * 3);
+      expect(harness.signalInterrupt).toHaveBeenCalledTimes(2);
+      expect(delivery.reconcile).toHaveBeenCalledTimes(2);
     } finally {
       await finish(harness);
     }
