@@ -202,6 +202,7 @@ export function createWatcher(
     try {
       void Promise.resolve(callback(watchEvent)).catch(reportFailure);
     } catch (cause) {
+      // silent: reportFailure exposes the rejection through onError/console with event context.
       reportFailure(cause);
     }
   });
