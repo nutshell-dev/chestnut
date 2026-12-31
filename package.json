@@ -50,7 +50,7 @@
     "@huggingface/tokenizers": "0.2.0",
     "@mariozechner/pi-tui": "^0.58.3",
     "chokidar": "6.0.1",
-    "commander": "^13.1.0",
+    "commander": "^15.1.0",
     "js-tiktoken": "^1.0.21",
     "js-yaml": "^4.1.0",
     "string-width": "^8.2.0",
