@@ -3,35 +3,64 @@ import * as fsNative from 'node:fs';
 import * as path from 'node:path';
 import type { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
-import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
+import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createProviderInputFactory } from '../../../src/foundation/llm-provider/provider-factory.js';
+import type { ProviderInput } from '../../../src/foundation/llm-provider/provider-connection.js';
 import { LLMOrchestratorImpl } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
 import { LLM_INSTANCE_STATE_FILE, type LLMInstanceStateV5 } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import { LLMInstanceStateStore } from '../../../src/foundation/llm-orchestrator/instance-state-store.js';
 import type { BoundInvocation } from '../../../src/foundation/llm-orchestrator/configuration-view.js';
 import type { ConfiguredProviderCandidate, LLMCallOptions, LLMEvent, LLMOrchestratorConfig } from '../../../src/foundation/llm-orchestrator/types.js';
 import { requestKeyForCall } from '../../../src/foundation/llm-orchestrator/recovery.js';
-import {
-  connection,
-  durableProviderCandidate,
-  legacyProviderFactory,
-  type ProviderConnection,
-} from './provider-test-fixtures.js';
+import { providerEntryId, type ProviderConnection } from './provider-test-fixtures.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 import { internalsOf } from './test-internals.js';
 
 import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
-type LLMProvider = llmProviderCall.LLMProvider;
 type LLMResponse = llmProviderCall.LLMResponse;
-const OK: LLMResponse = { content: [], stop_reason: 'end_turn' };
+const OK: LLMResponse = { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' };
 const CALL = { messages: [{ role: 'user' as const, content: 'step-i' }] };
 const STEP_I_ENTRY_ID = '11111111-1111-4111-8111-111111111111';
-// Fixed test policy value only; these restart cases never wait on this delay.
 const BINDING_RESTART_RETRY_DELAY_MS = 5;
+const providerFactory = createProviderInputFactory({});
 const dirs: string[] = [];
 const owners: LLMOrchestratorImpl[] = [];
 
+function candidate(name: string, patch: ConfigPatch = {}): ConfiguredProviderCandidate {
+  const input: ProviderInput = {
+    baseUrl: `https://${name}.test/v1`,
+    model: patch.model ?? 'gpt-4o-mini',
+    protocol: 'openai-responses',
+    authentication: patch.authentication ?? { kind: 'api_key', value: `key-${name}`, identity: `key-${name}` },
+  };
+  return {
+    entryId: patch.entryId ?? providerEntryId(name), input,
+    callDefaults: patch.callDefaults ?? {}, displayName: name,
+  };
+}
+
+function success(text = 'ok'): Response {
+  const item = {
+    type: 'message', id: 'msg_1', role: 'assistant', status: 'completed',
+    content: [{ type: 'output_text', text, annotations: [] }],
+  };
+  const frames = [
+    { type: 'response.created', response: { id: 'r_1' } },
+    { type: 'response.output_item.added', output_index: 0, item: { ...item, content: [], status: 'in_progress' } },
+    { type: 'response.content_part.added', output_index: 0, content_index: 0, item_id: 'msg_1', part: { type: 'output_text', text: '', annotations: [] } },
+    { type: 'response.output_text.delta', output_index: 0, content_index: 0, item_id: 'msg_1', delta: text },
+    { type: 'response.output_item.done', output_index: 0, item },
+    { type: 'response.completed', response: { id: 'r_1', status: 'completed', output: [item], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+  ];
+  const wire = frames.map(frame => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join('');
+  return new Response(wire, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+}
+
 afterEach(async () => {
-  for (const owner of owners.splice(0)) await owner.close();
+  await Promise.all(owners.splice(0).map(owner => owner.close()));
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
   for (const dir of dirs.splice(0)) await cleanupTempDir(dir);
 });
 
@@ -43,19 +72,12 @@ interface ConfigPatch {
 }
 
 function config(name: string, fs: FileSystem, patch: ConfigPatch = {}): LLMOrchestratorConfig {
-  const model = patch.model ?? `model-${name}`;
-  const adapter: LLMProvider = { name, model, call: async () => OK };
-  const candidate = durableProviderCandidate(connection(name, {
-    model,
-    baseUrl: `https://${name}.test`,
-    ...(patch.authentication !== undefined ? { authentication: patch.authentication } : {}),
-  }), patch.entryId);
   return {
-    primary: { ...candidate, callDefaults: patch.callDefaults ?? {} },
+    primary: candidate(name, patch),
     maxAttempts: 2,
     retryDelayMs: BINDING_RESTART_RETRY_DELAY_MS,
     events: { emit: () => {} },
-    providerFactory: legacyProviderFactory(() => adapter),
+    providerFactory,
     lifecycle: { mode: 'durable', fs },
   };
 }
@@ -77,8 +99,10 @@ async function admitted(
 async function fixture() {
   const dir = await createTrackedTempDir('binding-restart-');
   dirs.push(dir);
-  const fs = createNoFsyncFileSystem(dir);
+  const fs = new NodeFileSystem({ baseDir: dir });
   const statePath = path.join(dir, 'status', LLM_INSTANCE_STATE_FILE);
+  const fetchMock = vi.fn(async (_input: string | URL | Request, _init?: { headers?: unknown; body?: unknown }) => success());
+  vi.stubGlobal('fetch', fetchMock);
   const track = <T extends LLMOrchestratorImpl>(owner: T): T => {
     owners.push(owner);
     return owner;
@@ -90,12 +114,10 @@ async function fixture() {
       primary, fallbacks, maxAttempts: 2, retryDelayMs: BINDING_RESTART_RETRY_DELAY_MS,
       events: { emit: () => {} },
       lifecycle: { mode: 'durable', fs },
-      providerFactory: legacyProviderFactory(input => ({
-        name: input.providerId, model: input.model, call: async () => OK,
-      })),
+      providerFactory,
     }));
   const read = () => JSON.parse(fsNative.readFileSync(statePath, 'utf8')) as LLMInstanceStateV5;
-  return { fs, makeOwner, makeCustomOwner, read, statePath };
+  return { fs, makeOwner, makeCustomOwner, read, statePath, fetchMock };
 }
 
 describe('Step D restart binding lifecycle', () => {
@@ -126,6 +148,7 @@ describe('Step D restart binding lifecycle', () => {
     expect(saved.configurationEvidence.views.length).toBeGreaterThanOrEqual(2);
   });
 
+  // @verifies LLMOrchestrator-RESTART
   it('marks started work unknown and links the next business admission with predecessor', async () => {
     const f = await fixture();
     let owner = f.makeOwner();
@@ -150,6 +173,7 @@ describe('Step D restart binding lifecycle', () => {
     });
   });
 
+  // @verifies LLMOrchestrator-RESTART
   it('preserves a recorded temperature when restart configuration still matches', async () => {
     const f = await fixture();
     let owner = f.makeOwner('alpha', { callDefaults: { temperature: 0.7 } });
@@ -162,6 +186,12 @@ describe('Step D restart binding lifecycle', () => {
     expect(restarted.attemptId).toBe(first.attemptId);
     expect(restarted.effective).toEqual(first.effective);
     expect(restarted.effective.candidates[0]?.callDefaults.temperature).toBe(0.7);
+    await expect(owner.call({ messages: [{ role: 'user', content: 'same-temperature-request' }] }))
+      .resolves.toMatchObject(OK);
+    const request = f.fetchMock.mock.calls.at(-1)!;
+    expect(String(request[0])).toContain('alpha.test');
+    expect(new Headers(request[1]?.headers as HeadersInit).get('authorization')).toBe('Bearer key-alpha');
+    expect(JSON.parse(String(request[1]?.body))).toMatchObject({ model: 'gpt-4o-mini', temperature: 0.7 });
   });
 
   it('replaces an unstarted binding when a recorded temperature becomes absent', async () => {
@@ -193,6 +223,7 @@ describe('Step D restart binding lifecycle', () => {
     });
   });
 
+  // @verifies LLMOrchestrator-RESTART
   it('marks unavailable and legacy bindings replaced without reusing their attempts', async () => {
     const f = await fixture();
     let owner = f.makeOwner();
@@ -279,7 +310,7 @@ describe('Phase 2265 Step I restart activation', () => {
     expect(currentView.viewId).not.toBe(oldViewId);
     expect(currentView.candidates[0]).toMatchObject({
       providerId: oldProviders[0]!.providerId,
-      model: patch.model ?? 'model-alpha',
+      model: patch.model ?? 'gpt-4o-mini',
       callDefaults: patch.callDefaults ?? {},
     });
     expect(currentProvider.operationalIdentity).not.toBe(oldProviders[0]!.operationalIdentity);
@@ -309,7 +340,6 @@ describe('Phase 2265 Step I restart activation', () => {
 
   it('2265-I-2-delete add and reorder preserves each retired provider and inherits only the unchanged entry', async () => {
     const f = await fixture();
-    const candidate = (name: string) => durableProviderCandidate(connection(name, { model: `model-${name}` }));
     const original = f.makeCustomOwner(candidate('alpha'), [candidate('beta')]);
     const ledger = internalsOf(original).recoveryController;
     const [alphaId, betaId] = original.getProviderIdentities();
@@ -428,7 +458,7 @@ describe('Phase 2265 Step K admission-time replacement', () => {
       consumed = input.bound;
       return execute(input);
     });
-    await expect(restarted.call(options)).resolves.toBe(OK);
+    await expect(restarted.call(options)).resolves.toMatchObject(OK);
 
     expect(consumed).toBeDefined();
     expect(consumed!.view.viewId).toBe(replacementViewId);
@@ -458,6 +488,7 @@ describe('Phase 2265 Step K admission-time replacement', () => {
     });
   });
 
+  // @verifies LLMOrchestrator-RESTART
   it('2265-K-3-matching control still resumes the original identity and view without reload', async () => {
     const f = await fixture();
     const options: LLMCallOptions = { messages: [{ role: 'user', content: 'step-k-control' }] };
@@ -466,7 +497,11 @@ describe('Phase 2265 Step K admission-time replacement', () => {
     await original.close();
 
     const restarted = f.makeOwner();
-    await expect(restarted.call(options)).resolves.toBe(OK);
+    await expect(restarted.call(options)).resolves.toMatchObject(OK);
+    const request = f.fetchMock.mock.calls.at(-1)!;
+    expect(String(request[0])).toContain('alpha.test');
+    expect(new Headers(request[1]?.headers as HeadersInit).get('authorization')).toBe('Bearer key-alpha');
+    expect(JSON.parse(String(request[1]?.body))).toMatchObject({ model: 'gpt-4o-mini' });
     const saved = f.read();
     expect(saved.configurationEvidence.invocations).toHaveLength(1);
     expect(saved.configurationEvidence.invocations[0]).toMatchObject({
@@ -496,7 +531,7 @@ describe('Phase 2265 Step K admission-time replacement', () => {
     const restarted = f.makeOwner();
     restarted.reloadConfig(config('beta', f.fs));
     restarted.reloadConfig(config('gamma', f.fs));
-    await expect(restarted.call(options)).resolves.toBe(OK);
+    await expect(restarted.call(options)).resolves.toMatchObject(OK);
     const afterReplacement = f.read();
     const batches = afterReplacement.recovery.acceptedFactBatches ?? [];
     expect(batches).toHaveLength(1);
@@ -506,13 +541,13 @@ describe('Phase 2265 Step K admission-time replacement', () => {
     expect(afterReplacement.recovery.acceptedConfigRevisions).toEqual(['step-k-config']);
     expect(afterReplacement.recovery.lastStartupProbeId).toBe('step-k-startup');
 
-    await expect(restarted.call(options)).resolves.toBe(OK);
+    await expect(restarted.call(options)).resolves.toMatchObject(OK);
     expect(f.read().recovery.acceptedFactBatches).toEqual(batches);
     const otherOptions: LLMCallOptions = {
       messages: [{ role: 'user', content: 'step-k-other-request' }],
       recoveryFacts: options.recoveryFacts,
     };
-    await expect(restarted.call(otherOptions)).resolves.toBe(OK);
+    await expect(restarted.call(otherOptions)).resolves.toMatchObject(OK);
     const saved = f.read();
     expect(saved.recovery.acceptedFactBatches).toEqual(batches);
     expect(saved.configurationEvidence.facts.filter(fact =>
@@ -560,24 +595,24 @@ describe('Phase 2265 Step L committed recovery qualification', () => {
     let providerStarted!: () => void;
     const release = new Promise<void>(resolve => { releaseProvider = resolve; });
     const started = new Promise<void>(resolve => { providerStarted = resolve; });
-    const providerCall: LLMProvider['call'] = async options => {
+    f.fetchMock.mockImplementation(async (_input: string | URL | Request, init?: { body?: unknown }) => {
       actualCandidateCalls.push(originalCandidateId);
-      if (options.messages === healthOptions.messages) throw new Error('step-l transient health failure');
+      if (String(init?.body).includes('step-l-health')) {
+        return new Response(JSON.stringify({ error: { message: 'step-l transient health failure' } }), {
+          status: 503, headers: { 'content-type': 'application/json' },
+        });
+      }
       providerStarted();
       await release;
-      return OK;
-    };
+      return success();
+    });
     const makeOwner = () => {
       const owner = new LLMOrchestratorImpl({
-        primary: durableProviderCandidate(connection('step-l', {
-          model: 'model-step-l', baseUrl: 'https://step-l.test',
-        })),
+        primary: candidate('step-l', { model: 'model-step-l' }),
         maxAttempts: 2,
         retryDelayMs: BINDING_RESTART_RETRY_DELAY_MS,
         events: { emit: () => {} },
-        providerFactory: legacyProviderFactory(input => ({
-          name: input.providerId, model: input.model, call: providerCall,
-        })),
+        providerFactory,
         lifecycle: { mode: 'durable', fs: f.fs },
       });
       owners.push(owner);
@@ -640,7 +675,7 @@ describe('Phase 2265 Step L committed recovery qualification', () => {
     ]);
 
     releaseProvider();
-    await expect(pending).resolves.toBe(OK);
+    await expect(pending).resolves.toMatchObject(OK);
     expect(actualCandidateCalls).toEqual([originalCandidateId]);
   });
 });

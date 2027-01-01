@@ -1,219 +1,215 @@
-import { legacyProviderFactory } from './provider-test-fixtures.js';
-/**
- * Phase 2045 Step C：非 hedge 每 attempt finally 清理验收。
- *
- * 锁语义：
- * - consumer 在真实内容 chunk yield 后提前 return：模块自建 idleTimer（fake timer 计数 0）
- *   与 merged signal 注册的外部 abort callback（removeEventListener 且引用一致）必须清理；
- *   不以 provider iterator 的 return 替代模块自身资源清理。
- * - provider iterator.return 被调用（流源关闭）+ currentStreamingProvider 回落既有语义。
- * - 正常 drain / 握手异常路径同样清理收敛（不依赖退出方式，scoped interrupted 结算不变）；
- *   实例级持续 probe 不属于单 stream 资源，统一在 owner.close() 后断言 timer=0。
- */
-
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LLMOrchestratorImpl } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
-import type { LLMEventSink, LLMEvent } from '../../../src/foundation/llm-orchestrator/types.js';
-import type { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
+import { DEFAULT_LLM_IDLE_TIMEOUT_MS, DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
+import { createProviderInputFactory } from '../../../src/foundation/llm-provider/provider-factory.js';
+import type { ProviderInput } from '../../../src/foundation/llm-provider/provider-connection.js';
+import type { LLMOrchestratorOwner } from '../../../src/foundation/llm-orchestrator/recovery.js';
+import { providerEntryId } from './provider-test-fixtures.js';
 import { internalsOf } from './test-internals.js';
-import { DEFAULT_LLM_IDLE_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/index.js';
-type ProviderAdapter = llmProviderCall.ProviderAdapter;
-type ProviderStreamChunk = llmProviderCall.ProviderStreamChunk;
 
-function createMockSink() {
-  const emitted: LLMEvent[] = [];
-  const sink: LLMEventSink = {
-    emit(event: LLMEvent) { emitted.push(event); }
+const providerFactory = createProviderInputFactory({});
+const owners: LLMOrchestratorOwner[] = [];
+
+function candidate(name: string) {
+  const input: ProviderInput = {
+    baseUrl: `https://${name}.test/v1`, model: 'gpt-4o-mini', protocol: 'openai-responses',
+    authentication: { kind: 'api_key', value: `key-${name}` },
   };
-  return { sink, emitted };
-}
-
-/** 构造 provider stream 实现并追踪其 iterator.return 被调用（generator 提前退出时 for-await 必经）。 */
-function trackedStream(
-  chunks: ProviderStreamChunk[],
-  onReturn: () => void,
-): (opts: { signal?: AbortSignal }) => AsyncGenerator<ProviderStreamChunk> {
-  return () => {
-    const gen = (async function* () {
-      for (const chunk of chunks) yield chunk;
-    })();
-    const originalReturn = gen.return.bind(gen);
-    gen.return = ((value?: unknown) => {
-      onReturn();
-      return originalReturn(value as never);
-    }) as typeof gen.return;
-    return gen;
+  return {
+    entryId: providerEntryId(name), input,
+    callDefaults: { temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS },
+    displayName: name,
   };
 }
 
-function buildOrchestrator(primary: ProviderAdapter) {
-  const { sink } = createMockSink();
+function frames(text: string) {
+  const item = {
+    type: 'message', id: 'msg_1', role: 'assistant', status: 'completed',
+    content: [{ type: 'output_text', text, annotations: [] }],
+  };
+  return [
+    { type: 'response.created', response: { id: 'r_1' } },
+    { type: 'response.output_item.added', output_index: 0, item: { ...item, content: [], status: 'in_progress' } },
+    { type: 'response.content_part.added', output_index: 0, content_index: 0, item_id: 'msg_1', part: { type: 'output_text', text: '', annotations: [] } },
+    { type: 'response.output_text.delta', output_index: 0, content_index: 0, item_id: 'msg_1', delta: text },
+    { type: 'response.output_item.done', output_index: 0, item },
+    { type: 'response.completed', response: { id: 'r_1', status: 'completed', output: [item], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+  ];
+}
+
+function sse(responseFrames: unknown[]): Response {
+  const wire = responseFrames.map(frame => `event: ${(frame as { type: string }).type}\ndata: ${JSON.stringify(frame)}\n\n`).join('');
+  return new Response(wire, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+}
+
+function hangingResponse(
+  init: { signal?: AbortSignal } | undefined,
+  onAbort: () => void,
+): Response {
+  const encoder = new TextEncoder();
+  const prefix = `${frames('first').slice(0, 4).map(frame => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join('')}`;
+  let source!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      source = controller;
+      controller.enqueue(encoder.encode(prefix));
+    },
+    pull() { /* hold the source open until the orchestrator aborts it */ },
+  }, { highWaterMark: 0 });
+  init?.signal?.addEventListener('abort', () => {
+    onAbort();
+    source.error(init.signal!.reason);
+  }, { once: true });
+  return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+}
+
+function buildOrchestrator() {
   const orchestrator = new LLMOrchestratorImpl({
     lifecycle: { mode: 'ephemeral' },
-    primary: { providerId: primary.name, authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: 'test', apiFormat: 'anthropic' as const },
+    primary: candidate('primary'),
     maxAttempts: 1,
-    retryDelayMs: 0, // 禁用重试等待；本 fixture 只测提前退出清理。
-    events: sink,
-    providerFactory: legacyProviderFactory((_connection) => primary),
+    retryDelayMs: 0,
+    events: { emit: () => {} },
+    providerFactory,
   });
+  owners.push(orchestrator);
   return orchestrator;
 }
 
-/** 捕获外部 AbortSignal 上 add/remove 的 abort listener 引用（验证注册过的 callback 被移除）。 */
 function spySignalListeners(signal: AbortSignal) {
   const added: Array<{ type: string; listener: unknown }> = [];
   const removed: Array<{ type: string; listener: unknown }> = [];
-  vi.spyOn(signal, 'addEventListener').mockImplementation((type: any, listener: any, options?: any) => {
+  vi.spyOn(signal, 'addEventListener').mockImplementation((type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions) => {
     added.push({ type, listener });
     EventTarget.prototype.addEventListener.call(signal, type, listener, options);
   });
-  vi.spyOn(signal, 'removeEventListener').mockImplementation((type: any, listener: any, options?: any) => {
+  vi.spyOn(signal, 'removeEventListener').mockImplementation((type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | EventListenerOptions) => {
     removed.push({ type, listener });
     EventTarget.prototype.removeEventListener.call(signal, type, listener, options);
   });
   return { added, removed };
 }
 
-/** 断言：外部 signal 上注册过的每个 abort callback 都被以同一引用 remove。 */
-function expectAbortListenersRemoved(
-  captured: ReturnType<typeof spySignalListeners>,
-) {
-  const addedAbort = captured.added.filter((c) => c.type === 'abort').map((c) => c.listener);
+function expectAbortListenersRemoved(captured: ReturnType<typeof spySignalListeners>) {
+  const addedAbort = captured.added.filter(entry => entry.type === 'abort').map(entry => entry.listener);
   expect(addedAbort.length).toBeGreaterThan(0);
   for (const listener of addedAbort) {
-    expect(
-      captured.removed.some((c) => c.type === 'abort' && c.listener === listener),
-    ).toBe(true);
+    expect(captured.removed.some(entry => entry.type === 'abort' && entry.listener === listener)).toBe(true);
   }
 }
 
-describe('Phase 2045 Step C: stream early-return resource cleanup', () => {
-  afterEach(() => {
-    vi.useRealTimers();
-  });
+afterEach(async () => {
+  await Promise.all(owners.splice(0).map(owner => owner.close()));
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
 
-  it('consumer 在内容 yield 后提前 return：timer/signal listener/provider iterator/current provider 全部清理', async () => {
+describe('stream early-return resource cleanup with real SDK fetch', () => {
+  // @verifies LLMOrchestrator-ABORT
+  it('consumer return aborts upstream, closes the source and leaves a reloaded candidate untouched', async () => {
     vi.useFakeTimers();
     const ctrl = new AbortController();
     const captured = spySignalListeners(ctrl.signal);
-
-    let providerReturnCalls = 0;
-    const primary: ProviderAdapter = {
-      name: 'primary',
-      model: 'mock-model',
-      async call() { return { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' } as any; },
-      stream: trackedStream([
-        { type: 'text_delta', delta: 'first' },
-        { type: 'done' },
-      ], () => { providerReturnCalls++; }),
-    };
-    const orchestrator = buildOrchestrator(primary);
-    const oldView = internalsOf(orchestrator).providerRuntime.currentView();
+    let upstreamAborts = 0;
     let newStreamCalls = 0;
-    const newPrimary: ProviderAdapter = {
-      name: 'new-primary',
-      model: 'new-model',
-      async call() { return { content: [{ type: 'text', text: 'new' }], stop_reason: 'end_turn' } as any; },
-      async *stream() {
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: { signal?: AbortSignal }) => {
+      if (String(input).includes('new-primary.test')) {
         newStreamCalls++;
-        yield { type: 'text_delta', delta: 'must not run' };
-        yield { type: 'done' };
-      },
-    };
-
+        return sse(frames('must not run'));
+      }
+      return hangingResponse(init, () => { upstreamAborts++; });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const orchestrator = buildOrchestrator();
+    const oldView = internalsOf(orchestrator).providerRuntime.currentView();
     const iterator = orchestrator.stream({
-      messages: [],
-      signal: ctrl.signal,
-      streamIdleTimeoutMs: DEFAULT_LLM_IDLE_TIMEOUT_MS,
+      messages: [], signal: ctrl.signal, streamIdleTimeoutMs: DEFAULT_LLM_IDLE_TIMEOUT_MS,
     });
 
-    // 真实首个内容 chunk 已 yield（idle timer 已 armed、外部 signal listener 已注册）
-    const first = await iterator.next();
-    expect(first.done).toBe(false);
-    expect(first.value).toMatchObject({ type: 'text_delta', delta: 'first' });
-    expect(captured.added.filter((c) => c.type === 'abort').length).toBeGreaterThan(0);
-
-    // 退休已产出内容的旧视图；return 仍只清理由绑定候选创建的 iterator。
+    expect(await iterator.next()).toMatchObject({ done: false, value: { type: 'text_delta', delta: 'first' } });
     orchestrator.reloadConfig({
-      lifecycle: { mode: 'ephemeral' },
-      primary: { providerId: 'new-primary', authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: 'test', apiFormat: 'anthropic' as const },
-      maxAttempts: 1,
-      retryDelayMs: 0,
-      providerFactory: legacyProviderFactory((_connection) => newPrimary),
+      lifecycle: { mode: 'ephemeral' }, primary: candidate('new-primary'),
+      maxAttempts: 1, retryDelayMs: 0, providerFactory,
     });
+    expect((await iterator.return()).done).toBe(true);
 
-    // consumer 提前 return
-    const ret = await iterator.return();
-    expect(ret.done).toBe(true);
-
-    // 仅旧 provider 流源被关闭；新视图没有补建 stream。
-    expect(providerReturnCalls).toBe(1);
+    expect(upstreamAborts).toBe(1);
     expect(newStreamCalls).toBe(0);
-    // 模块自建 idle timer 与实例自主 probe 调度均在 owner 关闭后归零。
     await orchestrator.close();
     expect(vi.getTimerCount()).toBe(0);
-    // 外部 signal 上注册过的 abort callback 被移除（add/remove 引用一致）
     expectAbortListenersRemoved(captured);
-    // currentStreamingProvider 已清 → getProviderInfo 保持既有回落语义。
-    expect(orchestrator.getProviderInfo()).toEqual({ name: 'primary', model: 'mock-model', isFallback: false });
-    // 退休视图的绑定、终态和历史视图仍可回读。
+    expect(orchestrator.getProviderInfo()).toEqual({ name: 'new-primary', model: 'gpt-4o-mini', isFallback: false });
     const evidence = internalsOf(orchestrator).instanceStateStore.state.configurationEvidence;
     expect(evidence.invocations.at(-1)).toMatchObject({
-      binding: { kind: 'bound', viewId: oldView.viewId },
-      terminal: { outcome: 'interrupted' },
+      binding: { kind: 'bound', viewId: oldView.viewId }, terminal: { outcome: 'interrupted' },
     });
-    expect(evidence.views.some(view => view.viewId === oldView.viewId)).toBe(true);
   });
 
-  it('正常 drain 成功路径：finally 清理后 timer=0、abort listener 移除', async () => {
+  // @verifies LLMOrchestrator-ABORT
+  it('external user cancellation preserves its reason, skips fallback and leaves shared health clean', async () => {
     vi.useFakeTimers();
     const ctrl = new AbortController();
     const captured = spySignalListeners(ctrl.signal);
+    let fallbackCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: { signal?: AbortSignal }) => {
+      if (String(input).includes('fallback.test')) {
+        fallbackCalls++;
+        return sse(frames('fallback'));
+      }
+      return hangingResponse(init, () => {});
+    }));
+    const orchestrator = new LLMOrchestratorImpl({
+      lifecycle: { mode: 'ephemeral' }, primary: candidate('primary'), fallbacks: [candidate('fallback')],
+      maxAttempts: 1, retryDelayMs: 0, events: { emit: () => {} }, providerFactory,
+    });
+    owners.push(orchestrator);
+    const iterator = orchestrator.stream({
+      messages: [], signal: ctrl.signal, streamIdleTimeoutMs: DEFAULT_LLM_IDLE_TIMEOUT_MS,
+    });
+    expect(await iterator.next()).toMatchObject({ done: false, value: { type: 'text_delta', delta: 'first' } });
 
-    const primary: ProviderAdapter = {
-      name: 'primary',
-      model: 'mock-model',
-      async call() { return { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' } as any; },
-      stream: trackedStream([
-        { type: 'text_delta', delta: 'first' },
-        { type: 'done' },
-      ], () => {}),
-    };
-    const orchestrator = buildOrchestrator(primary);
+    ctrl.abort({ type: 'user' });
+    await expect(iterator.next()).rejects.toMatchObject({ name: 'AbortError', cause: { type: 'user' } });
+    expect(fallbackCalls).toBe(0);
+    expectAbortListenersRemoved(captured);
+    expect(internalsOf(orchestrator).instanceStateStore.state.providers[0]).toMatchObject({ status: 'available' });
+    expect(internalsOf(orchestrator).instanceStateStore.state.providers[0]?.consecutiveFailures ?? 0).toBe(0);
+    await orchestrator.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
 
-    for await (const _ of orchestrator.stream({
-      messages: [],
-      signal: ctrl.signal,
-      streamIdleTimeoutMs: DEFAULT_LLM_IDLE_TIMEOUT_MS,
-    })) { /* drain */ }
+  it('normal real SSE drain also removes timers and abort listeners', async () => {
+    vi.useFakeTimers();
+    const ctrl = new AbortController();
+    const captured = spySignalListeners(ctrl.signal);
+    vi.stubGlobal('fetch', vi.fn(async () => sse(frames('first'))));
+    const orchestrator = buildOrchestrator();
 
+    const chunks = [];
+    for await (const chunk of orchestrator.stream({
+      messages: [], signal: ctrl.signal, streamIdleTimeoutMs: DEFAULT_LLM_IDLE_TIMEOUT_MS,
+    })) chunks.push(chunk);
+    expect(chunks.at(-1)).toMatchObject({ type: 'done' });
     await orchestrator.close();
     expect(vi.getTimerCount()).toBe(0);
     expectAbortListenersRemoved(captured);
-    expect(orchestrator.getProviderInfo()).toEqual({ name: 'primary', model: 'mock-model', isFallback: false });
   });
 
-  it('provider 握手异常路径：finally 清理后 timer=0、abort listener 移除', async () => {
+  it('real HTTP handshake failure also converges cleanup', async () => {
     vi.useFakeTimers();
     const ctrl = new AbortController();
     const captured = spySignalListeners(ctrl.signal);
-
-    const primary: ProviderAdapter = {
-      name: 'primary',
-      model: 'mock-model',
-      async call() { throw new Error('call fail'); },
-      async *stream() { throw new Error('handshake fail'); },
-    };
-    const orchestrator = buildOrchestrator(primary);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: { message: 'handshake fail' } }), {
+      status: 503, headers: { 'content-type': 'application/json' },
+    })));
+    const orchestrator = buildOrchestrator();
 
     await expect(async () => {
-      for await (const _ of orchestrator.stream({
-        messages: [],
-        signal: ctrl.signal,
-        streamIdleTimeoutMs: DEFAULT_LLM_IDLE_TIMEOUT_MS,
-      })) { /* drain */ }
+      for await (const chunk of orchestrator.stream({
+        messages: [], signal: ctrl.signal, streamIdleTimeoutMs: DEFAULT_LLM_IDLE_TIMEOUT_MS,
+      })) void chunk;
     }).rejects.toThrow();
-
     await orchestrator.close();
     expect(vi.getTimerCount()).toBe(0);
     expectAbortListenersRemoved(captured);

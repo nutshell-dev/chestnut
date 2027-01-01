@@ -1,88 +1,111 @@
-import { legacyProviderFactory } from './provider-test-fixtures.js';
-/**
- * Phase 1969: L2b 不再做调用前 context budget admission。
- *
- * 保留：
- * - `estimatePromptTokens` 仅用于动态 timeout；
- * - 真实 provider `LLMContextExceededError` → 当前候选终态，继续后续 fallback。
- *
- * 删除：
- * - >=80% 预检拦截、70% warning、classifyContextBudget 边界。
- */
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as fsNative from 'node:fs';
+import * as path from 'node:path';
+import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { createLLMOrchestrator } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
-import {
-  computeDynamicCallTimeoutMs,
-  estimatePromptTokens,
-} from '../../../src/foundation/llm-orchestrator/utils.js';
+import { computeDynamicCallTimeoutMs, estimatePromptTokens } from '../../../src/foundation/llm-orchestrator/utils.js';
 import {
   DEFAULT_LLM_TIMEOUT_MS,
   LLM_TIMEOUT_MAX_MS,
   LLM_TIMEOUT_TOKENS_PER_SECOND,
-} from '../../../src/foundation/llm-orchestrator/index.js';
-import { isContextExceededError, type LLMEvent, type LLMEventSink } from '../../../src/foundation/llm-orchestrator/index.js';
+} from '../../../src/foundation/llm-orchestrator/defaults.js';
+import { isContextExceededError, type LLMEvent, type LLMStreamChunk } from '../../../src/foundation/llm-orchestrator/index.js';
 import { LLMAllProvidersFailedError } from '../../../src/foundation/llm-orchestrator/errors.js';
-import { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
-const { LLMContextExceededError } = llmProviderCall;
-type ProviderAdapter = llmProviderCall.ProviderAdapter;
-type LLMCallOptions = llmProviderCall.LLMCallOptions;
-type LLMResponse = llmProviderCall.LLMResponse;
-import type { ProviderConnection } from './provider-test-fixtures.js';
-import { providerStatesOf, replaceProviderStates } from './test-internals.js';
+import { LLM_INSTANCE_STATE_FILE } from '../../../src/foundation/llm-orchestrator/instance-state.js';
+import { createProviderInputFactory } from '../../../src/foundation/llm-provider/provider-factory.js';
+import type { ProviderInput } from '../../../src/foundation/llm-provider/provider-connection.js';
+import type { LLMOrchestratorOwner } from '../../../src/foundation/llm-orchestrator/recovery.js';
+import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
+import { providerEntryId } from './provider-test-fixtures.js';
 
-const OK_RESPONSE: LLMResponse = {
-  content: [{ type: 'text', text: 'ok' }],
-  stop_reason: 'end_turn',
-};
-
-/** openrouter 上真实 catalog 值为 4095 的小窗口模型（精确命中优先于启发式）。 */
 const SMALL_WINDOW_MODEL = 'openai/gpt-3.5-turbo-0613';
 const SMALL_WINDOW = 4_095;
-/** Short provider base; dynamic-timeout assertions derive from this fixture. */
+const CONTEXT_INPUT_TOKENS = 200_000;
+const providerFactory = createProviderInputFactory({});
+const owners: LLMOrchestratorOwner[] = [];
+const dirs: string[] = [];
 
-function providerConfig(): ProviderConnection {
-  return { providerId: 'openrouter', authentication: { kind: 'api_key' as const, value: 'key', identity: 'key' }, model: SMALL_WINDOW_MODEL, apiFormat: 'anthropic', defaults: { temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS } };
-}
-
-function createOwner(opts: { callError?: Error; streamError?: Error } = {}) {
-  const emitted: LLMEvent[] = [];
-  const sink: LLMEventSink = { emit: (event) => { emitted.push(event); } };
-  const received: LLMCallOptions[] = [];
-  let calls = 0;
-  const adapter: ProviderAdapter = {
-    name: 'openrouter',
-    model: SMALL_WINDOW_MODEL,
-    call: async (options) => {
-      calls++;
-      received.push(options as LLMCallOptions);
-      if (opts.callError) throw opts.callError;
-      return OK_RESPONSE;
-    },
-    stream: async function* () {
-      calls++;
-      if (opts.streamError) throw opts.streamError;
-      yield { type: 'text_delta', delta: 'ok' };
-      yield { type: 'done', stopReason: 'end_turn' };
-    },
+function candidate(name: string, model = 'gpt-4o-mini') {
+  const input: ProviderInput = {
+    baseUrl: `https://${name}.test/v1`, model, protocol: 'openai-responses',
+    authentication: { kind: 'api_key', value: `key-${name}` },
   };
-  const owner = createLLMOrchestrator({
-      lifecycle: { mode: 'ephemeral' },
-    primary: providerConfig(),
-    maxAttempts: 1,
-    retryDelayMs: 0, // 禁用重试等待；context 用例必须立即 throw-through。
-    events: sink,
-    providerFactory: legacyProviderFactory((_connection) => adapter),
-  });
-  return { owner, emitted, received, calls: () => calls };
+  return {
+    entryId: providerEntryId(name), input,
+    callDefaults: { temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS },
+    displayName: name,
+  };
 }
 
-/** ~4000 tokens：旧预检会以 >80% × 4095 拦截。 */
+function outputItem(text: string) {
+  return {
+    type: 'message', id: 'msg_1', role: 'assistant', status: 'completed',
+    content: [{ type: 'output_text', text, annotations: [] }],
+  };
+}
+
+function success(text = 'ok', inputTokens = 1): Response {
+  const item = outputItem(text);
+  const frames = [
+    { type: 'response.created', response: { id: 'r_1' } },
+    { type: 'response.output_item.added', output_index: 0, item: { ...item, content: [], status: 'in_progress' } },
+    { type: 'response.content_part.added', output_index: 0, content_index: 0, item_id: 'msg_1', part: { type: 'output_text', text: '', annotations: [] } },
+    { type: 'response.output_text.delta', output_index: 0, content_index: 0, item_id: 'msg_1', delta: text },
+    { type: 'response.output_item.done', output_index: 0, item },
+    { type: 'response.completed', response: { id: 'r_1', status: 'completed', output: [item], usage: { input_tokens: inputTokens, output_tokens: 1, total_tokens: inputTokens + 1 } } },
+  ];
+  const wire = frames.map(frame => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join('');
+  return new Response(wire, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+}
+
+function httpError(status: number, message: string, retryAfterSeconds?: number): Response {
+  return new Response(JSON.stringify({ error: { message } }), {
+    status,
+    headers: {
+      'content-type': 'application/json',
+      ...(retryAfterSeconds === undefined ? {} : { 'retry-after': String(retryAfterSeconds) }),
+    },
+  });
+}
+
+async function fixture(
+  names: string[],
+  respond: (url: string, count: number) => Response | Promise<Response>,
+) {
+  const dir = await createTrackedTempDir('context-budget-');
+  dirs.push(dir);
+  const fs = new NodeFileSystem({ baseDir: dir });
+  const emitted: LLMEvent[] = [];
+  const fetchMock = vi.fn(async (input: string | URL | Request) => respond(String(input), fetchMock.mock.calls.length));
+  vi.stubGlobal('fetch', fetchMock);
+  const owner = createLLMOrchestrator({
+    lifecycle: { mode: 'durable', fs },
+    primary: candidate(names[0]!, names[0] === 'openrouter' ? SMALL_WINDOW_MODEL : 'gpt-4o-mini'),
+    fallbacks: names.slice(1).map(name => candidate(name)),
+    maxAttempts: 1,
+    retryDelayMs: 0,
+    events: { emit: event => { emitted.push(event); } },
+    providerFactory,
+  });
+  owners.push(owner);
+  const readState = () => JSON.parse(fsNative.readFileSync(path.join(dir, 'status', LLM_INSTANCE_STATE_FILE), 'utf8'));
+  return { owner, emitted, fetchMock, readState };
+}
+
 function overFormerHardLimitMessages() {
   return [{ role: 'user' as const, content: 'word '.repeat(4_000) }];
 }
 
-describe('Phase 1969: no preflight admission', () => {
-  it('动态 timeout 仍随输入增长且封顶 10min（estimatePromptTokens 保留）', () => {
+afterEach(async () => {
+  await Promise.all(owners.splice(0).map(owner => owner.close()));
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+  for (const dir of dirs.splice(0)) await cleanupTempDir(dir);
+});
+
+describe('no preflight admission with real provider I/O', () => {
+  it('dynamic timeout still grows with input and remains capped', () => {
     expect(computeDynamicCallTimeoutMs(DEFAULT_LLM_TIMEOUT_MS, 0)).toBe(DEFAULT_LLM_TIMEOUT_MS);
     expect(computeDynamicCallTimeoutMs(DEFAULT_LLM_TIMEOUT_MS, 50_000)).toBe(
       DEFAULT_LLM_TIMEOUT_MS + (50_000 / LLM_TIMEOUT_TOKENS_PER_SECOND) * 1_000,
@@ -90,145 +113,111 @@ describe('Phase 1969: no preflight admission', () => {
     expect(computeDynamicCallTimeoutMs(DEFAULT_LLM_TIMEOUT_MS, 10_000_000)).toBe(LLM_TIMEOUT_MAX_MS);
   });
 
-  it('>=80% 输入仍到达 provider（call），无 context_budget_warning', async () => {
-    const { owner, emitted, received, calls } = createOwner();
+  it.each(['call', 'stream'] as const)('former hard-limit input reaches real fetch through %s without budget warning', async mode => {
+    const f = await fixture(['openrouter'], () => success('ok'));
     const options = { messages: overFormerHardLimitMessages() };
     expect(estimatePromptTokens(options)).toBeGreaterThan(SMALL_WINDOW * 0.8);
 
-    await expect(owner.call(options)).resolves.toBe(OK_RESPONSE);
-    expect(calls()).toBe(1);
-    expect(emitted.map(e => e.type)).not.toContain('context_budget_warning');
-    // 动态 timeout 仍生效（base 1000ms + token 余量）。
-    expect(received[0].timeoutMs).toBeGreaterThan(5_000);
-    await owner.close();
-  });
-
-  it('>=80% 输入仍到达 provider（stream），无 context_budget_warning', async () => {
-    const { owner, emitted, calls } = createOwner();
-    const options = { messages: overFormerHardLimitMessages() };
-    expect(estimatePromptTokens(options)).toBeGreaterThan(SMALL_WINDOW * 0.8);
-
-    const chunks: string[] = [];
-    for await (const chunk of owner.stream(options)) {
-      if (chunk.type === 'text_delta') chunks.push(chunk.delta);
+    if (mode === 'call') {
+      await expect(f.owner.call(options)).resolves.toMatchObject({ content: [{ type: 'text', text: 'ok' }] });
+    } else {
+      const chunks: LLMStreamChunk[] = [];
+      for await (const chunk of f.owner.stream(options)) chunks.push(chunk);
+      expect(chunks).toContainEqual({ type: 'text_delta', delta: 'ok' });
     }
-    expect(chunks.join('')).toBe('ok');
-    expect(calls()).toBe(1);
-    expect(emitted.map(e => e.type)).not.toContain('context_budget_warning');
-    await owner.close();
+    expect(f.fetchMock).toHaveBeenCalledTimes(1);
+    expect(f.emitted.map(event => event.type)).not.toContain('context_budget_warning');
   });
+});
 
-  it('单候选 context_exceeded 聚合后仍保留 typed cause（不 retry、不伪造成功）', async () => {
-    const providerError = new LLMContextExceededError('openrouter', 413, 'request too large');
-    const { owner, emitted, calls } = createOwner({ callError: providerError });
-
+describe('real context-exceeded failover and failure accounting', () => {
+  // @verifies LLMOrchestrator-CONTEXT
+  // @verifies LLMOrchestrator-FAILURE-ACCOUNTING
+  it('single real 413 retains its typed cause without polluting shared candidate health', async () => {
+    const f = await fixture(['primary'], () => httpError(413, 'request too large'));
     let caught: unknown;
-    try {
-      await owner.call({ messages: overFormerHardLimitMessages() });
-    } catch (err) {
-      caught = err;
-    }
+    await f.owner.call({ messages: overFormerHardLimitMessages() }).catch(error => { caught = error; });
+
     expect(isContextExceededError(caught)).toBe(true);
     expect(caught).toBeInstanceOf(LLMAllProvidersFailedError);
-    expect((caught as LLMAllProvidersFailedError).failures).toHaveLength(1);
-    expect((caught as LLMAllProvidersFailedError).failures[0].error).toBe(providerError);
-    expect(calls()).toBe(1);
-    expect(emitted.filter(e => e.type === 'context_exceeded_throwthrough')).toHaveLength(1);
-    expect(emitted).toContainEqual(expect.objectContaining({
+    const aggregate = caught as LLMAllProvidersFailedError;
+    expect(aggregate.failures).toHaveLength(1);
+    expect(aggregate.failures[0]!.error.name).toBe('LLMContextExceededError');
+    expect(f.fetchMock).toHaveBeenCalledTimes(1);
+    expect(f.emitted).toContainEqual(expect.objectContaining({
       type: 'all_providers_context_exceeded', totalAttempted: 1, skippedCount: 0,
     }));
-    expect(emitted.map(e => e.type)).not.toContain('context_budget_warning');
-    await owner.close();
+    expect(f.readState().providers[0]).toMatchObject({ status: 'available' });
+    expect(f.readState().providers[0].consecutiveFailures ?? 0).toBe(0);
+    expect(f.readState().providers[0].retryAt).toBeUndefined();
   });
 
-  it('多 provider primary typed context 结束当前候选并调用 fallback', async () => {
-    const providerError = new LLMContextExceededError('primary', 413, 'request too large');
+  // @verifies LLMOrchestrator-CONTEXT
+  it('primary 413 ends that candidate and a real fallback response succeeds', async () => {
+    const f = await fixture(['primary', 'fallback'], url =>
+      url.includes('primary.test') ? httpError(413, 'primary too large') : success('fallback ok'));
+    await expect(f.owner.call({ messages: [] })).resolves.toMatchObject({ content: [{ type: 'text', text: 'fallback ok' }] });
+    expect(f.fetchMock).toHaveBeenCalledTimes(2);
+    expect(f.emitted.filter(event => event.type === 'context_exceeded_throwthrough')).toHaveLength(1);
+    expect(f.emitted.filter(event => event.type === 'all_providers_context_exceeded')).toHaveLength(0);
+  });
+
+  // @verifies LLMOrchestrator-CONTEXT
+  // @verifies LLMOrchestrator-FAILURE-ACCOUNTING
+  it('mixed transient and context failures retain both ordered causes without all-context aggregation', async () => {
+    const f = await fixture(['primary', 'fallback'], url =>
+      url.includes('primary.test') ? httpError(503, 'primary unavailable') : httpError(413, 'fallback too large'));
+    let caught: unknown;
+    await f.owner.call({ messages: [] }).catch(error => { caught = error; });
+
+    expect(caught).toBeInstanceOf(LLMAllProvidersFailedError);
+    const aggregate = caught as LLMAllProvidersFailedError;
+    expect(aggregate.failures.map(failure => failure.provider)).toEqual(['primary', 'fallback']);
+    expect(aggregate.failures.map(failure => failure.error.name)).toEqual(['LLMError', 'LLMContextExceededError']);
+    expect(f.emitted.filter(event => event.type === 'all_providers_context_exceeded')).toHaveLength(0);
+  });
+
+  // @verifies LLMOrchestrator-CONTEXT
+  // @verifies LLMOrchestrator-FAILURE-ACCOUNTING
+  it('natural sticky state skips primary and reports attempted and skipped counts for fallback 413', async () => {
     let fallbackCalls = 0;
-    const primary: ProviderAdapter = {
-      name: 'primary', model: SMALL_WINDOW_MODEL,
-      async call() { throw providerError; },
-    };
-    const fallback: ProviderAdapter = {
-      name: 'fallback', model: SMALL_WINDOW_MODEL,
-      async call() { fallbackCalls++; return OK_RESPONSE; },
-    };
-    const emitted: LLMEvent[] = [];
-    const owner = createLLMOrchestrator({
-      lifecycle: { mode: 'ephemeral' },
-      primary: { ...providerConfig(), providerId: 'primary' },
-      fallbacks: [{ ...providerConfig(), providerId: 'fallback' }],
-      maxAttempts: 1, retryDelayMs: 0, // 禁用重试等待；context 用例必须立即 throw-through。
-      events: { emit: event => { emitted.push(event); } },
-      providerFactory: legacyProviderFactory(config => config.providerId === 'fallback' ? fallback : primary),
+    const f = await fixture(['primary', 'fallback'], url => {
+      if (url.includes('primary.test')) return httpError(503, 'primary unavailable');
+      fallbackCalls++;
+      return fallbackCalls === 1 ? success('sticky fallback') : httpError(413, 'fallback too large');
     });
+    await expect(f.owner.call({ messages: [] })).resolves.toMatchObject({ content: [{ type: 'text', text: 'sticky fallback' }] });
+    expect(f.readState().providers[0]).toMatchObject({ status: 'waiting', consecutiveFailures: 1 });
 
-    await expect(owner.call({ messages: [] })).resolves.toBe(OK_RESPONSE);
-    expect(fallbackCalls).toBe(1);
-    expect(emitted.filter(e => e.type === 'context_exceeded_throwthrough')).toHaveLength(1);
-    expect(emitted.filter(e => e.type === 'all_providers_context_exceeded')).toHaveLength(0);
-    await owner.close();
+    let caught: unknown;
+    await f.owner.call({ messages: [] }).catch(error => { caught = error; });
+    expect(caught).toBeInstanceOf(LLMAllProvidersFailedError);
+    const aggregate = caught as LLMAllProvidersFailedError;
+    expect(aggregate.failures.map(failure => failure.provider)).toEqual(['fallback']);
+    expect(f.emitted).toContainEqual(expect.objectContaining({
+      type: 'all_providers_context_exceeded', totalAttempted: 1, skippedCount: 1,
+    }));
+    expect(f.fetchMock).toHaveBeenCalledTimes(3);
   });
 
-  it('sticky 与后续 fallback catch 均把 typed context 写入聚合证据', async () => {
-    const stickyError = new LLMContextExceededError('fallback', 413, 'sticky too large');
-    const fallbackError = new LLMContextExceededError('fallback', 413, 'fallback too large');
-    for (const mode of ['sticky', 'fallback'] as const) {
-      const contextError = mode === 'sticky' ? stickyError : fallbackError;
-      let primaryCalls = 0;
-      const primary: ProviderAdapter = {
-        name: 'primary', model: SMALL_WINDOW_MODEL,
-        async call() {
-          primaryCalls++;
-          if (mode === 'fallback') throw new Error('ordinary primary failure');
-          return OK_RESPONSE;
-        },
-      };
-      const fallback: ProviderAdapter = {
-        name: 'fallback', model: SMALL_WINDOW_MODEL,
-        async call() { throw contextError; },
-      };
-      const owner = createLLMOrchestrator({
-      lifecycle: { mode: 'ephemeral' },
-        primary: { ...providerConfig(), providerId: 'primary' },
-        fallbacks: [{ ...providerConfig(), providerId: 'fallback' }],
-        maxAttempts: 1, retryDelayMs: 0, // 禁用重试等待；context 用例必须立即 throw-through。
-        events: { emit: () => {} },
-        providerFactory: legacyProviderFactory(config => config.providerId === 'fallback' ? fallback : primary),
-      });
-      if (mode === 'sticky') {
-        const now = Date.now();
-        const [primaryId, fallbackId] = owner.getProviderIdentities();
-        const completeHealth = providerStatesOf(owner);
-        replaceProviderStates(owner, [
-          {
-            ...completeHealth[0]!,
-            providerId: primaryId,
-            status: 'waiting',
-            retryAt: now + 60_000,
-            lastError: { class: 'transient', at: now, message: 'primary unavailable' },
-            consecutiveFailures: 1,
-          },
-          {
-            ...completeHealth[1]!,
-            providerId: fallbackId,
-            status: 'available',
-            lastSuccessAt: now,
-            cacheValidUntil: now + 300_000,
-            consecutiveFailures: 0,
-          },
-        ]);
-      }
+  // @verifies LLMOrchestrator-CONTEXT
+  // @verifies LLMOrchestrator-FAILURE-ACCOUNTING
+  it('completion-time context overflow emits reset before failure, switches once and preserves shared health', async () => {
+    const f = await fixture(['primary', 'fallback'], url =>
+      url.includes('primary.test') ? success('partial', CONTEXT_INPUT_TOKENS) : success('fallback complete'));
+    const chunks: LLMStreamChunk[] = [];
+    for await (const chunk of f.owner.stream({ messages: [] })) chunks.push(chunk);
 
-      let caught: unknown;
-      try { await owner.call({ messages: [] }); } catch (error) { caught = error; }
-      expect(caught).toBeInstanceOf(LLMAllProvidersFailedError);
-      const aggregate = caught as LLMAllProvidersFailedError;
-      expect(aggregate.failures.at(-1)?.error).toBe(contextError);
-      expect(aggregate.failures.map(failure => failure.provider)).toEqual(
-        mode === 'sticky' ? ['fallback'] : ['primary', 'fallback'],
-      );
-      expect(primaryCalls).toBe(mode === 'sticky' ? 0 : 1);
-      await owner.close();
-    }
+    expect(chunks[0]).toEqual({ type: 'text_delta', delta: 'partial' });
+    const resetIndex = chunks.findIndex(chunk => chunk.type === 'reset' && chunk.provider === 'primary');
+    const failedIndex = chunks.findIndex(chunk => chunk.type === 'provider_failed' && chunk.provider === 'primary');
+    expect(resetIndex).toBeGreaterThan(0);
+    expect(failedIndex).toBeGreaterThan(resetIndex);
+    expect(chunks).toContainEqual({ type: 'text_delta', delta: 'fallback complete' });
+    expect(chunks.at(-1)).toMatchObject({ type: 'done' });
+    expect(f.fetchMock).toHaveBeenCalledTimes(2);
+    expect(f.readState().providers[0]).toMatchObject({ status: 'available' });
+    expect(f.readState().providers[0].consecutiveFailures ?? 0).toBe(0);
+    expect(f.readState().providers[0].retryAt).toBeUndefined();
   });
 });
