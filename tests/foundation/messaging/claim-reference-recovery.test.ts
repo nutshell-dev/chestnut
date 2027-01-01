@@ -6,6 +6,8 @@ import { createOutboxReader, type OutboxReader } from '../../../src/foundation/m
 import { ClaimObservationPersistenceError, CLAIM_STALE_THRESHOLD_MS, type ClaimRecord } from '../../../src/foundation/messaging/claim-observation-store.js';
 import { ClaimRecordUnavailableError } from '../../../src/foundation/messaging/claim-record.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createAuditReader, createAuditWriter, type AuditRecord } from '../../../src/foundation/audit/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { captureCurrentProcessRef, decodeProcessRef, type ProcessRefCapture } from '../../../src/foundation/process-exec/index.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
@@ -18,7 +20,6 @@ const NOW = 1_700_000_000_000;
 const STALE_MS = CLAIM_STALE_THRESHOLD_MS + 1_000;
 const CLAIM_ID = '123e4567-e89b-42d3-a456-426614174000';
 const OTHER_CLAIM_ID = '223e4567-e89b-42d3-a456-426614174000';
-const noopAudit = { write: () => { /* reader audit is not under test */ } };
 const CAPTURE_EVIDENCE = {
   version: 1 as const,
   atMs: NOW - 2_000,
@@ -29,16 +30,32 @@ const CAPTURE_EVIDENCE = {
 };
 
 let root: string;
+let auditFs: NodeFileSystem;
+let audit: ReturnType<typeof createAuditWriter>;
 
 beforeEach(async () => {
   root = await createTrackedTempDir('claim-reference-recovery-');
+  auditFs = new NodeFileSystem({ baseDir: path.join(root, '_audit') });
+  audit = createAuditWriter(auditFs, 'audit.tsv', null);
   vi.spyOn(Date, 'now').mockReturnValue(NOW);
 });
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  await audit.disposeWithOutcome();
   await cleanupTempDir(root);
 });
+
+async function readAuditEvents(): Promise<AuditRecord[]> {
+  const reader = createAuditReader(auditFs, 'audit.tsv');
+  try {
+    const events: AuditRecord[] = [];
+    for await (const event of reader.read()) events.push(event);
+    return events;
+  } finally {
+    reader.close();
+  }
+}
 
 function dirs(channel: Channel) {
   if (channel === 'inbox') {
@@ -68,8 +85,8 @@ function makeFs(): FileSystem {
 function makeReader(channel: Channel, fs = makeFs()): InboxReader | OutboxReader {
   const layout = dirs(channel);
   return channel === 'inbox'
-    ? createInboxReader(fs, noopAudit, layout.clawDir)
-    : createOutboxReader({ clawRoot: layout.clawDir, fs, audit: noopAudit });
+    ? createInboxReader(fs, audit, layout.clawDir)
+    : createOutboxReader({ clawRoot: layout.clawDir, fs, audit });
 }
 
 async function initialize(channel: Channel, fs = makeFs()): Promise<unknown> {
@@ -219,6 +236,7 @@ async function persistenceFailure(promise: Promise<unknown>): Promise<ClaimObser
 }
 
 describe('mclaim_ process-reference recovery with real NodeFS', () => {
+  // @verifies Messaging-CAPTURE
   it.each(CHANNELS)('%s retains an over-age live v1 capture without using its lease', async channel => {
     const claim = await seedClaim(channel, liveCapture(), { stale: true });
 
@@ -276,6 +294,51 @@ describe('mclaim_ process-reference recovery with real NodeFS', () => {
     // transient OS-query evidence whose child PID cannot be reproduced by a second query.
     expect(decision.process).toStrictEqual(observation.process);
     expect(decision.decision).toEqual({ kind: 'reclaim', reason: 'process_gone' });
+    const events = await readAuditEvents();
+    const expectedAudit = channel === 'inbox' ? 'inbox_reconcile' : 'outbox_processing_orphan_cleaned';
+    expect(events.some(event => event.type === expectedAudit)).toBe(true);
+  });
+
+  // @verifies Messaging-BARRIER
+  it.each(CHANNELS.flatMap(channel => ([
+    { channel, event: 'process_observed', failure: 'throw' },
+    { channel, event: 'decision', failure: 'throw' },
+    { channel, event: 'decision', failure: 'committed_platform_limited' },
+    { channel, event: 'decision', failure: 'committed_durability_unknown' },
+  ] as const)))('$channel blocks recovery on $event $failure', async ({
+    channel,
+    event,
+    failure,
+  }) => {
+    const claim = await seedClaim(channel, capturedObservedAs('gone'));
+    const fs = makeFs();
+    const realWrite = fs.writeAtomic.bind(fs);
+    const storageError = Object.assign(new Error(`${channel} ${event} ${failure}`), { code: 'EIO' });
+    let faultHits = 0;
+    vi.spyOn(fs, 'writeAtomic').mockImplementation(async (targetPath, content) => {
+      if (targetPath.includes('-observations') && content.includes(`"event":"${event}"`)) {
+        faultHits += 1;
+        if (failure === 'throw') throw storageError;
+        await realWrite(targetPath, content);
+        return { kind: failure, error: storageError };
+      }
+      return realWrite(targetPath, content);
+    });
+
+    const error = await persistenceFailure(initialize(channel, fs));
+
+    expect(faultHits).toBe(1);
+    expect(error.pendingRecord.event).toBe(event);
+    expect(error.pendingRecord.rawName).toBe(claim.rawName);
+    expect(error.cause).toBe(storageError);
+    if (failure === 'throw') {
+      expect(error.writeResult).toBeUndefined();
+    } else {
+      expect(error.writeResult).toEqual({ kind: failure, error: storageError });
+    }
+    expect(await fsAsync.readFile(claim.sourcePath, 'utf8')).toBe(claim.content);
+    expect(await mdFiles(claim.sourceDir)).toEqual([claim.rawName]);
+    expect(await mdFiles(claim.pendingDir)).toEqual([]);
   });
 
   it.each(CHANNELS.flatMap(channel => ([
@@ -339,6 +402,7 @@ describe('mclaim_ process-reference recovery with real NodeFS', () => {
     },
   );
 
+  // @verifies Messaging-NO-FALLBACK
   it.each(CHANNELS.flatMap(channel => ([
     { channel, label: 'missing', writeRecord: false, issue: 'missing' },
     { channel, label: 'bad JSON', rawRecord: '{"version":1,', issue: 'invalid' },
@@ -385,6 +449,32 @@ describe('mclaim_ process-reference recovery with real NodeFS', () => {
       claim: { issue: error.issue },
     });
     expect(records[0].process).toBeUndefined();
+  });
+
+  it.each(CHANNELS)('%s rejects an unsafe originalName without reclaiming or downgrading', async channel => {
+    const claim = await seedClaim(channel, uncaptured('gone'), {
+      stale: true,
+      originalName: '../escape.md',
+    });
+
+    const error = await unavailable(initialize(channel));
+
+    expect(error.issue).toMatchObject({ kind: 'invalid' });
+    expect(error.issue.detail).toContain('originalName');
+    expect(error.raw).toBe(claim.raw);
+    expect(await fsAsync.readFile(claim.sourcePath, 'utf8')).toBe(claim.content);
+    expect(await mdFiles(claim.sourceDir)).toEqual([claim.rawName]);
+    expect(await mdFiles(claim.pendingDir)).toEqual([]);
+    const records = await observationRecords(channel);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      event: 'claim_observed',
+      claim: { raw: claim.raw, issue: error.issue },
+    });
+    if (channel === 'outbox') {
+      const events = await readAuditEvents();
+      expect(events.some(event => event.type === 'outbox_init_degraded')).toBe(true);
+    }
   });
 
   it.each(CHANNELS.flatMap(channel => ([
@@ -462,6 +552,7 @@ describe('mclaim_ process-reference recovery with real NodeFS', () => {
     }
   });
 
+  // @verifies Messaging-RECORD-FAIL
   it.each(CHANNELS)('%s preserves both claim read and observation storage errors', async channel => {
     const claim = await seedClaim(channel, uncaptured('unknown'), { stale: true });
     const fs = makeFs();
@@ -469,12 +560,18 @@ describe('mclaim_ process-reference recovery with real NodeFS', () => {
     const writeAtomic = fs.writeAtomic.bind(fs);
     const readError = Object.assign(new Error(`${channel} descriptor EIO`), { code: 'EIO' });
     const storageError = new Error(`${channel} observation storage failed`);
+    let readFaultHits = 0;
+    let writeFaultHits = 0;
     vi.spyOn(fs, 'read').mockImplementation(async targetPath => {
-      if (targetPath === claim.recordPath) throw readError;
+      if (targetPath === claim.recordPath) {
+        readFaultHits += 1;
+        throw readError;
+      }
       return read(targetPath);
     });
     vi.spyOn(fs, 'writeAtomic').mockImplementation(async (targetPath, content) => {
       if (targetPath.includes('-observations') && content.includes('"event":"claim_observed"')) {
+        writeFaultHits += 1;
         throw storageError;
       }
       return writeAtomic(targetPath, content);
@@ -482,6 +579,8 @@ describe('mclaim_ process-reference recovery with real NodeFS', () => {
 
     const error = await persistenceFailure(initialize(channel, fs));
 
+    expect(readFaultHits).toBe(1);
+    expect(writeFaultHits).toBe(1);
     expect(error.originalClaimReadError).toBe(readError);
     expect(error.cause).toBe(storageError);
     expect(error.entry).toBe(claim.rawName);
@@ -496,6 +595,8 @@ describe('mclaim_ process-reference recovery with real NodeFS', () => {
     });
     expect(await mdFiles(claim.sourceDir)).toEqual([claim.rawName]);
     expect(await mdFiles(claim.pendingDir)).toEqual([]);
+    const events = await readAuditEvents();
+    expect(events.some(event => event.type === 'messaging_recovery_io_failed')).toBe(true);
   });
 
   it('active inbox drain turns an unavailable descriptor into claim partial_failure', async () => {
@@ -528,8 +629,10 @@ describe('mclaim_ process-reference recovery with real NodeFS', () => {
     const writeAtomic = fs.writeAtomic.bind(fs);
     const list = vi.spyOn(fs, 'list');
     const storageError = new Error('active descriptor observation failed');
+    let faultHits = 0;
     vi.spyOn(fs, 'writeAtomic').mockImplementation(async (targetPath, content) => {
       if (targetPath.includes('-observations') && content.includes('"event":"claim_observed"')) {
+        faultHits += 1;
         throw storageError;
       }
       return writeAtomic(targetPath, content);
@@ -538,6 +641,7 @@ describe('mclaim_ process-reference recovery with real NodeFS', () => {
 
     const result = await reader.drainAndDeliver();
 
+    expect(faultHits).toBe(1);
     expect(result.kind).toBe('partial_failure');
     if (result.kind !== 'partial_failure' || result.stage !== 'claim') throw new Error('unreachable');
     expect(result.stage).toBe('claim');

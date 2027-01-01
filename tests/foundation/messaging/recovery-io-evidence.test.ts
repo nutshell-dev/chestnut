@@ -3,6 +3,8 @@ import * as fsAsync from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import * as path from 'node:path';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createAuditReader, createAuditWriter, type AuditRecord } from '../../../src/foundation/audit/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { encodeProcessEvidence } from '../../../src/foundation/process-exec/process-evidence.js';
 import {
@@ -24,42 +26,36 @@ import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
 type Channel = 'inbox' | 'outbox';
 type FaultOperation = 'list' | 'stat' | 'move' | 'read' | 'delete' | 'restore';
-type AuditEvent = [string, ...unknown[]];
 
 let root: string;
 let clawRoot: string;
 let fs: FileSystem;
+let auditFs: NodeFileSystem;
+let audit: ReturnType<typeof createAuditWriter>;
 
 beforeEach(async () => {
   root = await createTrackedTempDir('recovery-io-evidence-');
   clawRoot = path.join(root, 'claw');
   fs = createNoFsyncFileSystem(root);
+  auditFs = new NodeFileSystem({ baseDir: path.join(root, '_audit') });
+  audit = createAuditWriter(auditFs, 'audit.tsv', null);
 });
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  await audit.disposeWithOutcome();
   await cleanupTempDir(root);
 });
 
-function makeAudit(): {
-  audit: {
-    write: (type: string, ...columns: unknown[]) => void;
-    preview: (value: string) => string;
-    message: (value: string) => string;
-    summary: (value: string) => string;
-  };
-  events: AuditEvent[];
-} {
-  const events: AuditEvent[] = [];
-  return {
-    audit: {
-      write: (type, ...columns) => { events.push([type, ...columns]); },
-      preview: value => value,
-      message: value => value,
-      summary: value => value,
-    },
-    events,
-  };
+async function readAuditEvents(): Promise<AuditRecord[]> {
+  const reader = createAuditReader(auditFs, 'audit.tsv');
+  try {
+    const events: AuditRecord[] = [];
+    for await (const event of reader.read()) events.push(event);
+    return events;
+  } finally {
+    reader.close();
+  }
 }
 
 function dirs(channel: Channel): {
@@ -101,7 +97,7 @@ async function seedStage(channel: Channel): Promise<{ stagePath: string; targetP
   return { stagePath, targetPath: path.join(layout.pendingDir, 'msg.md') };
 }
 
-function init(channel: Channel, audit: ReturnType<typeof makeAudit>['audit']): Promise<InboxInitResult | OutboxInitResult> {
+function init(channel: Channel): Promise<InboxInitResult | OutboxInitResult> {
   return channel === 'inbox'
     ? createInboxReader(fs, audit, clawRoot).init()
     : createOutboxReader({ clawRoot, fs, audit }).init();
@@ -139,7 +135,6 @@ function expectCallerError(
 async function expectEvidence(options: {
   channel: Channel;
   sourceDir?: string;
-  events: AuditEvent[];
   error: unknown;
   operation: RecoveryIoOperation;
   stage: string;
@@ -164,15 +159,17 @@ async function expectEvidence(options: {
   } else {
     expect(record.rawName).toBe(options.rawName);
   }
-  const audit = options.events.find(event => event[0] === 'messaging_recovery_io_failed');
-  expect(audit).toBeDefined();
-  const column = String(audit?.[1]);
-  expect(column.startsWith('evidence=')).toBe(true);
-  const audited = JSON.parse(column.slice('evidence='.length)) as RecoveryIoEvidence;
+  const events = await readAuditEvents();
+  const auditedEvent = events.find(event => event.type === 'messaging_recovery_io_failed');
+  expect(auditedEvent).toBeDefined();
+  const column = auditedEvent?.cols.find(value => value.startsWith('evidence='));
+  expect(column?.startsWith('evidence=')).toBe(true);
+  const audited = JSON.parse(column!.slice('evidence='.length)) as RecoveryIoEvidence;
   expect(audited).toEqual(record.recovery);
   return record;
 }
 
+// @verifies Messaging-IO
 describe.each<Channel>(['inbox', 'outbox'])('%s recovery I/O evidence', channel => {
   it('persists list failure without inventing a filename and preserves lossless thrown facts', async () => {
     const layout = dirs(channel);
@@ -183,18 +180,22 @@ describe.each<Channel>(['inbox', 'outbox'])('%s recovery I/O evidence', channel 
     }) as Error & { self?: unknown };
     cause.parent = original;
     original.self = original;
+    const realList = fs.list.bind(fs);
+    let faultHits = 0;
     vi.spyOn(fs, 'list').mockImplementation(async targetPath => {
-      if (targetPath === layout.sourceDir) throw original;
-      return [];
+      if (targetPath === layout.sourceDir) {
+        faultHits += 1;
+        throw original;
+      }
+      return realList(targetPath);
     });
-    const { audit, events } = makeAudit();
 
-    const result = await init(channel, audit);
+    const result = await init(channel);
 
+    expect(faultHits).toBe(1);
     expectCallerError(result, original, 'list', layout.sourceDir);
     await expectEvidence({
       channel,
-      events,
       error: original,
       operation: 'list',
       stage: 'list',
@@ -206,18 +207,22 @@ describe.each<Channel>(['inbox', 'outbox'])('%s recovery I/O evidence', channel 
   it('returns stat failure and durably records operation/stat with the same path and code', async () => {
     const sourcePath = await seedClaim(channel);
     const original = Object.assign(new Error('stat denied'), { code: 'EACCES' });
+    const realStat = fs.stat.bind(fs);
+    let faultHits = 0;
     vi.spyOn(fs, 'stat').mockImplementation(async targetPath => {
-      if (targetPath === sourcePath) throw original;
-      throw new Error(`unexpected stat: ${targetPath}`);
+      if (targetPath === sourcePath) {
+        faultHits += 1;
+        throw original;
+      }
+      return realStat(targetPath);
     });
-    const { audit, events } = makeAudit();
 
-    const result = await init(channel, audit);
+    const result = await init(channel);
 
+    expect(faultHits).toBe(1);
     expectCallerError(result, original, 'read', sourcePath);
     await expectEvidence({
       channel,
-      events,
       error: original,
       operation: 'stat',
       stage: 'read',
@@ -228,6 +233,7 @@ describe.each<Channel>(['inbox', 'outbox'])('%s recovery I/O evidence', channel 
     expect(existsSync(path.join(dirs(channel).pendingDir, dirs(channel).originalName))).toBe(false);
   });
 
+  // @verifies Messaging-RESTART
   it('returns the original move failure, records it, and can recover after restart', async () => {
     const sourcePath = await seedClaim(channel);
     const original = Object.assign(new Error('move EIO'), { code: 'EIO' });
@@ -240,14 +246,13 @@ describe.each<Channel>(['inbox', 'outbox'])('%s recovery I/O evidence', channel 
       }
       return realMove(from, to);
     });
-    const { audit, events } = makeAudit();
 
-    const result = await init(channel, audit);
+    const result = await init(channel);
 
+    expect(injected).toBe(true);
     expectCallerError(result, original, 'move', sourcePath);
     const record = await expectEvidence({
       channel,
-      events,
       error: original,
       operation: 'move',
       stage: 'move',
@@ -259,7 +264,7 @@ describe.each<Channel>(['inbox', 'outbox'])('%s recovery I/O evidence', channel 
     expect(record.recovery?.targetPath).toMatch(/\.tmp_[0-9a-f]{8}_.+\.staging$/);
     expect(record.recovery?.completedActions).toEqual([]);
     move.mockRestore();
-    const restarted = await init(channel, makeAudit().audit);
+    const restarted = await init(channel);
     expect(restarted).toEqual({ kind: 'ready', recovered: 1 });
     await expect(fsAsync.readFile(
       path.join(dirs(channel).pendingDir, dirs(channel).originalName),
@@ -273,42 +278,51 @@ describe.each<Channel>(['inbox', 'outbox'])('%s recovery I/O evidence', channel 
       const { stagePath, targetPath } = await seedStage(channel);
       const original = Object.assign(new Error(`${operation} failed`), { code: 'EIO' });
       const failurePath = operation === 'restore' ? targetPath : stagePath;
+      let faultHits = 0;
       if (operation === 'read') {
         const realRead = fs.read.bind(fs);
         vi.spyOn(fs, 'read').mockImplementation(async target => {
-          if (target === stagePath) throw original;
+          if (target === stagePath) {
+            faultHits += 1;
+            throw original;
+          }
           return realRead(target);
         });
       } else if (operation === 'delete') {
         const realDelete = fs.deleteSync.bind(fs);
         vi.spyOn(fs, 'deleteSync').mockImplementation(target => {
-          if (target === stagePath) throw original;
+          if (target === stagePath) {
+            faultHits += 1;
+            throw original;
+          }
           realDelete(target);
         });
       } else {
         const realPublish = fs.writeExclusiveSync.bind(fs);
         vi.spyOn(fs, 'writeExclusiveSync').mockImplementation((target, content) => {
-          if (target === targetPath) throw original;
+          if (target === targetPath) {
+            faultHits += 1;
+            throw original;
+          }
           realPublish(target, content);
         });
       }
-      const { audit, events } = makeAudit();
 
       let thrown: unknown;
       let result: InboxInitResult | OutboxInitResult | undefined;
       try {
-        result = await init(channel, audit);
+        result = await init(channel);
       } catch (error) {
         thrown = error;
       }
 
+      expect(faultHits).toBe(1);
       if (channel === 'inbox') expect(thrown).toBe(original);
       else expectCallerError(result!, original, operation === 'read' ? 'read' : 'move', failurePath);
       const record = await expectEvidence({
         channel,
         sourceDir: dirs(channel).pendingDir,
-        events,
-        error: original,
+          error: original,
         operation,
         stage: channel === 'inbox'
           ? 'recover_stage'
@@ -325,26 +339,35 @@ describe.each<Channel>(['inbox', 'outbox'])('%s recovery I/O evidence', channel 
     },
   );
 
+  // @verifies Messaging-RECORD-FAIL
   it('delivers both recovery and record-write errors and stops subsequent recovery', async () => {
     const layout = dirs(channel);
     const original = Object.assign(new Error('list EIO'), { code: 'EIO' });
     const storage = Object.assign(new Error('evidence write failed'), { code: 'ENOSPC' });
+    const realList = fs.list.bind(fs);
+    let listFaultHits = 0;
     vi.spyOn(fs, 'list').mockImplementation(async targetPath => {
-      if (targetPath === layout.sourceDir) throw original;
-      return [];
+      if (targetPath === layout.sourceDir) {
+        listFaultHits += 1;
+        throw original;
+      }
+      return realList(targetPath);
     });
     const realWrite = fs.writeAtomic.bind(fs);
+    let writeFaultHits = 0;
     const write = vi.spyOn(fs, 'writeAtomic').mockImplementation(async (targetPath, content) => {
-      if (content.includes('"event":"recovery_io"')) throw storage;
+      if (content.includes('"event":"recovery_io"')) {
+        writeFaultHits += 1;
+        throw storage;
+      }
       return realWrite(targetPath, content);
     });
     const read = vi.spyOn(fs, 'read');
     const move = vi.spyOn(fs, 'move');
-    const { audit, events } = makeAudit();
 
     let thrown: unknown;
     try {
-      await init(channel, audit);
+      await init(channel);
     } catch (error) {
       thrown = error;
     }
@@ -359,7 +382,10 @@ describe.each<Channel>(['inbox', 'outbox'])('%s recovery I/O evidence', channel 
       operation: 'list', stage: 'list', path: layout.sourceDir, code: 'EIO',
     });
     expect(failure.pendingRecord).not.toHaveProperty('rawName');
-    expect(events.some(event => event[0] === 'messaging_recovery_io_failed')).toBe(true);
+    expect(listFaultHits).toBe(1);
+    expect(writeFaultHits).toBe(1);
+    const events = await readAuditEvents();
+    expect(events.some(event => event.type === 'messaging_recovery_io_failed')).toBe(true);
     expect(read).not.toHaveBeenCalled();
     expect(move).not.toHaveBeenCalled();
     expect(write).toHaveBeenCalledTimes(2);
@@ -368,17 +394,23 @@ describe.each<Channel>(['inbox', 'outbox'])('%s recovery I/O evidence', channel 
   it('treats an ENOENT stat race as source absence, not a recovery I/O failure', async () => {
     const sourcePath = await seedClaim(channel);
     const original = Object.assign(new Error('source vanished'), { code: 'ENOENT' });
+    const realStat = fs.stat.bind(fs);
+    let faultHits = 0;
     vi.spyOn(fs, 'stat').mockImplementation(async targetPath => {
-      if (targetPath === sourcePath) throw original;
-      throw new Error(`unexpected stat: ${targetPath}`);
+      if (targetPath === sourcePath) {
+        faultHits += 1;
+        throw original;
+      }
+      return realStat(targetPath);
     });
-    const { audit, events } = makeAudit();
 
-    const result = await init(channel, audit);
+    const result = await init(channel);
 
+    expect(faultHits).toBe(1);
     expect(result).toEqual({ kind: 'ready', recovered: 0 });
     expect(await recoveryRecords(dirs(channel).sourceDir)).toEqual([]);
-    expect(events.some(event => event[0] === 'messaging_recovery_io_failed')).toBe(false);
-    expect(events.some(event => event[0] === 'outbox_claim_failed')).toBe(false);
+    const events = await readAuditEvents();
+    expect(events.some(event => event.type === 'messaging_recovery_io_failed')).toBe(false);
+    expect(events.some(event => event.type === 'outbox_claim_failed')).toBe(false);
   });
 });

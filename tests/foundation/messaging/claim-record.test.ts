@@ -83,6 +83,7 @@ function load(rawName = RAW_NAME, channel: ClaimChannel = 'inbox') {
   return loadClaimDescriptor(fs, sourceDir, rawName, channel);
 }
 
+// @verifies Messaging-REFERENCE
 describe('loadClaimDescriptor', () => {
   it('preserves the exact raw JSON and every public/unknown field without decoding captured.value', async () => {
     const value = descriptor();
@@ -112,6 +113,24 @@ describe('loadClaimDescriptor', () => {
 
     expect(loaded.descriptor.capture).toEqual(capture);
     expect(loaded.descriptor.capture.evidence).toEqual(EVIDENCE);
+  });
+
+  it('loads an outbox record with exact raw JSON and unknown fields', async () => {
+    const value = descriptor({
+      channel: 'outbox',
+      unknownOutboxField: { retained: true },
+    });
+    const raw = `${JSON.stringify(value, null, 2)}\n`;
+    await writeRecord(value, raw);
+
+    const loaded = await load(RAW_NAME, 'outbox');
+
+    expect(loaded.recordPath).toBe(recordPath);
+    expect(loaded.raw).toBe(raw);
+    expect(loaded.descriptor).toEqual(value);
+    expect(loaded.descriptor.channel).toBe('outbox');
+    expect(loaded.descriptor.unknownDescriptorField).toEqual({ retained: ['complete', 1] });
+    expect(loaded.descriptor.unknownOutboxField).toEqual({ retained: true });
   });
 
   it('uses the actual custom sourceDir to derive the record path', async () => {
@@ -170,10 +189,20 @@ describe('loadClaimDescriptor', () => {
 
   it('classifies an I/O failure with code and the identical original cause', async () => {
     const cause = Object.assign(new Error('descriptor EIO'), { code: 'EIO' });
-    vi.spyOn(fs, 'read').mockRejectedValue(cause);
+    const realRead = fs.read.bind(fs);
+    let faultHits = 0;
+    const read = vi.spyOn(fs, 'read').mockImplementation(async targetPath => {
+      if (targetPath === recordPath) {
+        faultHits += 1;
+        throw cause;
+      }
+      return realRead(targetPath);
+    });
 
     const error = await catchUnavailable(load());
 
+    expect(faultHits).toBe(1);
+    expect(read).toHaveBeenCalledTimes(1);
     expect(error.issue).toMatchObject({ kind: 'io', code: 'EIO' });
     expect(error.issue.detail).toContain('descriptor EIO');
     expect(error.recordPath).toBe(recordPath);
@@ -181,6 +210,7 @@ describe('loadClaimDescriptor', () => {
     expect(error.cause).toBe(cause);
   });
 
+  // @verifies Messaging-INVALID
   it.each([
     ['future schema', { version: 2 }, 'unsupported'],
     ['invalid schema version', { version: '1' }, 'invalid'],
@@ -200,6 +230,7 @@ describe('loadClaimDescriptor', () => {
     expect(error.raw).toBe(raw);
   });
 
+  // @verifies Messaging-NO-FALLBACK
   it('rejects a valid record presented to the other channel', async () => {
     await writeRecord(descriptor({ channel: 'outbox' }));
 

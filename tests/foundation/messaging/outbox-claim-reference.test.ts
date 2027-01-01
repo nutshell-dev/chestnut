@@ -4,14 +4,15 @@ import * as path from 'node:path';
 import { createOutboxReader, type OutboxReader } from '../../../src/foundation/messaging/outbox-reader.js';
 import { encodeOutbox } from '../../../src/foundation/messaging/codec-outbox.js';
 import type { ClaimDescriptor } from '../../../src/foundation/messaging/claim-record.js';
-import * as claimRecordStore from '../../../src/foundation/messaging/claim-record-store.js';
+import { ClaimPreparationError } from '../../../src/foundation/messaging/claim-record-store.js';
 import type { OutboxMessage } from '../../../src/foundation/messaging/types.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createAuditReader, createAuditWriter, type AuditRecord } from '../../../src/foundation/audit/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import * as processExec from '../../../src/foundation/process-exec/index.js';
 import type {
   ProcessEvidence,
-  ProcessRef,
   ProcessRefCapture,
 } from '../../../src/foundation/process-exec/index.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
@@ -24,11 +25,6 @@ const EVIDENCE: ProcessEvidence = {
     { operation: 'capture', outcome: 'fixture', nested: { retained: [true, null, 3] } },
     { id: 0, type: 'Buffer', properties: [], bytesBase64: 'AAE=' },
   ],
-};
-const CAPTURED: ProcessRefCapture = {
-  kind: 'captured',
-  value: '{"version":0,"pid":123,"startTime":"fixture"}' as ProcessRef,
-  evidence: EVIDENCE,
 };
 const GONE: ProcessRefCapture = { kind: 'gone', evidence: EVIDENCE };
 const UNKNOWN: ProcessRefCapture = {
@@ -48,7 +44,8 @@ let doneDir: string;
 let failedDir: string;
 let fs: FileSystem;
 let reader: OutboxReader;
-let auditEvents: Array<[string, ...unknown[]]>;
+let auditFs: NodeFileSystem;
+let audit: ReturnType<typeof createAuditWriter>;
 
 beforeEach(async () => {
   root = await createTrackedTempDir('outbox-claim-reference-');
@@ -61,21 +58,27 @@ beforeEach(async () => {
     [pendingDir, processingDir, doneDir].map(dir => fsAsync.mkdir(dir, { recursive: true })),
   );
   fs = createNoFsyncFileSystem(root);
-  auditEvents = [];
-  reader = createOutboxReader({
-    clawRoot: clawDir,
-    fs,
-    audit: {
-      write: (event: string, ...cols: unknown[]) => { auditEvents.push([event, ...cols]); },
-    },
-  });
-  vi.spyOn(processExec, 'captureCurrentProcessRef').mockReturnValue(CAPTURED);
+  auditFs = new NodeFileSystem({ baseDir: path.join(root, '_audit') });
+  audit = createAuditWriter(auditFs, 'audit.tsv', null);
+  reader = createOutboxReader({ clawRoot: clawDir, fs, audit });
 });
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  await audit.disposeWithOutcome();
   await cleanupTempDir(root);
 });
+
+async function readAuditEvents(): Promise<AuditRecord[]> {
+  const auditReader = createAuditReader(auditFs, 'audit.tsv');
+  try {
+    const events: AuditRecord[] = [];
+    for await (const event of auditReader.read()) events.push(event);
+    return events;
+  } finally {
+    auditReader.close();
+  }
+}
 
 async function writeOriginal(originalName: string, id = 'message-1') {
   const message: OutboxMessage = {
@@ -125,54 +128,75 @@ async function readSoleRecord() {
   return readRecord(`mclaim_1_${directories[0].name}.md`);
 }
 
+async function expectLongUnicodeClaim(capture?: ProcessRefCapture): Promise<void> {
+  if (capture !== undefined) {
+    vi.spyOn(processExec, 'captureCurrentProcessRef').mockReturnValueOnce(capture);
+  }
+  const originalName = `消息-${'长'.repeat(60)}-🌰.md`;
+  const { raw, originalPath } = await writeOriginal(originalName);
+  const before = Date.now();
+
+  const claimed = await claim();
+  const after = Date.now();
+
+  const claimName = path.basename(claimed.claimPath);
+  expect(claimName).toMatch(CLAIM_NAME_RE);
+  expect(Buffer.byteLength(claimName)).toBeLessThan(Buffer.byteLength(originalName));
+  expect(claimed.claimPath).toBe(path.join('outbox/processing', claimName));
+  expect(claimed.filename).toBe(originalName);
+  expect(claimed.content).toBe(raw);
+  await expect(fsAsync.readFile(path.join(clawDir, claimed.claimPath), 'utf8')).resolves.toBe(raw);
+  await expect(fsAsync.access(originalPath)).rejects.toMatchObject({ code: 'ENOENT' });
+
+  const { claimId, descriptor } = await readRecord(claimName);
+  expect(descriptor).toEqual({
+    version: 1,
+    claimId,
+    channel: 'outbox',
+    originalName,
+    claimName,
+    createdAtMs: expect.any(Number),
+    capture: capture ?? descriptor.capture,
+  });
+  expect(descriptor.createdAtMs).toBeGreaterThanOrEqual(before);
+  expect(descriptor.createdAtMs).toBeLessThanOrEqual(after);
+  expect(descriptor.capture.evidence.version).toBe(1);
+  if (capture === undefined) expect(descriptor.capture.kind).toBe('captured');
+}
+
+// @verifies Messaging-OUT-CLAIM
 describe('OutboxReader claim references', () => {
+  it('claims a long Unicode original under a short mclaim name with a real current capture', async () => {
+    await expectLongUnicodeClaim();
+  });
+
   it.each([
-    ['captured', CAPTURED],
     ['gone', GONE],
     ['unknown', UNKNOWN],
-  ] as const)('claims a long Unicode original under a short mclaim name with the complete %s capture', async (_kind, capture) => {
-    vi.mocked(processExec.captureCurrentProcessRef).mockReturnValue(capture);
-    const originalName = `消息-${'长'.repeat(60)}-🌰.md`;
-    const { raw, originalPath } = await writeOriginal(originalName);
-    const before = Date.now();
-
-    const claimed = await claim();
-    const after = Date.now();
-
-    const claimName = path.basename(claimed.claimPath);
-    expect(claimName).toMatch(CLAIM_NAME_RE);
-    expect(Buffer.byteLength(claimName)).toBeLessThan(Buffer.byteLength(originalName));
-    expect(claimed.claimPath).toBe(path.join('outbox/processing', claimName));
-    expect(claimed.filename).toBe(originalName);
-    expect(claimed.content).toBe(raw);
-    await expect(fsAsync.readFile(path.join(clawDir, claimed.claimPath), 'utf8')).resolves.toBe(raw);
-    await expect(fsAsync.access(originalPath)).rejects.toMatchObject({ code: 'ENOENT' });
-
-    const { claimId, descriptor } = await readRecord(claimName);
-    expect(descriptor).toEqual({
-      version: 1,
-      claimId,
-      channel: 'outbox',
-      originalName,
-      claimName,
-      createdAtMs: expect.any(Number),
-      capture,
-    });
-    expect(descriptor.createdAtMs).toBeGreaterThanOrEqual(before);
-    expect(descriptor.createdAtMs).toBeLessThanOrEqual(after);
-    expect(descriptor.capture.evidence).toEqual(EVIDENCE);
+  ] as const)('claims a long Unicode original with a one-shot %s capture', async (_kind, capture) => {
+    await expectLongUnicodeClaim(capture);
   });
 
   it('rejects preparation failure before move instead of returning empty, race_lost, or io_error', async () => {
     const originalName = 'prepare-failure.md';
     const { raw, originalPath } = await writeOriginal(originalName);
-    const prepareError = new Error('claim record preparation failed');
-    const prepare = vi.spyOn(claimRecordStore, 'prepareClaimRecord').mockRejectedValue(prepareError);
+    const prepareError = Object.assign(new Error('claim record write EIO'), { code: 'EIO' });
+    const realWrite = fs.writeAtomic.bind(fs);
+    let faultHits = 0;
+    vi.spyOn(fs, 'writeAtomic').mockImplementation(async (targetPath, content) => {
+      if (targetPath.includes('-claims') && targetPath.endsWith(`${path.sep}record.json`)) {
+        faultHits += 1;
+        throw prepareError;
+      }
+      return realWrite(targetPath, content);
+    });
     const move = vi.spyOn(fs, 'move');
 
-    await expect(reader.claimNext()).rejects.toBe(prepareError);
+    const thrown = await reader.claimNext().catch((error: unknown) => error);
 
-    expect(prepare).toHaveBeenCalledWith(fs, processingDir, 'outbox', originalName);
+    expect(faultHits).toBe(1);
+    expect(thrown).toBeInstanceOf(ClaimPreparationError);
+    expect(thrown).toMatchObject({ stage: 'write_record', cause: prepareError });
     expect(move).not.toHaveBeenCalled();
     await expect(fsAsync.readFile(originalPath, 'utf8')).resolves.toBe(raw);
     expect(await mdFiles(processingDir)).toEqual([]);
@@ -199,11 +223,7 @@ describe('OutboxReader claim references', () => {
         await realMove(fromPath, toPath);
         if (fromPath === sourcePath) successfulClaimMoves += 1;
       });
-      return createOutboxReader({
-        clawRoot: clawDir,
-        fs: competingFs,
-        audit: { write: () => { /* audit is not under test */ } },
-      });
+      return createOutboxReader({ clawRoot: clawDir, fs: competingFs, audit });
     }
 
     const results = await Promise.all([
@@ -211,6 +231,7 @@ describe('OutboxReader claim references', () => {
       competingReader().claimNext(),
     ]);
 
+    expect(arrived).toBe(2);
     expect(results.map(result => result.status).sort()).toEqual(['claimed', 'race_lost']);
     expect(successfulClaimMoves).toBe(1);
     const winner = results.find((result): result is Claimed => result.status === 'claimed');
@@ -233,11 +254,9 @@ describe('OutboxReader claim references', () => {
       claimIds.map(claimId => `mclaim_1_${claimId}.md`).sort(),
     );
     for (const record of records) {
-      expect(record.descriptor).toMatchObject({
-        channel: 'outbox',
-        originalName,
-        capture: CAPTURED,
-      });
+      expect(record.descriptor).toMatchObject({ channel: 'outbox', originalName });
+      expect(record.descriptor.capture.kind).toBe('captured');
+      expect(record.descriptor.capture.evidence.version).toBe(1);
       await expect(fsAsync.readFile(record.recordPath, 'utf8')).resolves.toBe(record.raw);
     }
     expect(records.some(record => record.descriptor.claimName === path.basename(winner.claimPath))).toBe(true);
@@ -255,7 +274,9 @@ describe('OutboxReader claim references', () => {
     expect(path.basename(claimed.claimPath)).toMatch(CLAIM_NAME_RE);
     await expect(fsAsync.readFile(path.join(clawDir, claimed.claimPath), 'utf8')).resolves.toBe(raw);
     const { descriptor } = await readRecord(path.basename(claimed.claimPath));
-    expect(descriptor).toMatchObject({ originalName, capture: CAPTURED });
+    expect(descriptor).toMatchObject({ originalName });
+    expect(descriptor.capture.kind).toBe('captured');
+    expect(descriptor.capture.evidence.version).toBe(1);
   });
 
   it('restores the original pending name and retains the record when reading the new claim fails', async () => {
@@ -263,13 +284,18 @@ describe('OutboxReader claim references', () => {
     const { raw, originalPath } = await writeOriginal(originalName);
     const realRead = fs.read.bind(fs);
     const readError = Object.assign(new Error('EIO claimed read'), { code: 'EIO' });
+    let faultHits = 0;
     vi.spyOn(fs, 'read').mockImplementation(async targetPath => {
-      if (targetPath.startsWith(`${processingDir}${path.sep}`)) throw readError;
+      if (targetPath.startsWith(`${processingDir}${path.sep}`)) {
+        faultHits += 1;
+        throw readError;
+      }
       return realRead(targetPath);
     });
 
     const result = await reader.claimNext();
 
+    expect(faultHits).toBe(1);
     expect(result).toEqual({ status: 'io_error', error: expect.stringContaining('EIO claimed read') });
     expect(await mdFiles(processingDir)).toEqual([]);
     expect(await mdFiles(pendingDir)).toEqual([originalName]);
@@ -285,8 +311,10 @@ describe('OutboxReader claim references', () => {
     const realRead = fs.read.bind(fs);
     const readError = Object.assign(new Error('EIO claimed read'), { code: 'EIO' });
     const conflictingBytes = 'concurrent pending content';
+    let faultHits = 0;
     vi.spyOn(fs, 'read').mockImplementation(async targetPath => {
       if (targetPath.startsWith(`${processingDir}${path.sep}`)) {
+        faultHits += 1;
         await fsAsync.writeFile(originalPath, conflictingBytes, 'utf8');
         throw readError;
       }
@@ -295,6 +323,7 @@ describe('OutboxReader claim references', () => {
 
     const result = await reader.claimNext();
 
+    expect(faultHits).toBe(1);
     expect(result).toEqual({ status: 'io_error', error: expect.stringContaining('EIO claimed read') });
     expect(await mdFiles(processingDir)).toEqual([]);
     expect(await mdFiles(pendingDir)).toEqual([originalName]);
@@ -305,8 +334,10 @@ describe('OutboxReader claim references', () => {
     await expect(fsAsync.readFile(path.join(failedDir, failedFiles[0]), 'utf8')).resolves.toBe(raw);
     const { descriptor } = await readSoleRecord();
     expect(descriptor.originalName).toBe(originalName);
-    expect(auditEvents.some(event =>
-      event[0] === 'outbox_stage_quarantine' && String(event).includes('reason=conflict')
+    const events = await readAuditEvents();
+    expect(events.some(event =>
+      event.type === 'outbox_stage_quarantine'
+      && event.cols.some(column => column.includes('reason=conflict'))
     )).toBe(true);
   });
 
@@ -317,12 +348,18 @@ describe('OutboxReader claim references', () => {
     const realMove = fs.move.bind(fs);
     const readError = Object.assign(new Error('EIO claimed read'), { code: 'EIO' });
     const rollbackError = Object.assign(new Error('EPERM rollback'), { code: 'EPERM' });
+    let readFaultHits = 0;
+    let rollbackFaultHits = 0;
     vi.spyOn(fs, 'read').mockImplementation(async targetPath => {
-      if (targetPath.startsWith(`${processingDir}${path.sep}`)) throw readError;
+      if (targetPath.startsWith(`${processingDir}${path.sep}`)) {
+        readFaultHits += 1;
+        throw readError;
+      }
       return realRead(targetPath);
     });
     vi.spyOn(fs, 'move').mockImplementation(async (fromPath, toPath) => {
       if (fromPath.startsWith(`${processingDir}${path.sep}`) && toPath.includes('.staging')) {
+        rollbackFaultHits += 1;
         throw rollbackError;
       }
       return realMove(fromPath, toPath);
@@ -330,6 +367,8 @@ describe('OutboxReader claim references', () => {
 
     const result = await reader.claimNext();
 
+    expect(readFaultHits).toBe(1);
+    expect(rollbackFaultHits).toBe(1);
     expect(result.status).toBe('recovery_required');
     if (result.status !== 'recovery_required') throw new Error('unreachable');
     expect(result.readError).toContain('EIO claimed read');
@@ -365,8 +404,9 @@ describe('OutboxReader claim references', () => {
     await expect(fsAsync.readFile(path.join(doneDir, doneFiles[0]), 'utf8')).resolves.toBe(raw);
     await expect(fsAsync.readFile(recordPath, 'utf8')).resolves.toBe(recordRaw);
     const auditName = operation === 'done' ? 'outbox_delivered' : 'outbox_skipped';
-    expect(auditEvents.some(event =>
-      event[0] === auditName && String(event).includes(`file=${originalName}`)
+    const events = await readAuditEvents();
+    expect(events.some(event =>
+      event.type === auditName && event.cols.includes(`file=${originalName}`)
     )).toBe(true);
 
     await reader.init();

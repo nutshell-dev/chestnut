@@ -9,6 +9,7 @@ import type {
 } from '../../../src/foundation/messaging/claim-observation-store.js';
 import type { ClaimProcessFacts } from '../../../src/foundation/messaging/claim-process-observation.js';
 import { ClaimRecordUnavailableError } from '../../../src/foundation/messaging/claim-record.js';
+import { encodeRecoveryIoEvidence } from '../../../src/foundation/messaging/recovery-io-evidence.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import type { ProcessRef } from '../../../src/foundation/process-exec/index.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
@@ -104,6 +105,7 @@ async function readPersisted(): Promise<{
   };
 }
 
+// @verifies Messaging-STORE
 describe('ClaimObservationStore', () => {
   it('lazily creates no observation resources before the first record', () => {
     new ClaimObservationStore(fs, sourceDir);
@@ -159,6 +161,41 @@ describe('ClaimObservationStore', () => {
     expect(persisted.records[0].process).toEqual(PROCESS);
   });
 
+  it('keeps independent attempt directories and per-attempt sequences on one source', async () => {
+    const first = new ClaimObservationStore(fs, sourceDir);
+    const second = new ClaimObservationStore(fs, sourceDir);
+
+    await first.recordObservation(observationInput());
+    await second.recordObservation(observationInput());
+    await first.recordDecision(decisionInput());
+    await second.recordDecision(decisionInput());
+
+    const observationDir = `${sourceDir}-observations`;
+    const indexNames = (await fsAsync.readdir(observationDir))
+      .filter(name => name.endsWith('.json'))
+      .sort();
+    expect(indexNames).toHaveLength(2);
+    const attempts = await Promise.all(indexNames.map(async indexName => {
+      const attemptId = path.basename(indexName, '.json');
+      const index = JSON.parse(await fsAsync.readFile(path.join(observationDir, indexName), 'utf8')) as {
+        attemptId: string;
+        sourceDir: string;
+      };
+      const recordNames = (await fsAsync.readdir(path.join(observationDir, attemptId))).sort();
+      const records = await Promise.all(recordNames.map(async name =>
+        JSON.parse(await fsAsync.readFile(path.join(observationDir, attemptId, name), 'utf8')) as ClaimRecord));
+      return { attemptId, index, recordNames, records };
+    }));
+    expect(attempts[0].attemptId).not.toBe(attempts[1].attemptId);
+    for (const attempt of attempts) {
+      expect(attempt.index).toMatchObject({ attemptId: attempt.attemptId, sourceDir });
+      expect(attempt.recordNames).toEqual(['000001.json', '000002.json']);
+      expect(attempt.records.map(record => record.sequence)).toEqual([1, 2]);
+      expect(attempt.records.every(record => record.attemptId === attempt.attemptId)).toBe(true);
+    }
+  });
+
+  // @verifies Messaging-ANCESTOR
   it('fsyncs first-created multi-level ancestors before writing the index', async () => {
     const sync = vi.spyOn(fs, 'syncSync');
     const write = vi.spyOn(fs, 'writeAtomic');
@@ -211,6 +248,37 @@ describe('ClaimObservationStore', () => {
     expect(write).not.toHaveBeenCalled();
   });
 
+  it('retains an outer newly-created ancestor fsync failure and poisons the store', async () => {
+    sourceDir = path.join(root, 'deep/nested/inflight');
+    const observationDir = `${sourceDir}-observations`;
+    const outerParent = path.dirname(observationDir);
+    const cause = Object.assign(new Error('outer ancestor fsync failed'), { code: 'EIO' });
+    const realSync = fs.syncSync.bind(fs);
+    let faultHits = 0;
+    vi.spyOn(fs, 'syncSync').mockImplementation(targetPath => {
+      if (targetPath === outerParent) {
+        faultHits += 1;
+        throw cause;
+      }
+      realSync(targetPath);
+    });
+    const write = vi.spyOn(fs, 'writeAtomic');
+    const store = new ClaimObservationStore(fs, sourceDir);
+
+    const error = await catchPersistenceError(store.recordObservation(observationInput()));
+
+    expect(faultHits).toBe(1);
+    expect(error.stage).toBe('claim_directory');
+    expect(error.targetPath).toBe(outerParent);
+    expect(error.cause).toBe(cause);
+    expect(error.recordPath).toContain(observationDir);
+    expect(write).not.toHaveBeenCalled();
+    expect(existsSync(error.recordPath)).toBe(false);
+    expect(existsSync(path.join(observationDir, `${error.pendingRecord.attemptId}.json`))).toBe(false);
+    await expect(store.recordDecision(decisionInput())).rejects.toBe(error);
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it('preserves the pending decision, both errors, and poisons the store after a record throw', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(NOW);
     const originalStatError = Object.assign(new Error('stat EIO'), { code: 'EIO', detail: 'original' });
@@ -252,6 +320,42 @@ describe('ClaimObservationStore', () => {
     expect(error.message).toContain('write_record');
     expect(error.message).toContain(error.recordPath);
     await expect(store.recordObservation(observationInput())).rejects.toBe(error);
+    expect(write).toHaveBeenCalledTimes(2);
+  });
+
+  // @verifies Messaging-RECORD-FAIL
+  it('retains both original recovery and recovery-record write errors', async () => {
+    const originalRecoveryError = Object.assign(new Error('original recovery EIO'), { code: 'EIO' });
+    const writeError = Object.assign(new Error('recovery record write failed'), { code: 'ENOSPC' });
+    const realWrite = fs.writeAtomic.bind(fs);
+    let faultHits = 0;
+    const write = vi.spyOn(fs, 'writeAtomic').mockImplementation(async (targetPath, content) => {
+      if (content.includes('"event":"recovery_io"')) {
+        faultHits += 1;
+        throw writeError;
+      }
+      return realWrite(targetPath, content);
+    });
+    const store = new ClaimObservationStore(fs, sourceDir);
+    const recovery = encodeRecoveryIoEvidence({
+      operation: 'read',
+      stage: 'recover_stage',
+      path: path.join(sourceDir, RAW_NAME),
+      error: originalRecoveryError,
+    });
+
+    const error = await catchPersistenceError(store.recordRecoveryIo({
+      rawName: RAW_NAME,
+      originalName: ORIGINAL_NAME,
+      recovery,
+    }, { originalRecoveryError }));
+
+    expect(faultHits).toBe(1);
+    expect(error.originalRecoveryError).toBe(originalRecoveryError);
+    expect(error.cause).toBe(writeError);
+    expect(error.stage).toBe('write_record');
+    expect(error.pendingRecord.event).toBe('recovery_io');
+    expect(error.pendingRecord.recovery).toEqual(recovery);
     expect(write).toHaveBeenCalledTimes(2);
   });
 
@@ -465,7 +569,7 @@ describe('ClaimObservationStore claim record evidence', () => {
     const originalClaimReadError = makeClaimReadError();
     const writeError = new Error('claim issue record write failed');
     const realWrite = fs.writeAtomic.bind(fs);
-    vi.spyOn(fs, 'writeAtomic')
+    const write = vi.spyOn(fs, 'writeAtomic')
       .mockImplementationOnce(async (targetPath, content) => realWrite(targetPath, content))
       .mockRejectedValueOnce(writeError);
     const store = new ClaimObservationStore(fs, sourceDir);
@@ -486,6 +590,7 @@ describe('ClaimObservationStore claim record evidence', () => {
       claim: CLAIM,
     });
     expect(error.pendingRecord).not.toHaveProperty('process');
+    expect(write).toHaveBeenCalledTimes(2);
   });
 
   it.each([

@@ -1,80 +1,74 @@
-/**
- * Phase 1781: InboxReader.init() typed recovery outcome (InboxInitResult).
- *
- * 覆盖 `_reconcileInflight` 各失败出口的 typed 传播：
- * - ready：零恢复 / stale claim 恢复计数
- * - degraded stage='list'：inflight list 失败（保留原始 error，无 entry identity）
- * - degraded stage='read'：entry stat 失败（保留 entry identity + 原始 error，其余 entry 继续处置）
- * - degraded stage='move'：restore move 失败（entry 留 inflight/ 原处，不伪造 ready）
- */
-
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import * as fsAsync from 'fs/promises';
-import * as path from 'path';
-import { tmpdir } from 'os';
-import { randomUUID } from 'crypto';
-import { createInboxReader, InboxReader } from '../../../src/foundation/messaging/index.js';
-import { CLAIM_STALE_THRESHOLD_MS } from '../../../src/foundation/messaging/claim-observation-store.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fsAsync from 'node:fs/promises';
+import * as path from 'node:path';
+import { createInboxReader } from '../../../src/foundation/messaging/index.js';
+import {
+  CLAIM_STALE_THRESHOLD_MS,
+  ClaimObservationPersistenceError,
+  type ClaimRecord,
+} from '../../../src/foundation/messaging/claim-observation-store.js';
 import type { InboxInitResult } from '../../../src/foundation/messaging/index.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
-import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
-
-function makeAudit() {
-  const events: Array<[string, ...unknown[]]> = [];
-  return {
-    audit: { write: (t: string, ...c: unknown[]) => { events.push([t, ...c]); }, preview: (s: string) => s, message: (s: string) => s, summary: (s: string) => s },
-    events,
-  };
-}
+import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createAuditReader, createAuditWriter, type AuditRecord } from '../../../src/foundation/audit/index.js';
+import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
 function makeErrno(code: string, message: string): NodeJS.ErrnoException {
-  const e = new Error(message) as NodeJS.ErrnoException;
-  e.code = code;
-  return e;
+  const error = new Error(message) as NodeJS.ErrnoException;
+  error.code = code;
+  return error;
 }
 
-describe('InboxReader.init() InboxInitResult (phase 1781)', () => {
+describe('InboxReader.init() InboxInitResult', () => {
   let root: string;
   let pendingDir: string;
-  let doneDir: string;
-  let failedDir: string;
   let inflightDir: string;
-  let fs: FileSystem;
+  let fs: NodeFileSystem;
+  let auditFs: NodeFileSystem;
+  let audit: ReturnType<typeof createAuditWriter>;
 
   beforeEach(async () => {
-    // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
-    root = path.join(tmpdir(), `inbox-init-result-${randomUUID()}`);
+    root = await createTrackedTempDir('inbox-init-result-');
     pendingDir = path.join(root, 'inbox/pending');
-    doneDir = path.join(root, 'inbox/done');
-    failedDir = path.join(root, 'inbox/failed');
     inflightDir = path.join(root, 'inbox/inflight');
     await fsAsync.mkdir(pendingDir, { recursive: true });
-    await fsAsync.mkdir(doneDir, { recursive: true });
-    await fsAsync.mkdir(failedDir, { recursive: true });
+    await fsAsync.mkdir(path.join(root, 'inbox/done'), { recursive: true });
+    await fsAsync.mkdir(path.join(root, 'inbox/failed'), { recursive: true });
     await fsAsync.mkdir(inflightDir, { recursive: true });
-    fs = createNoFsyncFileSystem(root);
+    fs = new NodeFileSystem({ baseDir: root });
+    auditFs = new NodeFileSystem({ baseDir: path.join(root, '_audit') });
+    audit = createAuditWriter(auditFs, 'audit.tsv', null);
   });
 
   afterEach(async () => {
-    await fsAsync.rm(root, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
+    vi.restoreAllMocks();
+    await audit.disposeWithOutcome();
+    await cleanupTempDir(root);
   });
 
-  function makeReader(overrideFs?: FileSystem) {
-    const { audit, events } = makeAudit();
-    const reader = createInboxReader(overrideFs ?? fs, audit, root);
-    return { reader, events };
+  function makeReader(overrideFs: FileSystem = fs) {
+    return createInboxReader(overrideFs, audit, root);
   }
 
-  /** Stage a stale-claim inflight file (dead lease startTime=0 + old mtime). */
+  async function readEvents(): Promise<AuditRecord[]> {
+    const reader = createAuditReader(auditFs, 'audit.tsv');
+    try {
+      const events: AuditRecord[] = [];
+      for await (const event of reader.read()) events.push(event);
+      return events;
+    } finally {
+      reader.close();
+    }
+  }
+
   async function stageStaleInflight(leaseName: string, content = 'body'): Promise<string> {
-    const p = path.join(inflightDir, leaseName);
-    await fsAsync.writeFile(p, content);
+    const sourcePath = path.join(inflightDir, leaseName);
+    await fsAsync.writeFile(sourcePath, content);
     const old = new Date(Date.now() - CLAIM_STALE_THRESHOLD_MS * 2);
-    await fsAsync.utimes(p, old, old);
-    return p;
+    await fsAsync.utimes(sourcePath, old, old);
+    return sourcePath;
   }
 
-  /** Proxy fs overriding one method; all others delegate (phase 931 既有 pattern)。 */
   function wrapFs(overrides: Record<string, unknown>): FileSystem {
     return new Proxy(fs, {
       get(target, prop) {
@@ -84,108 +78,225 @@ describe('InboxReader.init() InboxInitResult (phase 1781)', () => {
     }) as unknown as FileSystem;
   }
 
+  async function stagedRecoveryRecords(): Promise<ClaimRecord[]> {
+    const observationDir = `${pendingDir}-observations`;
+    const records: ClaimRecord[] = [];
+    for (const entry of await fsAsync.readdir(observationDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const attemptDir = path.join(observationDir, entry.name);
+      for (const name of await fsAsync.readdir(attemptDir)) {
+        if (!name.endsWith('.json')) continue;
+        const record = JSON.parse(await fsAsync.readFile(path.join(attemptDir, name), 'utf8')) as ClaimRecord;
+        if (record.event === 'recovery_io') records.push(record);
+      }
+    }
+    return records;
+  }
+
   it('ready: empty inflight → recovered=0', async () => {
-    const { reader } = makeReader();
-    const result = await reader.init();
+    const result = await makeReader().init();
     expect(result).toEqual({ kind: 'ready', recovered: 0 } satisfies InboxInitResult);
   });
 
   it('ready: stale claim reclaimed → recovered=1, file back in pending', async () => {
-    await stageStaleInflight('99999_0_msg-stale.md');
-    const { reader, events } = makeReader();
-    const result = await reader.init();
+    await stageStaleInflight('99999999_0_msg-stale.md');
+
+    const result = await makeReader().init();
+
     expect(result).toEqual({ kind: 'ready', recovered: 1 } satisfies InboxInitResult);
     expect(await fsAsync.readdir(inflightDir)).toHaveLength(0);
     expect(await fsAsync.readdir(pendingDir)).toContain('msg-stale.md');
-    expect(events.some(e => e[0] === 'inbox_reconcile')).toBe(true);
+    const events = await readEvents();
+    expect(events.some(event => event.type === 'inbox_reconcile')).toBe(true);
   });
 
   it('degraded stage=list: inflight list 失败 → 保留原始 error、无 entry identity', async () => {
     const boom = makeErrno('EACCES', 'permission denied');
+    let faultHits = 0;
     const errFs = wrapFs({
       list: async (dir: string) => {
-        if (dir === inflightDir) throw boom;
+        if (dir === inflightDir) {
+          faultHits += 1;
+          throw boom;
+        }
         return fs.list(dir);
       },
     });
-    const { reader, events } = makeReader(errFs);
-    const result = await reader.init();
+
+    const result = await makeReader(errFs).init();
+
+    expect(faultHits).toBe(1);
     expect(result.kind).toBe('degraded');
     if (result.kind !== 'degraded') throw new Error('unreachable');
     expect(result.stage).toBe('list');
     expect(result.entry).toBeUndefined();
     expect(result.error).toBe(boom);
     expect(result.recovered).toBe(0);
-    expect(events.some(e => e[0] === 'inbox_list_failed')).toBe(true);
+    const events = await readEvents();
+    expect(events.some(event => event.type === 'inbox_list_failed')).toBe(true);
   });
 
+  // @verifies Messaging-RESTART
   it('degraded stage=read: legacy entry stat 失败 → entry identity 保留，其余 entry 继续恢复', async () => {
-    // legacy 格式（无 pid lease 前缀）走 mtime stat 分支
     const legacyPath = path.join(inflightDir, 'legacy-no-lease.md');
     await fsAsync.writeFile(legacyPath, 'legacy body');
-    await stageStaleInflight('99999_0_msg-ok.md');
+    await stageStaleInflight('99999999_0_msg-ok.md');
     const boom = makeErrno('EACCES', 'stat denied');
+    let faultHits = 0;
     const errFs = wrapFs({
-      stat: async (p: string) => {
-        if (p === legacyPath) throw boom;
-        return fs.stat(p);
+      stat: async (targetPath: string) => {
+        if (targetPath === legacyPath) {
+          faultHits += 1;
+          throw boom;
+        }
+        return fs.stat(targetPath);
       },
     });
-    const { reader, events } = makeReader(errFs);
-    const result = await reader.init();
+
+    const result = await makeReader(errFs).init();
+
+    expect(faultHits).toBe(1);
     expect(result.kind).toBe('degraded');
     if (result.kind !== 'degraded') throw new Error('unreachable');
     expect(result.stage).toBe('read');
     expect(result.entry).toBe('legacy-no-lease.md');
     expect(result.error).toBe(boom);
-    // 其余 entry 不受连坐：stale claim 正常恢复
     expect(result.recovered).toBe(1);
     expect(await fsAsync.readdir(pendingDir)).toContain('msg-ok.md');
-    // 失败 entry 留在 inflight/ 原处（不丢、不重复处置）
     expect(await fsAsync.readdir(inflightDir)).toContain('legacy-no-lease.md');
-    expect(events.some(e => e[0] === 'inbox_move_failed' && e.slice(1).some(c => String(c).includes('reconcile_stat')))).toBe(true);
+    const events = await readEvents();
+    expect(events.some(event =>
+      event.type === 'inbox_move_failed'
+      && event.cols.some(column => column.includes('reconcile_stat'))
+    )).toBe(true);
   });
 
   it('degraded stage=move: restore move 失败 → entry 留 inflight/，不伪造 ready', async () => {
-    const staged = await stageStaleInflight('99999_0_msg-move.md');
+    const staged = await stageStaleInflight('99999999_0_msg-move.md');
     const boom = makeErrno('EIO', 'move failed');
+    let faultHits = 0;
     const errFs = wrapFs({
-      move: async (src: string, dst: string) => {
-        if (src === staged) throw boom;
-        return fs.move(src, dst);
+      move: async (source: string, target: string) => {
+        if (source === staged) {
+          faultHits += 1;
+          throw boom;
+        }
+        return fs.move(source, target);
       },
     });
-    const { reader, events } = makeReader(errFs);
-    const result = await reader.init();
+
+    const result = await makeReader(errFs).init();
+
+    expect(faultHits).toBe(1);
     expect(result.kind).toBe('degraded');
     if (result.kind !== 'degraded') throw new Error('unreachable');
     expect(result.stage).toBe('move');
-    expect(result.entry).toBe('99999_0_msg-move.md');
+    expect(result.entry).toBe('99999999_0_msg-move.md');
     expect(result.error).toBe(boom);
     expect(result.recovered).toBe(0);
-    // 未恢复 entry 保留在 inflight/ 原处
-    expect(await fsAsync.readdir(inflightDir)).toContain('99999_0_msg-move.md');
+    expect(await fsAsync.readdir(inflightDir)).toContain('99999999_0_msg-move.md');
     expect(await fsAsync.readdir(pendingDir)).not.toContain('msg-move.md');
-    expect(events.some(e => e[0] === 'inbox_move_failed' && e.slice(1).some(c => String(c).includes('reconcile_pending')))).toBe(true);
+    const events = await readEvents();
+    expect(events.some(event =>
+      event.type === 'inbox_move_failed'
+      && event.cols.some(column => column.includes('reconcile_pending'))
+    )).toBe(true);
   });
 
   it('degraded 后重试幂等：故障消除后再次 init → ready 且完成恢复', async () => {
-    const staged = await stageStaleInflight('99999_0_msg-retry.md');
+    const staged = await stageStaleInflight('99999999_0_msg-retry.md');
     const boom = makeErrno('EIO', 'transient move failure');
     let fail = true;
+    let faultHits = 0;
     const errFs = wrapFs({
-      move: async (src: string, dst: string) => {
-        if (fail && src === staged) throw boom;
-        return fs.move(src, dst);
+      move: async (source: string, target: string) => {
+        if (fail && source === staged) {
+          faultHits += 1;
+          throw boom;
+        }
+        return fs.move(source, target);
       },
     });
-    const { reader } = makeReader(errFs);
+    const reader = makeReader(errFs);
+
     const first = await reader.init();
     expect(first.kind).toBe('degraded');
     fail = false;
     const second = await reader.init();
+
+    expect(faultHits).toBe(1);
     expect(second).toEqual({ kind: 'ready', recovered: 1 } satisfies InboxInitResult);
     expect(await fsAsync.readdir(inflightDir)).toHaveLength(0);
     expect(await fsAsync.readdir(pendingDir)).toContain('msg-retry.md');
+  });
+
+  // @verifies Messaging-BARRIER
+  it('blocks init on a decision record failure while retaining completed recovery', async () => {
+    await stageStaleInflight('99999999_0_msg-first.md', 'first body');
+    const secondPath = await stageStaleInflight('99999999_0_msg-second.md', 'second body');
+    const writeError = makeErrno('ENOSPC', 'decision observation write failed');
+    const realWrite = fs.writeAtomic.bind(fs);
+    let faultHits = 0;
+    vi.spyOn(fs, 'writeAtomic').mockImplementation(async (targetPath, content) => {
+      if (content.includes('"event":"decision"') && content.includes('"originalName":"msg-second.md"')) {
+        faultHits += 1;
+        throw writeError;
+      }
+      return realWrite(targetPath, content);
+    });
+
+    let thrown: unknown;
+    try {
+      await makeReader().init();
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(faultHits).toBe(1);
+    expect(thrown).toBeInstanceOf(ClaimObservationPersistenceError);
+    const failure = thrown as ClaimObservationPersistenceError;
+    expect(failure.cause).toBe(writeError);
+    expect(failure.pendingRecord).toMatchObject({
+      event: 'decision',
+      originalName: 'msg-second.md',
+      rawName: '99999999_0_msg-second.md',
+    });
+    expect(await fsAsync.readFile(path.join(pendingDir, 'msg-first.md'), 'utf8')).toBe('first body');
+    expect(await fsAsync.readFile(secondPath, 'utf8')).toBe('second body');
+    expect(await fsAsync.readdir(pendingDir)).toEqual(['msg-first.md']);
+    expect(await fsAsync.readdir(inflightDir)).toEqual(['99999999_0_msg-second.md']);
+  });
+
+  it('throws a staging read failure and persists recovery I/O evidence', async () => {
+    const stagePath = path.join(pendingDir, '.tmp_deadbeef_staged.md.staging');
+    await fsAsync.writeFile(stagePath, 'staged body');
+    const readError = makeErrno('EIO', 'staging read failed');
+    const realRead = fs.read.bind(fs);
+    let faultHits = 0;
+    vi.spyOn(fs, 'read').mockImplementation(async targetPath => {
+      if (targetPath === stagePath) {
+        faultHits += 1;
+        throw readError;
+      }
+      return realRead(targetPath);
+    });
+
+    await expect(makeReader().init()).rejects.toBe(readError);
+
+    expect(faultHits).toBe(1);
+    const records = await stagedRecoveryRecords();
+    expect(records).toHaveLength(1);
+    expect(records[0].recovery).toMatchObject({
+      operation: 'read',
+      stage: 'recover_stage',
+      path: stagePath,
+      code: 'EIO',
+    });
+    expect(records[0].rawName).toBe(path.basename(stagePath));
+    const events = await readEvents();
+    expect(events.some(event =>
+      event.type === 'messaging_recovery_io_failed'
+      && event.cols.some(column => column.includes(stagePath))
+    )).toBe(true);
   });
 });
