@@ -1,203 +1,217 @@
-import { legacyProviderFactory } from './provider-test-fixtures.js';
-/**
- * phase 686 Step B: getProviderInfo() 改返「正在流的 provider」
- *
- * 反向测试 ≥3 项：
- * - 流式中（首 chunk yield 后、stream 未完）getProviderInfo 返当前 adapter info（含正确 isFallback）
- * - 流式结束后 getProviderInfo 返 lastSuccessProvider（既有语义不破）
- * - failover 中（fallback 接管首 chunk 时）getProviderInfo 返 fallback adapter info + isFallback=true
- *   （这是修复目标：之前会返上一轮的 lastSuccessProvider）
- */
-
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LLMOrchestratorImpl } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
 import type {
   LLMEventSink,
   LLMEvent,
+  LLMStreamChunk,
 } from '../../../src/foundation/llm-orchestrator/types.js';
-import type { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
-type ProviderAdapter = llmProviderCall.ProviderAdapter;
+import { LLM_PROVIDER_SELECTION_TTL_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
+import { createProviderInputFactory } from '../../../src/foundation/llm-provider/provider-factory.js';
+import type { ProviderInput } from '../../../src/foundation/llm-provider/provider-connection.js';
+import { providerEntryId } from './provider-test-fixtures.js';
 import { providerStatesOf, lastSuccessProviderOf } from './test-internals.js';
 
-function createMockSink() {
-  const emitted: LLMEvent[] = [];
-  const sink: LLMEventSink = {
-    emit(event: LLMEvent) { emitted.push(event); }
+const providerFactory = createProviderInputFactory({});
+const owners: LLMOrchestratorImpl[] = [];
+
+function candidate(name: string, displayName = name) {
+  const input: ProviderInput = {
+    baseUrl: `https://${name}.test/v1`,
+    model: 'gpt-4o-mini',
+    protocol: 'openai-responses',
+    authentication: { kind: 'api_key', value: `key-${name}` },
   };
-  return { sink, emitted };
+  return { entryId: providerEntryId(name), input, callDefaults: {}, displayName };
 }
 
-function buildOrchestrator(primary: ProviderAdapter, fallbacks: ProviderAdapter[]) {
-  const { sink } = createMockSink();
-  const orchestrator = new LLMOrchestratorImpl({
-      lifecycle: { mode: 'ephemeral' },
-    primary: { providerId: primary.name, authentication: { kind: 'api_key' as const, value: 'k', identity: 'k' }, model: primary.model, apiFormat: 'anthropic' as const },
-    fallbacks: fallbacks.map(fb => ({ providerId: fb.name, authentication: { kind: 'api_key' as const, value: 'k', identity: 'k' }, model: fb.model, apiFormat: 'anthropic' as const })),
-    maxAttempts: 1,
-    retryDelayMs: 0, // 禁用重试等待；本 fixture 只测 streaming 身份。
-    events: sink,
-    providerFactory: legacyProviderFactory(config => [primary, ...fallbacks].find(adapter =>
-      adapter.name === config.providerId && adapter.model === config.model)!),
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+function outputItem(text: string) {
+  return {
+    type: 'message', id: 'msg_1', role: 'assistant', status: 'completed',
+    content: [{ type: 'output_text', text, annotations: [] }],
+  };
+}
+
+function frames(text: string, complete: boolean): unknown[] {
+  const item = outputItem(text);
+  const initial: unknown[] = [
+    { type: 'response.created', response: { id: 'r_1' } },
+    { type: 'response.output_item.added', output_index: 0, item: { ...item, content: [], status: 'in_progress' } },
+    { type: 'response.content_part.added', output_index: 0, content_index: 0, item_id: 'msg_1', part: { type: 'output_text', text: '', annotations: [] } },
+    { type: 'response.output_text.delta', output_index: 0, content_index: 0, item_id: 'msg_1', delta: text },
+  ];
+  if (!complete) return initial;
+  return [
+    ...initial,
+    { type: 'response.output_item.done', output_index: 0, item },
+    { type: 'response.completed', response: { id: 'r_1', status: 'completed', output: [item], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+  ];
+}
+
+function wire(frame: unknown): Uint8Array {
+  const value = frame as { type: string };
+  return new TextEncoder().encode(`event: ${value.type}\ndata: ${JSON.stringify(frame)}\n\n`);
+}
+
+function success(text = 'ok'): Response {
+  const all = frames(text, true);
+  return new Response(all.map(frame => String.fromCharCode(...wire(frame))).join(''), {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
   });
-  return orchestrator;
 }
 
-describe('phase 686 Step B: getProviderInfo current-streaming-provider', () => {
-  it('流式中首 chunk yield 后 getProviderInfo 返当前 adapter（不是 null、不是上次成功）', async () => {
-    const primary: ProviderAdapter = {
-      name: 'primary',
-      model: 'primary-model',
-      async call() { return { content: [], stop_reason: 'end_turn' } as any; },
-      async *stream() {
-        yield { type: 'text_delta', delta: 'first' };
-        yield { type: 'text_delta', delta: 'second' };
-        yield { type: 'done' };
-      },
-    };
-    const orchestrator = buildOrchestrator(primary, []);
+function controlledSuccess(text: string, release: Promise<void>): Response {
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const frame of frames(text, false)) controller.enqueue(wire(frame));
+      void release.then(() => {
+        for (const frame of frames(text, true).slice(4)) controller.enqueue(wire(frame));
+        controller.close();
+      });
+    },
+  });
+  return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+}
 
-    // 起步前尚无 currentStreaming / lastSuccess，getProviderInfo fallback 到 primary
-    expect(orchestrator.getProviderInfo()).toEqual({ name: 'primary', model: 'primary-model', isFallback: false });
+function unavailable(): Response {
+  return new Response(JSON.stringify({ error: { message: 'offline' } }), {
+    status: 503,
+    headers: { 'content-type': 'application/json' },
+  });
+}
 
-    const gen = orchestrator.stream({});
+function requestName(input: string | URL | Request): string {
+  const url = typeof input === 'string' || input instanceof URL ? String(input) : input.url;
+  return new URL(url).hostname.split('.')[0]!;
+}
+
+function buildOrchestrator(primary: string, fallbacks: string[], displayNames?: Map<string, string>) {
+  const emitted: LLMEvent[] = [];
+  const sink: LLMEventSink = { emit(event) { emitted.push(event); } };
+  const orchestrator = new LLMOrchestratorImpl({
+    lifecycle: { mode: 'ephemeral' },
+    primary: candidate(primary, displayNames?.get(primary)),
+    fallbacks: fallbacks.map(name => candidate(name, displayNames?.get(name))),
+    maxAttempts: 1,
+    retryDelayMs: 0,
+    events: sink,
+    providerFactory,
+  });
+  owners.push(orchestrator);
+  return { orchestrator, emitted };
+}
+
+async function drain(stream: AsyncIterableIterator<LLMStreamChunk>): Promise<LLMStreamChunk[]> {
+  const chunks: LLMStreamChunk[] = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  return chunks;
+}
+
+afterEach(async () => {
+  await Promise.all(owners.splice(0).map(owner => owner.close()));
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+describe('getProviderInfo streaming summary', () => {
+  // @verifies LLMOrchestrator-STICKY
+  it('keeps the primary summary during its first streamed delta', async () => {
+    const release = deferred();
+    vi.stubGlobal('fetch', vi.fn(async () => controlledSuccess('first', release.promise)));
+    const { orchestrator } = buildOrchestrator('primary', []);
+
+    expect(orchestrator.getProviderInfo()).toEqual({ name: 'primary', model: 'gpt-4o-mini', isFallback: false });
+    const gen = orchestrator.stream({ messages: [] });
     const first = await gen.next();
     expect(first.done).toBe(false);
+    expect(orchestrator.getProviderInfo()).toEqual({ name: 'primary', model: 'gpt-4o-mini', isFallback: false });
 
-    // 首 chunk yield 后 / stream 未完 → currentStreamingProvider 应已设
-    const infoDuringStream = orchestrator.getProviderInfo();
-    expect(infoDuringStream).toEqual({ name: 'primary', model: 'primary-model', isFallback: false });
-
-    // drain
-    while (!(await gen.next()).done) {}
+    release.resolve();
+    await drain(gen);
   });
 
-  it('流式结束后 getProviderInfo 返 lastSuccessProvider（既有语义保兼容）', async () => {
-    const primary: ProviderAdapter = {
-      name: 'primary',
-      model: 'primary-model',
-      async call() { return { content: [], stop_reason: 'end_turn' } as any; },
-      async *stream() {
-        yield { type: 'text_delta', delta: 'x' };
-        yield { type: 'done' };
-      },
-    };
-    const orchestrator = buildOrchestrator(primary, []);
+  // @verifies LLMOrchestrator-STICKY
+  it('derives the completed primary summary and exact cache TTL from success', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => success('x')));
+    const { orchestrator } = buildOrchestrator('primary', []);
 
-    const gen = orchestrator.stream({});
-    for await (const _ of gen) { /* drain */ }
+    await drain(orchestrator.stream({ messages: [] }));
 
-    // 流式结束后 currentStreamingProvider 已 finally 清回 null
-    // getProviderInfo 回落到由最新 providerStates 成功事实派生的 lastSuccessProvider。
-    const info = orchestrator.getProviderInfo();
-    expect(info).toEqual({ name: 'primary', model: 'primary-model', isFallback: false });
+    expect(orchestrator.getProviderInfo()).toEqual({ name: 'primary', model: 'gpt-4o-mini', isFallback: false });
     const successState = providerStatesOf(orchestrator).find(
-      (state: any) => state.providerId === orchestrator.getProviderIdentities()[0],
-    );
+      state => state.providerId === orchestrator.getProviderIdentities()[0],
+    )!;
     expect(successState).toMatchObject({
-      status: 'available',
-      consecutiveFailures: 0,
-      lastSuccessAt: expect.any(Number),
-      cacheValidUntil: expect.any(Number),
+      status: 'available', consecutiveFailures: 0,
+      lastSuccessAt: expect.any(Number), cacheValidUntil: expect.any(Number),
     });
-    expect(successState.cacheValidUntil - successState.lastSuccessAt).toBe(300_000);
+    expect(successState.cacheValidUntil! - successState.lastSuccessAt!).toBe(LLM_PROVIDER_SELECTION_TTL_MS);
   });
 
-  it('failover 接管时 getProviderInfo 返 fallback info + isFallback=true（修复目标）', async () => {
-    const primary: ProviderAdapter = {
-      name: 'primary',
-      model: 'primary-model',
-      async call() { throw new Error('primary fail'); },
-      async *stream() { throw new Error('primary stream fail'); },
-    };
-    const fallback: ProviderAdapter = {
-      name: 'fallback',
-      model: 'fallback-model',
-      async call() { return { content: [], stop_reason: 'end_turn' } as any; },
-      async *stream() {
-        yield { type: 'text_delta', delta: 'fb-first' };
-        yield { type: 'done' };
-      },
-    };
-    const orchestrator = buildOrchestrator(primary, [fallback]);
+  // @verifies LLMOrchestrator-STICKY
+  it('notifies fallback observation immediately but refreshes the instance summary only after done', async () => {
+    const release = deferred();
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const name = requestName(input);
+      requests.push(name);
+      return name === 'primary' ? unavailable() : controlledSuccess('fb-first', release.promise);
+    }));
+    const { orchestrator } = buildOrchestrator('primary', ['fallback']);
     const observations: Array<{ name: string; model: string; isFallback: boolean }> = [];
 
-    const gen = orchestrator.withProviderObserver(fact => { observations.push(fact); }).stream({});
-    // 迭代直到首个非-provider_failed chunk（fb 首 chunk）yield
-    let firstContentChunk: any = null;
-    while (true) {
+    const gen = orchestrator.withProviderObserver(fact => { observations.push(fact); }).stream({ messages: [] });
+    let firstContentChunk: LLMStreamChunk | undefined;
+    while (firstContentChunk === undefined) {
       const { value, done } = await gen.next();
       if (done) break;
-      if (value.type !== 'provider_failed' && value.type !== 'reset') {
-        firstContentChunk = value;
-        break;
-      }
+      if (value.type !== 'provider_failed' && value.type !== 'reset') firstContentChunk = value;
     }
     expect(firstContentChunk).toMatchObject({ type: 'text_delta', delta: 'fb-first' });
-
-    // 当前请求由 invocation observer 交付；实例摘要不被进行中的 fallback 污染。
     expect(observations).toEqual([
-      expect.objectContaining({ name: 'fallback', model: 'fallback-model', isFallback: true }),
+      expect.objectContaining({ name: 'fallback', model: 'gpt-4o-mini', isFallback: true }),
     ]);
-    expect(orchestrator.getProviderInfo()).toEqual({ name: 'primary', model: 'primary-model', isFallback: false });
+    expect(orchestrator.getProviderInfo()).toEqual({ name: 'primary', model: 'gpt-4o-mini', isFallback: false });
+    expect(lastSuccessProviderOf(orchestrator)).toBeNull();
 
-    // drain
-    while (!(await gen.next()).done) {}
+    release.resolve();
+    await drain(gen);
+    expect(requests).toEqual(['primary', 'fallback']);
+    expect(orchestrator.getProviderInfo()).toEqual({ name: 'fallback', model: 'gpt-4o-mini', isFallback: true });
   });
 
-  it('全失败时 finally 清 currentStreamingProvider → getProviderInfo fallback 到 primary', async () => {
-    const primary: ProviderAdapter = {
-      name: 'primary',
-      model: 'primary-model',
-      async call() { throw new Error('p fail'); },
-      async *stream() { throw new Error('p stream fail'); },
-    };
-    const fallback: ProviderAdapter = {
-      name: 'fallback',
-      model: 'fallback-model',
-      async call() { throw new Error('fb fail'); },
-      async *stream() { throw new Error('fb stream fail'); },
-    };
-    const orchestrator = buildOrchestrator(primary, [fallback]);
+  it('returns the primary default summary after all streams fail', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => unavailable()));
+    const { orchestrator } = buildOrchestrator('primary', ['fallback']);
 
-    // before: no success → getProviderInfo fallback 到 primary
-    expect(orchestrator.getProviderInfo()).toEqual({ name: 'primary', model: 'primary-model', isFallback: false });
-
-    await expect(async () => {
-      for await (const _ of orchestrator.stream({})) { /* drain */ }
-    }).rejects.toThrow();
-
-    // 全失败后 currentStreamingProvider null + lastSuccessProvider 仍 null，但 getProviderInfo 永远有效
-    expect(orchestrator.getProviderInfo()).toEqual({ name: 'primary', model: 'primary-model', isFallback: false });
+    expect(orchestrator.getProviderInfo()).toEqual({ name: 'primary', model: 'gpt-4o-mini', isFallback: false });
+    await expect(drain(orchestrator.stream({ messages: [] }))).rejects.toThrow();
+    expect(orchestrator.getProviderInfo()).toEqual({ name: 'primary', model: 'gpt-4o-mini', isFallback: false });
   });
 });
 
+describe('last-success provider identity', () => {
+  // @verifies LLMOrchestrator-STICKY
+  it('keeps same-display-name fallback sticky by providerId', async () => {
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const name = requestName(input);
+      requests.push(name);
+      return name === 'second' ? success() : unavailable();
+    }));
+    const { orchestrator } = buildOrchestrator(
+      'primary', ['first', 'second'], new Map([['first', 'same-name'], ['second', 'same-name']]),
+    );
 
-describe('Phase 2027 last-success provider identity', () => {
-  it('同名不同配置 fallback 的 sticky 按实际成功 providerId 选择', async () => {
-    let primaryCalls = 0;
-    let firstFallbackCalls = 0;
-    let secondFallbackCalls = 0;
-    const primary: ProviderAdapter = {
-      name: 'primary',
-      model: 'primary-model',
-      async call() { primaryCalls++; throw new Error('primary failed'); },
-    };
-    const first: ProviderAdapter = {
-      name: 'same-name',
-      model: 'model-a',
-      async call() { firstFallbackCalls++; throw new Error('first failed'); },
-    };
-    const second: ProviderAdapter = {
-      name: 'same-name',
-      model: 'model-b',
-      async call() {
-        secondFallbackCalls++;
-        return { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' } as any;
-      },
-    };
-    const orchestrator = buildOrchestrator(primary, [first, second]);
-
-    await orchestrator.call({});
+    await orchestrator.call({ messages: [] });
     const secondProviderId = orchestrator.getProviderIdentities()[2];
     expect(lastSuccessProviderOf(orchestrator).providerId).toBe(secondProviderId);
     expect(providerStatesOf(orchestrator)).toContainEqual(expect.objectContaining({
@@ -206,15 +220,9 @@ describe('Phase 2027 last-success provider identity', () => {
       lastSuccessAt: expect.any(Number),
       cacheValidUntil: expect.any(Number),
     }));
-    expect(orchestrator.getProviderInfo()).toEqual({
-      name: 'same-name',
-      model: 'model-b',
-      isFallback: true,
-    });
+    expect(orchestrator.getProviderInfo()).toEqual({ name: 'same-name', model: 'gpt-4o-mini', isFallback: true });
 
-    await orchestrator.call({});
-    expect(primaryCalls).toBe(1);
-    expect(firstFallbackCalls).toBe(1);
-    expect(secondFallbackCalls).toBe(2);
+    await orchestrator.call({ messages: [] });
+    expect(requests).toEqual(['primary', 'first', 'second', 'second']);
   });
 });
