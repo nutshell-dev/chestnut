@@ -10,7 +10,8 @@ import { NodeFileSystem, type FileSystem } from '../../../src/foundation/fs/inde
 import { assertWellFormedUnicode, truncateUtf8Prefix } from '../../../src/foundation/node-utils/utf8.js';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
 import { createClawPermissionChecker } from '../../../src/core/permissions/claw-permissions.js';
-import { makeAudit, makeMockAudit } from '../../helpers/audit.js';
+import { createAuditWriter, type ConfirmedAuditLog } from '../../../src/foundation/audit/index.js';
+import { createAuditReader, type AuditReader } from '../../../src/foundation/audit/reader.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 
 const CAP = READ_OUTPUT_HARD_CAP_BYTES;
@@ -27,22 +28,30 @@ describe('phase 2102: read UTF-8 byte budget', () => {
   let workspaceDir: string;
   let syncDir: string;
   let realFs: NodeFileSystem;
+  let audit: ConfirmedAuditLog;
+  let reader: AuditReader;
 
   beforeEach(async () => {
     tempDir = await createTempDir();
-    clawDir = tempDir;
+    clawDir = path.join(tempDir, 'claw');
     workspaceDir = path.join(clawDir, 'clawspace');
     syncDir = path.join(clawDir, 'tasks', 'sync');
+    const auditDir = path.join(tempDir, 'audit');
     await fs.mkdir(workspaceDir, { recursive: true });
+    await fs.mkdir(auditDir, { recursive: true });
     realFs = new NodeFileSystem({ baseDir: clawDir });
+    const auditFs = new NodeFileSystem({ baseDir: auditDir });
+    audit = createAuditWriter(auditFs, 'audit.tsv', null);
+    reader = createAuditReader(auditFs, 'audit.tsv');
   });
 
   afterEach(async () => {
+    reader.close();
+    await audit.disposeWithOutcome();
     await cleanupTempDir(tempDir);
   });
 
   function makeCtx(fsImpl: FileSystem = realFs) {
-    const { audit, events } = makeAudit();
     const ctx = new ExecContextImpl({
       access: makeTestAgentAccess(),
       clawId: 'test-claw',
@@ -53,13 +62,19 @@ describe('phase 2102: read UTF-8 byte budget', () => {
       fs: fsImpl,
       auditWriter: audit,
       permissionChecker: createClawPermissionChecker({
-        audit: makeMockAudit(),
+        audit,
         clawDir,
         strict: true,
         fs: realFs,
       }),
     });
-    return { ctx, events };
+    return { ctx, reader };
+  }
+
+  async function readEvents(): Promise<Array<[string, ...string[]]>> {
+    const events: Array<[string, ...string[]]> = [];
+    for await (const record of reader.read()) events.push([record.type, ...record.cols]);
+    return events;
   }
 
   function makeFailingCtx(error: Error, afterWriteAttempt?: () => void) {
@@ -103,6 +118,7 @@ describe('phase 2102: read UTF-8 byte budget', () => {
     await fs.writeFile(path.join(workspaceDir, name), source);
   }
 
+  // @verifies FileTool-READ-BYTE-THRESHOLD
   it.each([
     ['ASCII cap-1', 'a'.repeat(CAP - 1), CAP - 1, false],
     ['ASCII cap', 'a'.repeat(CAP), CAP, false],
@@ -143,6 +159,7 @@ describe('phase 2102: read UTF-8 byte budget', () => {
     expect(artifact.endsWith(source)).toBe(true);
   });
 
+  // @verifies FileTool-READ-OVERFLOW-SAVE
   it('真实 read 预览两侧不切断 emoji，提示与完整产物使用同一原文字节总量', async () => {
     const source = `${'a'.repeat(599)}😀${'中'.repeat(40000)}😀${'z'.repeat(1399)}`;
     await writeSource(source);
@@ -251,6 +268,7 @@ describe('phase 2102: read UTF-8 byte budget', () => {
     expect(artifact).not.toContain(lines[200]!);
   });
 
+  // @verifies FileTool-FULL-READ-CREDENTIAL
   it('Unicode overflow 后真实 write 仍因未全文读取被拒绝', async () => {
     const source = '中'.repeat(40000);
     await writeSource(source);
@@ -267,6 +285,7 @@ describe('phase 2102: read UTF-8 byte budget', () => {
     expect(await fs.readFile(path.join(workspaceDir, 'data.txt'), 'utf8')).toBe(source);
   });
 
+  // @verifies FileTool-READ-OVERFLOW-FAIL
   for (const code of ['EIO', 'ENOSPC'] as const) {
     it.each([
       ['ASCII', 'a'.repeat(CAP + 500)],
@@ -278,7 +297,7 @@ describe('phase 2102: read UTF-8 byte budget', () => {
       await writeSource(source);
       const longMessage = `${code} ${'sensitive-diagnostic-'.repeat(100)}`;
       const error = Object.assign(new Error(longMessage), { code });
-      const { ctx, events, writes } = makeFailingCtx(error);
+      const { ctx, writes } = makeFailingCtx(error);
 
       const result = await readTool.execute({ path: 'data.txt' }, ctx);
 
@@ -302,9 +321,9 @@ describe('phase 2102: read UTF-8 byte budget', () => {
       expect(result.content).toBe(truncateUtf8Prefix(source, previewBytes) + FAILURE_NOTE);
       if (_name === 'ASCII') expect(Buffer.byteLength(result.content, 'utf8')).toBe(CAP);
       expect(ctx.readFileState.get(TARGET)?.isFullRead).toBe(false);
-      const audit = events.find((event) => event[0] === 'read_overflow_persist_failed');
-      expect(audit?.join(' ')).toContain(code);
-      expect(audit?.join(' ')).toContain(longMessage);
+      const auditEvent = (await readEvents()).find((event) => event[0] === 'read_overflow_persist_failed');
+      expect(auditEvent?.join(' ')).toContain(code);
+      expect(auditEvent?.join(' ')).toContain(longMessage);
     });
   }
 
@@ -322,12 +341,14 @@ describe('phase 2102: read UTF-8 byte budget', () => {
     expect(result.success).toBe(false);
     expect(Buffer.byteLength(result.content, 'utf8')).toBeLessThanOrEqual(CAP);
     expect(ctx.readFileState.get(TARGET)?.isFullRead).toBe(false);
+    expect(ctx.readFileState.get(TARGET)?.hash).toBe(sha256(source));
     const write = await writeTool.execute({ path: 'data.txt', content: 'REPLACED' }, ctx);
     expect(write.success).toBe(false);
     expect(write.content).toContain('Read the whole file with read before retrying');
     expect(await fs.readFile(path.join(workspaceDir, 'data.txt'), 'utf8')).toBe(source);
   });
 
+  // @verifies FileTool-CANCEL-IO
   it('保存失败后取消仍沿 AbortError 传播且不重试', async () => {
     await writeSource('中'.repeat(40000));
     const controller = new AbortController();

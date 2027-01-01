@@ -99,6 +99,9 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
       failReadAt: 0,
       readError: undefined as Error | undefined,
       onTargetRead: undefined as (() => void) | undefined,
+      onBackupWrite: undefined as (() => void) | undefined,
+      onTargetWrite: undefined as (() => void) | undefined,
+      onPrepareWrite: undefined as (() => void) | undefined,
     };
     const instrumented = new Proxy(nfs, {
       get(target, prop) {
@@ -123,13 +126,16 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
               throw Object.assign(new Error('injected backup EIO'), { code: 'EIO' });
             }
             const written = await target.writeAtomic(p, content);
+            control.onBackupWrite?.();
             if (options.backupFault === 'durability_unknown') {
               const error = new Error('injected backup durability unknown');
               return { kind: 'committed_durability_unknown', error } as AtomicWriteResult;
             }
             return written;
           }
-          return target.writeAtomic(p, content);
+          const written = await target.writeAtomic(p, content);
+          if (p === TARGET) control.onTargetWrite?.();
+          return written;
         };
         const value = Reflect.get(target, prop, target);
         return typeof value === 'function'
@@ -137,6 +143,25 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
           : value;
       },
     }) as FileSystem;
+    const checker = createClawPermissionChecker({
+      audit,
+      clawDir: tempDir,
+      strict: true,
+      fs: instrumented,
+    });
+    const instrumentedChecker = new Proxy(checker, {
+      get(target, prop) {
+        if (prop === 'prepareWrite') return async (p: string) => {
+          const guarded = await target.prepareWrite(p);
+          control.onPrepareWrite?.();
+          return guarded;
+        };
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function'
+          ? (value as (...args: unknown[]) => unknown).bind(target)
+          : value;
+      },
+    });
     const ctx = new ExecContextImpl({
       access: makeTestAgentAccess(),
       clawId: 'test-claw',
@@ -145,12 +170,7 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
       syncDir: path.join(tempDir, 'tasks', 'sync'),
       profile: 'full',
       fs: instrumented,
-      permissionChecker: createClawPermissionChecker({
-        audit,
-        clawDir: tempDir,
-        strict: true,
-        fs: instrumented,
-      }),
+      permissionChecker: instrumentedChecker,
       auditWriter: audit,
       persistReadFileState: options.persist === true,
     });
@@ -352,6 +372,7 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
     expect(await fs.readFile(targetPath, 'utf8')).toBe(INITIAL);
   });
 
+  // @verifies FileTool-CANCEL-IO
   it('C06: cancellation during the verification read stays on the abort channel, not C-M03', async () => {
     const { ctx, executor, control } = makeHarness();
     expect((await execute(executor, ctx, 'read', { path: 'data.txt' })).success).toBe(true);
@@ -374,6 +395,58 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
     expect(final.presentedResult.content).not.toContain('Could not read');
     expect(control.targetWrites).toBe(0);
     expect(await fs.readFile(targetPath, 'utf8')).toBe(INITIAL);
+  });
+
+  // @verifies FileTool-COMMIT-CANCEL-BOUNDARY
+  describe('commit cancel boundary', () => {
+    it('overwrite write aborts after backup and before target commit', async () => {
+      const { ctx, control } = makeHarness();
+      expect((await readTool.execute({ path: 'data.txt' }, ctx)).success).toBe(true);
+      const controller = new AbortController();
+      ctx.signal = controller.signal;
+      control.onBackupWrite = () => controller.abort('before-commit');
+
+      await expect(writeTool.execute({ path: 'data.txt', content: CHANGED }, ctx))
+        .rejects.toMatchObject({ name: 'AbortError' });
+      expect(control.targetWrites).toBe(0);
+      expect(await fs.readFile(targetPath, 'utf8')).toBe(INITIAL);
+    });
+
+    it('append write aborts after prepareWrite and before target commit', async () => {
+      const { ctx, control } = makeHarness();
+      const controller = new AbortController();
+      ctx.signal = controller.signal;
+      control.onPrepareWrite = () => controller.abort('before-append-commit');
+
+      await expect(writeTool.execute({ path: 'data.txt', content: APPEND_TAIL, append: true }, ctx))
+        .rejects.toMatchObject({ name: 'AbortError' });
+      expect(control.targetWrites).toBe(0);
+      expect(await fs.readFile(targetPath, 'utf8')).toBe(INITIAL);
+    });
+
+    it.each(TOOLS)('%s ignores cancellation raised only after the target commit returns', async (tool) => {
+      const { ctx, control } = makeHarness();
+      expect((await readTool.execute({ path: 'data.txt' }, ctx)).success).toBe(true);
+      const controller = new AbortController();
+      ctx.signal = controller.signal;
+      control.onTargetWrite = () => controller.abort('late-cancel');
+      const expected = tool === 'write' ? 'WRITTEN\n' : INITIAL.replaceAll('foo', 'NEW');
+
+      const implementation = tool === 'write' ? writeTool : tool === 'edit' ? editTool : multiEditTool;
+      const result = await implementation.execute(operation(tool), ctx);
+
+      expect(result.success).toBe(true);
+      expect(control.targetWrites).toBe(1);
+      expect(await fs.readFile(targetPath, 'utf8')).toBe(expected);
+      expect(ctx.readFileState.get(TARGET)).toEqual({ hash: sha256(expected), isFullRead: true });
+      if (tool !== 'write') {
+        const committed = (await readEvents()).find(
+          (event) => event[0] === 'file_edit_committed' && event.includes(`tool=${tool}`),
+        );
+        expect(committed).toBeDefined();
+        expect(committed).toContain(`after_hash=${sha256(expected)}`);
+      }
+    });
   });
 
   it('C13/C-S01-C-S05: public tool descriptions and parameter text exactly match the contract', () => {

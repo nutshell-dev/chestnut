@@ -1,11 +1,4 @@
 import { makeTestAgentAccess } from '../../helpers/agent-access.js';
-/**
- * invariants — mechanical merge of the following source files
- * (no assertion logic changed):
- *  - zod-strict-reject-cwd.test.ts
- *  - search-signal-observance.test.ts
- */
-
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { throwIfFileToolAborted } from '../../../src/foundation/file-tool/abort.js';
 import { readTool } from '../../../src/foundation/file-tool/read.js';
@@ -20,161 +13,424 @@ import { promises as fs } from 'fs';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
 import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
 import { createToolExecutor } from '../../../src/foundation/tools/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NodeFileSystem, type FileSystem } from '../../../src/foundation/fs/index.js';
 import { createClawPermissionChecker } from '../../../src/core/permissions/claw-permissions.js';
-import { makeAudit, makeMockAudit } from '../../helpers/audit.js';
+import {
+  PathNotInClawSpaceError,
+  WriteOperationForbiddenError,
+} from '../../../src/core/permissions/errors.js';
+import { PERMISSION_AUDIT_EVENTS } from '../../../src/core/permissions/audit-events.js';
+import { createAuditWriter, type ConfirmedAuditLog } from '../../../src/foundation/audit/index.js';
+import { createAuditReader, type AuditReader } from '../../../src/foundation/audit/reader.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { makeExecContext } from '../../helpers/exec-context.js';
 
-describe('zod-strict-reject-cwd', () => {
-  describe('file-tool Zod strict reject cwd (phase 305 cluster G #9 A 类)', () => {
-    const TOOLS = [
-      { name: 'read', tool: readTool, validArgs: { path: 'test.ts' } },
-      { name: 'write', tool: writeTool, validArgs: { path: 'test.ts', content: 'hello' } },
-      { name: 'ls', tool: lsTool, validArgs: { path: '.' } },
-      { name: 'edit', tool: editTool, validArgs: { path: 'test.ts', oldText: 'a', newText: 'b' } },
-      { name: 'multi_edit', tool: multiEditTool, validArgs: { path: 'test.ts', edits: [] } },
-      { name: 'search', tool: searchTool, validArgs: { text: 'hello', path: '.' } },
-    ];
+const EXECUTOR_TIMEOUT_MS = 60_000;
+const TARGET = 'clawspace/data.txt';
+const envCleanups: Array<() => Promise<void>> = [];
 
-    for (const { name, tool, validArgs } of TOOLS) {
-      it(`${name}: schema 不含 cwd field (Zod SoT)`, () => {
-        const schema = tool.schema as { properties?: Record<string, unknown> };
-        expect(schema.properties).not.toHaveProperty('cwd');
-      });
+type AuditEvent = [string, ...string[]];
 
-      it(`${name}: LLM input 含 cwd → execute returns validation failure (Zod strict runtime)`, async () => {
-        const mockCtx = {} as any;
-        const result = await tool.execute({ ...validArgs, cwd: '/tmp/illegal' }, mockCtx);
-        expect(result.success).toBe(false);
-        expect(result.content).toMatch(/validation failed|unrecognized key/i);
-      });
-    }
+async function createRealEnv(options: {
+  wrapFs?: (realFs: NodeFileSystem) => FileSystem;
+  signal?: AbortSignal;
+} = {}) {
+  const tempDir = await createTempDir();
+  const clawDir = path.join(tempDir, 'claw');
+  const workspaceDir = path.join(clawDir, 'clawspace');
+  const auditDir = path.join(tempDir, 'audit');
+  await fs.mkdir(workspaceDir, { recursive: true });
+  await fs.mkdir(auditDir, { recursive: true });
+  const realFs = new NodeFileSystem({ baseDir: clawDir });
+  const fileSystem = options.wrapFs?.(realFs) ?? realFs;
+  const auditFs = new NodeFileSystem({ baseDir: auditDir });
+  const audit = createAuditWriter(auditFs, 'audit.tsv', null);
+  const reader = createAuditReader(auditFs, 'audit.tsv');
+  const ctx = new ExecContextImpl({
+    access: makeTestAgentAccess(),
+    clawId: 'test-claw',
+    clawDir,
+    workspaceDir,
+    syncDir: path.join(clawDir, 'tasks', 'sync'),
+    profile: 'full',
+    fs: fileSystem,
+    signal: options.signal,
+    permissionChecker: createClawPermissionChecker({
+      audit,
+      clawDir,
+      strict: true,
+      fs: fileSystem,
+    }),
+    auditWriter: audit,
   });
+  envCleanups.push(async () => {
+    reader.close();
+    await audit.disposeWithOutcome();
+    await cleanupTempDir(tempDir);
+  });
+  return { tempDir, clawDir, workspaceDir, auditDir, realFs, fs: fileSystem, audit, reader, ctx };
+}
+
+type RealEnv = Awaited<ReturnType<typeof createRealEnv>>;
+
+async function readEvents(reader: AuditReader): Promise<AuditEvent[]> {
+  const events: AuditEvent[] = [];
+  for await (const record of reader.read()) events.push([record.type, ...record.cols]);
+  return events;
+}
+
+afterEach(async () => {
+  while (envCleanups.length > 0) await envCleanups.pop()!();
 });
 
-describe('file-tool signal observance', () => {
-  const cases = [
-    { name: 'read', tool: readTool, args: { path: 'test.ts' } },
-    { name: 'write', tool: writeTool, args: { path: 'test.ts', content: 'hello' } },
-    { name: 'ls', tool: lsTool, args: { path: '.' } },
-    { name: 'edit', tool: editTool, args: { path: 'test.ts', oldText: 'a', newText: 'b' } },
-    { name: 'multi_edit', tool: multiEditTool, args: { path: 'test.ts', edits: [{ oldText: 'a', newText: 'b' }] } },
-  ] as const;
+const TOOL_CASES = [
+  { name: 'read', tool: readTool, validArgs: { path: 'test.ts' } },
+  { name: 'write', tool: writeTool, validArgs: { path: 'test.ts', content: 'hello' } },
+  { name: 'ls', tool: lsTool, validArgs: { path: '.' } },
+  { name: 'edit', tool: editTool, validArgs: { path: 'test.ts', oldText: 'a', newText: 'b' } },
+  { name: 'multi_edit', tool: multiEditTool, validArgs: { path: 'test.ts', edits: [] } },
+  { name: 'search', tool: searchTool, validArgs: { text: 'hello', path: '.' } },
+] as const;
 
-  for (const testCase of cases) {
-    it(`${testCase.name} rejects a pre-aborted signal before filesystem access`, async () => {
-      const controller = new AbortController();
-      controller.abort({ type: 'tool_timeout', ms: 1 });
-      const fsNeverCalled = new Proxy({}, {
-        get: (_target, property) => () => { throw new Error(`unexpected fs access: ${String(property)}`); },
-      });
-      const ctx = makeExecContext({ signal: controller.signal, fs: fsNeverCalled as never });
+// @verifies FileTool-STRUCTURED-ERROR
+describe('zod-strict-reject-cwd', () => {
+  for (const { name, tool, validArgs } of TOOL_CASES) {
+    it(`${name}: schema 不含 cwd field (Zod SoT)`, () => {
+      const schema = tool.schema as { properties?: Record<string, unknown> };
+      expect(schema.properties).not.toHaveProperty('cwd');
+    });
 
-      await expect(testCase.tool.execute(testCase.args as Record<string, unknown>, ctx))
-        .rejects.toMatchObject({ name: 'AbortError' });
+    it(`${name}: LLM input 含 cwd → execute returns validation failure (Zod strict runtime)`, async () => {
+      const env = await createRealEnv();
+      const result = await tool.execute({ ...validArgs, cwd: '/tmp/illegal' }, env.ctx);
+      expect(result.success).toBe(false);
+      expect(result.content).toMatch(/validation failed|unrecognized key/i);
+      const event = (await readEvents(env.reader)).find(
+        ([type]) => type === 'file_tool_input_validation_failed',
+      );
+      expect(event).toContain(`tool=${name}`);
+      expect(event?.some((col) => col.startsWith('error='))).toBe(true);
     });
   }
 });
 
-describe('abort-reason-formatting', () => {
-  // @verifies FileTool-ABORT-REASON-CIRCULAR
-  it('circular abort reason falls back to String and still throws AbortError', () => {
-    const controller = new AbortController();
-    const reason: Record<string, unknown> = {};
-    reason.self = reason;
-    controller.abort(reason);
+// @verifies FileTool-PERMISSION-CHECK
+describe('file-tool permission matrix', () => {
+  const allowedCases = [
+    { name: 'read', tool: readTool, args: { path: 'allowed.txt' } },
+    { name: 'write', tool: writeTool, args: { path: 'new.txt', content: 'created' } },
+    { name: 'ls', tool: lsTool, args: { path: '.' } },
+    { name: 'edit', tool: editTool, args: { path: 'allowed.txt', oldText: 'original', newText: 'edited' } },
+    { name: 'multi_edit', tool: multiEditTool, args: { path: 'allowed.txt', edits: [{ oldText: 'original', newText: 'multi' }] } },
+    { name: 'search', tool: searchTool, args: { text: 'original', path: '.' } },
+  ] as const;
 
-    let thrown: unknown;
+  it.each(allowedCases)('$name allows an in-claw path', async ({ tool, args }) => {
+    const env = await createRealEnv();
+    await fs.writeFile(path.join(env.workspaceDir, 'allowed.txt'), 'original');
+    const result = await tool.execute(args, env.ctx);
+    expect(result.success).toBe(true);
+  });
+
+  const writeCases = [
+    { name: 'write', tool: writeTool, args: (target: string) => ({ path: target, content: 'MUTATED' }) },
+    { name: 'edit', tool: editTool, args: (target: string) => ({ path: target, oldText: 'ORIGINAL', newText: 'MUTATED' }) },
+    { name: 'multi_edit', tool: multiEditTool, args: (target: string) => ({ path: target, edits: [{ oldText: 'ORIGINAL', newText: 'MUTATED' }] }) },
+  ] as const;
+  const deniedTargets = [
+    { target: '../AGENTS.md', absolute: 'AGENTS.md', event: 'permission_write_system_readonly' },
+    { target: '../contract/x.txt', absolute: 'contract/x.txt', event: 'permission_write_outside_allowlist' },
+  ] as const;
+
+  it.each(writeCases.flatMap((writeCase) => deniedTargets.map((denied) => ({ ...writeCase, ...denied }))))(
+    '$name rejects $target before writing',
+    async ({ tool, args, target, absolute, event }) => {
+      let writeCalls = 0;
+      const env = await createRealEnv({
+        wrapFs: (realFs) => new Proxy(realFs, {
+          get(targetFs, prop) {
+            if (prop === 'writeAtomic' || prop === 'append') {
+              return async (...callArgs: unknown[]) => {
+                writeCalls++;
+                return Reflect.get(targetFs, prop, targetFs)(...callArgs);
+              };
+            }
+            const value = Reflect.get(targetFs, prop, targetFs);
+            return typeof value === 'function'
+              ? (value as (...args: unknown[]) => unknown).bind(targetFs)
+              : value;
+          },
+        }) as FileSystem,
+      });
+      const absoluteTarget = path.join(env.clawDir, absolute);
+      await fs.mkdir(path.dirname(absoluteTarget), { recursive: true });
+      await fs.writeFile(absoluteTarget, 'ORIGINAL');
+
+      await expect(tool.execute(args(target), env.ctx)).rejects.toBeInstanceOf(WriteOperationForbiddenError);
+      expect(writeCalls).toBe(0);
+      expect(await fs.readFile(absoluteTarget, 'utf8')).toBe('ORIGINAL');
+      expect((await readEvents(env.reader)).some(([type]) => type === event)).toBe(true);
+    },
+  );
+
+  const readCases = [
+    { name: 'read', tool: readTool, directory: false, args: { path: 'escape' }, method: 'read' },
+    { name: 'ls', tool: lsTool, directory: true, args: { path: 'escape' }, method: 'list' },
+    { name: 'search', tool: searchTool, directory: true, args: { text: 'secret', path: 'escape' }, method: 'list' },
+  ] as const;
+
+  it.each(readCases)('$name rejects a symlink escaping clawDir before I/O', async ({ tool, directory, args, method }) => {
+    const ioCalls = { read: 0, list: 0 };
+    const env = await createRealEnv({
+      wrapFs: (realFs) => new Proxy(realFs, {
+        get(targetFs, prop) {
+          if (prop === 'read' || prop === 'list') {
+            return async (...callArgs: unknown[]) => {
+              ioCalls[prop]++;
+              return Reflect.get(targetFs, prop, targetFs)(...callArgs);
+            };
+          }
+          const value = Reflect.get(targetFs, prop, targetFs);
+          return typeof value === 'function'
+            ? (value as (...args: unknown[]) => unknown).bind(targetFs)
+            : value;
+        },
+      }) as FileSystem,
+    });
+    const outside = path.join(env.tempDir, directory ? 'outside-dir' : 'outside.txt');
+    if (directory) {
+      await fs.mkdir(outside);
+      await fs.writeFile(path.join(outside, 'secret.txt'), 'secret');
+    } else {
+      await fs.writeFile(outside, 'secret');
+    }
+    await fs.symlink(outside, path.join(env.workspaceDir, 'escape'), directory ? 'dir' : 'file');
+
+    await expect(tool.execute(args, env.ctx)).rejects.toBeInstanceOf(PathNotInClawSpaceError);
+    expect(ioCalls[method]).toBe(0);
+    expect((await readEvents(env.reader)).some(
+      ([type]) => type === PERMISSION_AUDIT_EVENTS.READ_PATH_OUTSIDE_CLAW_SPACE,
+    )).toBe(true);
+  });
+});
+
+// @verifies FileTool-STRUCTURED-ERROR
+describe('file-tool structured filesystem errors', () => {
+  it('read returns ENOENT as a structured result without a stack', async () => {
+    const env = await createRealEnv();
+    const result = await readTool.execute({ path: 'missing.txt' }, env.ctx);
+    expect(result.success).toBe(false);
+    expect(result.content).toContain('FS_NOT_FOUND');
+    expect(result.content).not.toContain('\n    at ');
+  });
+
+  it('ls returns ENOENT as a structured result without a stack', async () => {
+    const env = await createRealEnv();
+    const result = await lsTool.execute({ path: 'missing' }, env.ctx);
+    expect(result.success).toBe(false);
+    expect(result.content).toContain('FS_NOT_FOUND');
+    expect(result.content).not.toContain('\n    at ');
+  });
+
+  it('write returns a real append failure as a structured result without a stack', async () => {
+    const env = await createRealEnv();
+    await fs.mkdir(path.join(env.workspaceDir, 'directory'));
+    const result = await writeTool.execute({ path: 'directory', content: 'x', append: true }, env.ctx);
+    expect(result.success).toBe(false);
+    expect(result.content).toContain('Error writing file:');
+    expect(result.content).not.toContain('\n    at ');
+  });
+});
+
+// @verifies FileTool-CANCEL-IO
+describe('file-tool signal observance', () => {
+  for (const testCase of TOOL_CASES.filter(({ name }) => name !== 'search')) {
+    it(`${testCase.name} rejects a pre-aborted signal before filesystem access`, async () => {
+      const controller = new AbortController();
+      controller.abort({ type: 'tool_timeout', ms: 1 });
+      let fsCalls = 0;
+      let readCalls = 0;
+      const env = await createRealEnv({
+        signal: controller.signal,
+        wrapFs: (realFs) => new Proxy(realFs, {
+          get(target, prop) {
+            const value = Reflect.get(target, prop, target);
+            if (typeof value !== 'function') return value;
+            return async (...args: unknown[]) => {
+              fsCalls++;
+              if (prop === 'read') readCalls++;
+              return value.apply(target, args);
+            };
+          },
+        }) as FileSystem,
+      });
+
+      await expect(testCase.tool.execute(testCase.validArgs, env.ctx))
+        .rejects.toMatchObject({ name: 'AbortError' });
+      expect(fsCalls).toBe(0);
+      if (testCase.name === 'read') expect(readCalls).toBe(0);
+    });
+  }
+
+  it('read aborts immediately after its real read', async () => {
+    const controller = new AbortController();
+    const env = await createRealEnv({
+      wrapFs: (realFs) => new Proxy(realFs, {
+        get(target, prop) {
+          if (prop === 'read') return async (p: string) => {
+            const content = await target.read(p);
+            controller.abort('after-read');
+            return content;
+          };
+          const value = Reflect.get(target, prop, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      }) as FileSystem,
+      signal: controller.signal,
+    });
+    await fs.writeFile(path.join(env.workspaceDir, 'test.ts'), 'a');
+    await expect(readTool.execute({ path: 'test.ts' }, env.ctx))
+      .rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('ls aborts immediately after its real list', async () => {
+    const controller = new AbortController();
+    const env = await createRealEnv({
+      wrapFs: (realFs) => new Proxy(realFs, {
+        get(target, prop) {
+          if (prop === 'list') return async (...args: Parameters<NodeFileSystem['list']>) => {
+            const entries = await target.list(...args);
+            controller.abort('after-list');
+            return entries;
+          };
+          const value = Reflect.get(target, prop, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      }) as FileSystem,
+      signal: controller.signal,
+    });
+    await expect(lsTool.execute({ path: '.' }, env.ctx))
+      .rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('write aborts after backup and before the target commit', async () => {
+    const controller = new AbortController();
+    let targetWrites = 0;
+    const env = await createRealEnv({
+      wrapFs: (realFs) => new Proxy(realFs, {
+        get(target, prop) {
+          if (prop === 'writeAtomic') return async (p: string, content: string) => {
+            if (p === TARGET) targetWrites++;
+            const result = await target.writeAtomic(p, content);
+            if (p.startsWith('tasks/sync/write/')) controller.abort('after-backup');
+            return result;
+          };
+          const value = Reflect.get(target, prop, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      }) as FileSystem,
+    });
+    await fs.writeFile(path.join(env.clawDir, TARGET), 'a');
+    expect((await readTool.execute({ path: 'data.txt' }, env.ctx)).success).toBe(true);
+    env.ctx.signal = controller.signal;
+    await expect(writeTool.execute({ path: 'data.txt', content: 'b' }, env.ctx))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    expect(targetWrites).toBe(0);
+    expect(await fs.readFile(path.join(env.clawDir, TARGET), 'utf8')).toBe('a');
+  });
+
+  it.each([
+    { name: 'edit', tool: editTool, args: { path: 'test.ts', oldText: 'a', newText: 'b' } },
+    { name: 'multi_edit', tool: multiEditTool, args: { path: 'test.ts', edits: [{ oldText: 'a', newText: 'b' }] } },
+  ] as const)('$name aborts after reading and before committing', async ({ tool, args }) => {
+    const controller = new AbortController();
+    let targetWrites = 0;
+    const env = await createRealEnv({
+      signal: controller.signal,
+      wrapFs: (realFs) => new Proxy(realFs, {
+        get(target, prop) {
+          if (prop === 'read') return async (p: string) => {
+            const content = await target.read(p);
+            if (p === 'clawspace/test.ts') controller.abort('after-edit-read');
+            return content;
+          };
+          if (prop === 'writeAtomic') return async (p: string, content: string) => {
+            if (p === 'clawspace/test.ts') targetWrites++;
+            return target.writeAtomic(p, content);
+          };
+          const value = Reflect.get(target, prop, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      }) as FileSystem,
+    });
+    await fs.writeFile(path.join(env.workspaceDir, 'test.ts'), 'a');
+    await expect(tool.execute(args, env.ctx)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(targetWrites).toBe(0);
+    expect(await fs.readFile(path.join(env.workspaceDir, 'test.ts'), 'utf8')).toBe('a');
+  });
+});
+
+// @verifies FileTool-ABORT-REASON-FORMAT
+describe('abort-reason-formatting', () => {
+  function abortMessage(reason: unknown): string {
+    const controller = new AbortController();
+    controller.abort(reason);
     try {
       throwIfFileToolAborted(controller.signal);
     } catch (error) {
+      expect(error).toMatchObject({ name: 'AbortError' });
+      return (error as Error).message;
+    }
+    throw new Error('expected AbortError');
+  }
+
+  it.each([
+    ['Error', new Error('error reason'), 'File tool execution aborted: error reason'],
+    ['string', 'plain reason', 'File tool execution aborted: plain reason'],
+    ['JSON object', { type: 'timeout', ms: 1 }, 'File tool execution aborted: {"type":"timeout","ms":1}'],
+  ])('%s reason has an exact stable representation', (_name, reason, expected) => {
+    expect(abortMessage(reason)).toBe(expected);
+  });
+
+  it('an explicitly undefined reason has no colon suffix', () => {
+    let thrown: unknown;
+    try {
+      throwIfFileToolAborted({ aborted: true, reason: undefined } as AbortSignal);
+    } catch (error) {
       thrown = error;
     }
+    expect(thrown).toMatchObject({ name: 'AbortError', message: 'File tool execution aborted' });
+  });
 
-    expect(thrown).toBeInstanceOf(Error);
-    expect((thrown as Error).name).toBe('AbortError');
-    expect((thrown as Error).message).toContain('File tool execution aborted:');
-    expect((thrown as Error).message).toContain('[object Object]');
+  it('a throwing toJSON falls back safely', () => {
+    const reason = { toJSON: () => { throw new Error('no JSON'); } };
+    expect(abortMessage(reason)).toBe('File tool execution aborted: [object Object]');
+  });
+
+  // @verifies FileTool-ABORT-REASON-CIRCULAR
+  it('circular abort reason falls back to String and still throws AbortError', () => {
+    const reason: Record<string, unknown> = {};
+    reason.self = reason;
+    expect(abortMessage(reason)).toBe('File tool execution aborted: [object Object]');
   });
 });
 
 describe('search-signal-observance', () => {
-  /**
-   * Phase 1036 — search.ts walk signal observance reverse test
-   *
-   * Verify that an aborted AbortSignal interrupts walk recursion
-   * and causes graceful return (0 matches) instead of continuing the search.
-   */
+  it('walk finds matches without abort signal', async () => {
+    const env = await createRealEnv();
+    await fs.writeFile(path.join(env.workspaceDir, 'note.txt'), 'needle in haystack');
+    const result = await searchTool.execute({ text: 'needle', path: 'clawspace' }, env.ctx);
+    expect(result.success).toBe(true);
+    expect(result.content).toContain('needle');
+  });
 
-  describe('phase 1036: search.ts walk signal observance (F-4)', () => {
-    let tempDir: string;
-
-    beforeEach(async () => {
-      tempDir = await createTempDir();
-    });
-
-    afterEach(async () => {
-      await cleanupTempDir(tempDir);
-    });
-
-    it('walk finds matches without abort signal', async () => {
-      const clawDir = path.join(tempDir, 'claw');
-      const clawspaceDir = path.join(clawDir, 'clawspace');
-      await fs.mkdir(clawspaceDir, { recursive: true });
-      await fs.writeFile(path.join(clawspaceDir, 'note.txt'), 'needle in haystack');
-
-      const mockFs = new NodeFileSystem({ baseDir: clawDir });
-      const ctx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-        clawId: 'claw',
-        clawDir,
-        workspaceDir: clawspaceDir,
-        syncDir: path.join(clawDir, 'tasks/sync'),
-        profile: 'full',
-        fs: mockFs,
-        permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir, strict: true, fs: new NodeFileSystem({ baseDir: clawDir }) }),
-      });
-
-      const result = await searchTool.execute(
-        { text: 'needle', path: 'clawspace' },
-        ctx,
-      );
-
-      expect(result.success).toBe(true);
-      expect(result.content).toContain('needle');
-    });
-
-    it('aborted signal interrupts walk recursion (反向 1)', async () => {
-      const clawDir = path.join(tempDir, 'claw');
-      const clawspaceDir = path.join(clawDir, 'clawspace');
-      await fs.mkdir(clawspaceDir, { recursive: true });
-      await fs.writeFile(path.join(clawspaceDir, 'note.txt'), 'needle in haystack');
-
-      const controller = new AbortController();
-      controller.abort();
-
-      const mockFs = new NodeFileSystem({ baseDir: clawDir });
-      const ctx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-        clawId: 'claw',
-        clawDir,
-        workspaceDir: clawspaceDir,
-        syncDir: path.join(clawDir, 'tasks/sync'),
-        profile: 'full',
-        fs: mockFs,
-        signal: controller.signal,
-        permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir, strict: true, fs: new NodeFileSystem({ baseDir: clawDir }) }),
-      });
-
-      const result = await searchTool.execute(
-        { text: 'needle', path: 'clawspace' },
-        ctx,
-      );
-
-      expect(result.success).toBe(true);
-      expect(result.content).toBe('No matches for "needle".');
-    });
+  it('aborted signal interrupts walk recursion (反向 1)', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const env = await createRealEnv({ signal: controller.signal });
+    await fs.writeFile(path.join(env.workspaceDir, 'note.txt'), 'needle in haystack');
+    const result = await searchTool.execute({ text: 'needle', path: 'clawspace' }, env.ctx);
+    expect(result.success).toBe(true);
+    expect(result.content).toBe('No matches for "needle".');
   });
 });
 
@@ -215,17 +471,26 @@ describe('phase 2093 Step B: write backup result gating', () => {
   let clawspaceDir: string;
   let syncDir: string;
   let realFs: NodeFileSystem;
+  let audit: ConfirmedAuditLog;
+  let reader: AuditReader;
 
   beforeEach(async () => {
     tempDir = await createTempDir();
-    clawDir = tempDir;
+    clawDir = path.join(tempDir, 'claw');
     clawspaceDir = path.join(clawDir, 'clawspace');
     syncDir = path.join(clawDir, 'tasks', 'sync');
+    const auditDir = path.join(tempDir, 'audit');
     await fs.mkdir(clawspaceDir, { recursive: true });
+    await fs.mkdir(auditDir, { recursive: true });
     realFs = new NodeFileSystem({ baseDir: clawDir });
+    const auditFs = new NodeFileSystem({ baseDir: auditDir });
+    audit = createAuditWriter(auditFs, 'audit.tsv', null);
+    reader = createAuditReader(auditFs, 'audit.tsv');
   });
 
   afterEach(async () => {
+    reader.close();
+    await audit.disposeWithOutcome();
     await cleanupTempDir(tempDir);
   });
 
@@ -239,7 +504,6 @@ describe('phase 2093 Step B: write backup result gating', () => {
 
   function makeHarness() {
     const faults: Faults = { backupWrites: 0, targetWrites: 0, targetReadCalls: 0, existsCalls: 0 };
-    const { audit, events } = makeAudit();
     const guardedCalls = { write: 0, append: 0 };
 
     // 只注入备份侧 I/O 故障；其余全部转发真实 NodeFileSystem
@@ -325,7 +589,7 @@ describe('phase 2093 Step B: write backup result gating', () => {
       auditWriter: audit,
     });
 
-    return { ctx, events, faults, guardedCalls };
+    return { ctx, reader, faults, guardedCalls };
   }
 
   it.each([
@@ -333,7 +597,7 @@ describe('phase 2093 Step B: write backup result gating', () => {
     ['ENOSPC', new Error('[ENOSPC] synthetic backup ENOSPC')],
   ])('备份 write %s 抛错：success=false、原文不变、read-state 不变、BACKUP_FAILED 可见、guarded.write=0', async (_label, error) => {
     await fs.writeFile(targetAbs(), 'ORIGINAL');
-    const { ctx, events, faults, guardedCalls } = makeHarness();
+    const { ctx, reader, faults, guardedCalls } = makeHarness();
 
     const readResult = await readTool.execute({ path: 'data.txt' }, ctx);
     expect(readResult.success).toBe(true);
@@ -360,12 +624,12 @@ describe('phase 2093 Step B: write backup result gating', () => {
     expect(stateAfter?.hash).toBe(stateBefore?.hash);
 
     // BACKUP_FAILED 可见
-    expect(events.some((e) => e[0] === BACKUP_FAILED)).toBe(true);
+    expect((await readEvents(reader)).some((e) => e[0] === BACKUP_FAILED)).toBe(true);
   });
 
   it('备份 read 抛错（gate 通过后）：同样阻断且 0 目标写入', async () => {
     await fs.writeFile(targetAbs(), 'ORIGINAL');
-    const { ctx, events, faults, guardedCalls } = makeHarness();
+    const { ctx, reader, faults, guardedCalls } = makeHarness();
 
     const readResult = await readTool.execute({ path: 'data.txt' }, ctx);
     expect(readResult.success).toBe(true);
@@ -382,12 +646,12 @@ describe('phase 2093 Step B: write backup result gating', () => {
     expect(faults.targetWrites).toBe(0);
     expect(guardedCalls.write).toBe(0);
     expect(ctx.readFileState.get(TARGET)).toEqual(stateBefore);
-    expect(events.some((e) => e[0] === BACKUP_FAILED)).toBe(true);
+    expect((await readEvents(reader)).some((e) => e[0] === BACKUP_FAILED)).toBe(true);
   });
 
   it('备份 exists 抛错（gate 的 exists 之后）：同样阻断且 0 目标写入', async () => {
     await fs.writeFile(targetAbs(), 'ORIGINAL');
-    const { ctx, events, faults, guardedCalls } = makeHarness();
+    const { ctx, reader, faults, guardedCalls } = makeHarness();
 
     const readResult = await readTool.execute({ path: 'data.txt' }, ctx);
     expect(readResult.success).toBe(true);
@@ -402,12 +666,12 @@ describe('phase 2093 Step B: write backup result gating', () => {
     expect(faults.targetWrites).toBe(0);
     expect(guardedCalls.write).toBe(0);
     expect(ctx.readFileState.get(TARGET)).toEqual(stateBefore);
-    expect(events.some((e) => e[0] === BACKUP_FAILED)).toBe(true);
+    expect((await readEvents(reader)).some((e) => e[0] === BACKUP_FAILED)).toBe(true);
   });
 
   it('已确认存在但备份前消失：保守失败、0 写入、不重建，文件仍缺失', async () => {
     await fs.writeFile(targetAbs(), 'ORIGINAL');
-    const { ctx, events, faults, guardedCalls } = makeHarness();
+    const { ctx, reader, faults, guardedCalls } = makeHarness();
 
     const readResult = await readTool.execute({ path: 'data.txt' }, ctx);
     expect(readResult.success).toBe(true);
@@ -423,14 +687,14 @@ describe('phase 2093 Step B: write backup result gating', () => {
     expect(faults.targetWrites).toBe(0);
     expect(guardedCalls.write).toBe(0);
     expect(ctx.readFileState.get(TARGET)).toEqual(stateBefore);
-    const disappeared = events.find(
+    const disappeared = (await readEvents(reader)).find(
       (e) => e[0] === BACKUP_FAILED && e.join(' ').includes('reason=target_disappeared'),
     );
     expect(disappeared).toBeDefined();
   });
 
   it('新文件确定不存在：无备份仍成功创建，且不调用备份', async () => {
-    const { ctx, events, faults, guardedCalls } = makeHarness();
+    const { ctx, reader, faults, guardedCalls } = makeHarness();
 
     const result = await writeTool.execute({ path: 'data.txt', content: 'FRESH' }, ctx);
 
@@ -441,12 +705,12 @@ describe('phase 2093 Step B: write backup result gating', () => {
     expect(faults.backupWrites).toBe(0);
     expect(guardedCalls.write).toBe(1);
     expect(await backupFiles()).toEqual([]);
-    expect(events.some((e) => e[0] === BACKUP_FAILED)).toBe(false);
+    expect((await readEvents(reader)).some((e) => e[0] === BACKUP_FAILED)).toBe(false);
   });
 
   it('append：不调用备份、不触发 gate，内容追加成功', async () => {
     await fs.writeFile(targetAbs(), 'ORIGINAL');
-    const { ctx, events, faults, guardedCalls } = makeHarness();
+    const { ctx, reader, faults, guardedCalls } = makeHarness();
 
     const result = await writeTool.execute({ path: 'data.txt', content: '+MORE', append: true }, ctx);
 
@@ -457,7 +721,7 @@ describe('phase 2093 Step B: write backup result gating', () => {
     expect(guardedCalls.append).toBe(1);
     expect(guardedCalls.write).toBe(0);
     expect(await backupFiles()).toEqual([]);
-    expect(events.some((e) => e[0] === BACKUP_FAILED)).toBe(false);
+    expect((await readEvents(reader)).some((e) => e[0] === BACKUP_FAILED)).toBe(false);
   });
 
   it.each([
@@ -465,7 +729,7 @@ describe('phase 2093 Step B: write backup result gating', () => {
     ['committed_durability_unknown', 'unknown', 'EIO'],
   ] as const)('write 消费 %s：继续覆盖一次、保留 artifact、ToolResult/audit 披露 notice', async (kind, durability, code) => {
     await fs.writeFile(targetAbs(), 'ORIGINAL');
-    const { ctx, events, faults, guardedCalls } = makeHarness();
+    const { ctx, reader, faults, guardedCalls } = makeHarness();
     expect((await readTool.execute({ path: 'data.txt' }, ctx)).success).toBe(true);
     faults.backupWriteResult = {
       kind,
@@ -489,7 +753,7 @@ describe('phase 2093 Step B: write backup result gating', () => {
     expect(backupPath).not.toContain('durability');
     expect(await backupFiles()).toEqual([path.basename(backupPath!)]);
     expect(await fs.readFile(path.resolve(clawspaceDir, backupPath!), 'utf8')).toContain('ORIGINAL');
-    const event = events.find((entry) => entry[0] === 'file_tool_backup_durability_degraded');
+    const event = (await readEvents(reader)).find((entry) => entry[0] === 'file_tool_backup_durability_degraded');
     expect(event).toContain(`commit=${kind}`);
     expect(event).toContain(`backup_path=${backupPath}`);
     expect(event?.join(' ')).toContain(code);
@@ -497,7 +761,7 @@ describe('phase 2093 Step B: write backup result gating', () => {
 
   it('正常备份成功：备份含旧全文、目标为新全文、read-state 更新', async () => {
     await fs.writeFile(targetAbs(), 'ORIGINAL');
-    const { ctx, events, faults, guardedCalls } = makeHarness();
+    const { ctx, reader, faults, guardedCalls } = makeHarness();
 
     const readResult = await readTool.execute({ path: 'data.txt' }, ctx);
     expect(readResult.success).toBe(true);
@@ -510,7 +774,7 @@ describe('phase 2093 Step B: write backup result gating', () => {
     expect(result.content).toContain('(backup: ../tasks/sync/write/');
     expect(result.content).not.toContain('durability');
     expect(result.metadata).toBeUndefined();
-    expect(events.some((event) => event[0] === 'file_tool_backup_durability_degraded')).toBe(false);
+    expect((await readEvents(reader)).some((event) => event[0] === 'file_tool_backup_durability_degraded')).toBe(false);
     expect(await fs.readFile(targetAbs(), 'utf8')).toBe('REPLACEMENT');
     expect(faults.backupWrites).toBe(1);
     expect(guardedCalls.write).toBe(1);
@@ -533,6 +797,8 @@ describe('phase 2093 Step B: write backup result gating', () => {
  * 使用真实 NodeFileSystem / permissionChecker / readTool；只在真实原子写
  * 完成后替换 AtomicWriteResult，模拟目录 fsync 的两种已提交结果。
  * ===================================================================== */
+// @verifies FileTool-READ-OVERFLOW-SAVE
+// @verifies FileTool-READ-OVERFLOW-FAIL
 describe('phase 2095 Step B: read overflow commit result visibility', () => {
   const TARGET = 'clawspace/big.txt';
   const OVERFLOW_FAILED = 'read_overflow_persist_failed';
@@ -551,18 +817,27 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
   let workspaceDir: string;
   let syncDir: string;
   let realFs: NodeFileSystem;
+  let audit: ConfirmedAuditLog;
+  let reader: AuditReader;
 
   beforeEach(async () => {
     tempDir = await createTempDir();
-    clawDir = tempDir;
+    clawDir = path.join(tempDir, 'claw');
     workspaceDir = path.join(clawDir, 'clawspace');
     syncDir = path.join(clawDir, 'tasks', 'sync');
+    const auditDir = path.join(tempDir, 'audit');
     await fs.mkdir(workspaceDir, { recursive: true });
+    await fs.mkdir(auditDir, { recursive: true });
     realFs = new NodeFileSystem({ baseDir: clawDir });
+    const auditFs = new NodeFileSystem({ baseDir: auditDir });
+    audit = createAuditWriter(auditFs, 'audit.tsv', null);
+    reader = createAuditReader(auditFs, 'audit.tsv');
     await fs.writeFile(path.join(clawDir, TARGET), SOURCE);
   });
 
   afterEach(async () => {
+    reader.close();
+    await audit.disposeWithOutcome();
     await cleanupTempDir(tempDir);
   });
 
@@ -579,7 +854,6 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
     writeThrows?: Error;
     afterWrite?: () => void;
   }) {
-    const { audit, events } = makeAudit();
     let overflowWrites = 0;
     const instrumentedFs = new Proxy(realFs, {
       get(target, prop) {
@@ -617,7 +891,7 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
     });
     return {
       ctx,
-      events,
+      reader,
       writes: () => overflowWrites,
     };
   }
@@ -633,7 +907,7 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
   }
 
   it('durable：一次真实写入、完整取回，无耐久性失败提示或审计', async () => {
-    const { ctx, events, writes } = makeHarness();
+    const { ctx, reader, writes } = makeHarness();
     const result = await readTool.execute({ path: 'big.txt', limit: 2000 }, ctx);
 
     expect(result.success).toBe(true);
@@ -644,7 +918,7 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
       ownerBounded: true,
       artifact: { kind: 'durable', path: parseReadHint(result.content) },
     });
-    expect(events.filter((event) => event[0] === OVERFLOW_FAILED)).toEqual([]);
+    expect((await readEvents(reader)).filter((event) => event[0] === OVERFLOW_FAILED)).toEqual([]);
     expect(writes()).toBe(1);
     expect(await artifactFiles()).toHaveLength(1);
     expect(ctx.readFileState.get(TARGET)?.isFullRead).toBe(false);
@@ -656,7 +930,7 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
     ['committed_durability_unknown', 'EIO'],
   ] as const)('%s：保留产物并披露 kind、path、reason，不重试', async (kind, code) => {
     const error = Object.assign(new Error(`synthetic ${code} after rename`), { code });
-    const { ctx, events, writes } = makeHarness({ committed: { kind, error } });
+    const { ctx, reader, writes } = makeHarness({ committed: { kind, error } });
     const result = await readTool.execute({ path: 'big.txt', limit: 2000 }, ctx);
 
     expect(result.success).toBe(true);
@@ -671,7 +945,7 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
     expect(relPath).toBeDefined();
     expect(writes()).toBe(1);
     expect(await artifactFiles()).toEqual([path.basename(relPath)]);
-    const event = events.find((entry) => entry[0] === OVERFLOW_FAILED);
+    const event = (await readEvents(reader)).find((entry) => entry[0] === OVERFLOW_FAILED);
     expect(event).toBeDefined();
     expect(event).toContain('stage=durability');
     expect(event).toContain(`commit=${kind}`);
@@ -685,7 +959,7 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
   it('长错误诊断只进入审计 reason，LLM 输出保持固定状态说明', async () => {
     const longMessage = `EIO ${'sensitive-diagnostic-'.repeat(300)}`;
     const error = Object.assign(new Error(longMessage), { code: 'EIO' });
-    const { ctx, events } = makeHarness({
+    const { ctx, reader } = makeHarness({
       committed: { kind: 'committed_durability_unknown', error },
     });
     const result = await readTool.execute({ path: 'big.txt', limit: 2000 }, ctx);
@@ -695,9 +969,37 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
     );
     expect(result.content).not.toContain(longMessage);
     expect(result.content).not.toContain('sensitive-diagnostic-');
-    const event = events.find((entry) => entry[0] === OVERFLOW_FAILED);
+    const event = (await readEvents(reader)).find((entry) => entry[0] === OVERFLOW_FAILED);
     expect(event?.join(' ')).toContain(longMessage);
     expect(event?.join(' ')).toContain('EIO');
+  });
+
+  it('footer 超过响应预算时保留完整产物、返回固定失败文案并审计完整路径', async () => {
+    const { ctx, reader } = makeHarness();
+    Object.assign(ctx, {
+      toolOutput: {
+        fs: realFs,
+        baseDir: clawDir,
+        syncDir,
+        workspaceDir: `/${'deep/'.repeat(50_000)}`,
+      },
+    });
+
+    const result = await readTool.execute({ path: 'big.txt', limit: 2000 }, ctx);
+
+    expect(result.success).toBe(false);
+    expect(result.content).toBe(
+      '[read overflow preview failed: complete artifact footer exceeds response budget; see audit log for the complete path]',
+    );
+    expect(result.metadata?.output?.artifact?.kind).toBe('durable');
+    expect(await artifactFiles()).toHaveLength(1);
+    const event = (await readEvents(reader)).find(
+      ([type]) => type === 'read_overflow_footer_too_long',
+    );
+    expect(event?.some((col) => col.startsWith('path='))).toBe(true);
+    expect(event?.some((col) => col.startsWith('footer_bytes='))).toBe(true);
+    expect(event).toContain('reason=exceeds_read_output_hard_cap');
+    expect(ctx.readFileState.get(TARGET)?.isFullRead).toBe(false);
   });
 
   // phase 2098 Step B：提交前保存失败（无任何产物）必须如实返回 success=false，
@@ -706,7 +1008,7 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
     'rename 前 %s：success=false、无产物、无 saved 路径，保留预览与失败提示和非全文状态',
     async (code) => {
       const error = Object.assign(new Error(`synthetic pre-rename ${code}`), { code });
-      const { ctx, events, writes } = makeHarness({ writeThrows: error });
+      const { ctx, reader, writes } = makeHarness({ writeThrows: error });
       const result = await readTool.execute({ path: 'big.txt', limit: 2000 }, ctx);
 
       expect(result.success).toBe(false);
@@ -722,7 +1024,7 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
       expect(parseReadHint(result.content)).toBeUndefined();
       expect(writes()).toBe(1);
       expect(await artifactFiles()).toEqual([]);
-      expect(events.find((entry) => entry[0] === OVERFLOW_FAILED)?.join(' ')).toContain(code);
+      expect((await readEvents(reader)).find((entry) => entry[0] === OVERFLOW_FAILED)?.join(' ')).toContain(code);
       expect(ctx.readFileState.get(TARGET)?.isFullRead).toBe(false);
     },
   );
@@ -733,7 +1035,7 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
     const { ctx, writes } = makeHarness();
     const registry = new ToolRegistryImpl();
     registry.register(readTool);
-    const executor = createToolExecutor(registry, 60_000);
+    const executor = createToolExecutor(registry, EXECUTOR_TIMEOUT_MS);
 
     const result = await executor.execute({
       toolName: 'read',
@@ -759,10 +1061,10 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
   it('真实 ToolExecutor：保存失败记为 tool_exec=err，随后短读成功记 ok，只尝试一次保存', async () => {
     await fs.writeFile(path.join(workspaceDir, 'small.txt'), 'small body');
     const error = Object.assign(new Error('synthetic executor-path EIO'), { code: 'EIO' });
-    const { ctx, events, writes } = makeHarness({ writeThrows: error });
+    const { ctx, reader, writes } = makeHarness({ writeThrows: error });
     const registry = new ToolRegistryImpl();
     registry.register(readTool);
-    const executor = createToolExecutor(registry, 60_000);
+    const executor = createToolExecutor(registry, EXECUTOR_TIMEOUT_MS);
 
     const failed = await executor.execute({ toolName: 'read', args: { path: 'big.txt', limit: 2000 }, ctx });
     expect(failed.success).toBe(false);
@@ -772,7 +1074,7 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
     expect(writes()).toBe(1);
     expect(await artifactFiles()).toEqual([]);
 
-    const failedExec = events.filter((entry) => entry[0] === 'tool_exec');
+    const failedExec = (await readEvents(reader)).filter((entry) => entry[0] === 'tool_exec');
     expect(failedExec).toHaveLength(1);
     expect(failedExec[0]).toContain('read');
     expect(failedExec[0]).toContain('err');
@@ -782,7 +1084,7 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
       success: true,
       content: 'small body',
     });
-    const okExec = events.filter((entry) => entry[0] === 'tool_exec');
+    const okExec = (await readEvents(reader)).filter((entry) => entry[0] === 'tool_exec');
     expect(okExec).toHaveLength(2);
     expect(okExec[1]).toContain('read');
     expect(okExec[1]).toContain('ok');
@@ -823,7 +1125,7 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
 
   it('短读：零 overflow 写，正文和 full-read 状态不变', async () => {
     await fs.writeFile(path.join(workspaceDir, 'small.txt'), 'small body');
-    const { ctx, events, writes } = makeHarness();
+    const { ctx, reader, writes } = makeHarness();
     const result = await readTool.execute({ path: 'small.txt' }, ctx);
 
     expect(result).toEqual({
@@ -832,7 +1134,7 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
     });
     expect(writes()).toBe(0);
     expect(await artifactFiles()).toEqual([]);
-    expect(events.filter((event) => event[0] === OVERFLOW_FAILED)).toEqual([]);
+    expect((await readEvents(reader)).filter((event) => event[0] === OVERFLOW_FAILED)).toEqual([]);
     expect(ctx.readFileState.get('clawspace/small.txt')?.isFullRead).toBe(true);
   });
 

@@ -1,52 +1,62 @@
 import { makeTestAgentAccess } from '../../helpers/agent-access.js';
-/**
- * Phase 776 — search workspace-relative display test
- * Phase 1422 — updated for unified segmented output (pattern / [Content matches]).
- *
- * Verify that search results show workspace-relative paths (no clawspace/ prefix)
- * for same-claw searches.
- */
-
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as path from 'path';
 import { promises as fs } from 'fs';
 import { readTool, searchTool } from '../../../src/foundation/file-tool/index.js';
+import { SEARCH_PREVIEW_LIMIT } from '../../../src/foundation/file-tool/constants.js';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
 import { createClawPermissionChecker } from '../../../src/core/permissions/claw-permissions.js';
-import { makeMockAudit } from '../../helpers/audit.js';
+import { createAuditWriter, type ConfirmedAuditLog } from '../../../src/foundation/audit/index.js';
+import { createAuditReader, type AuditReader } from '../../../src/foundation/audit/reader.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 
+// @verifies FileTool-SEARCH-RESULTS
+// @verifies FileTool-SEARCH-SAVE
 describe('search tool — workspace-relative display (phase 776 + 1422)', () => {
   let tempDir: string;
+  let clawDir: string;
+  let workspaceDir: string;
+  let audit: ConfirmedAuditLog;
+  let reader: AuditReader;
+  let realFs: NodeFileSystem;
 
   beforeEach(async () => {
     tempDir = await createTempDir();
+    clawDir = path.join(tempDir, 'claw');
+    workspaceDir = path.join(clawDir, 'clawspace');
+    const auditDir = path.join(tempDir, 'audit');
+    await fs.mkdir(workspaceDir, { recursive: true });
+    await fs.mkdir(auditDir, { recursive: true });
+    realFs = new NodeFileSystem({ baseDir: clawDir });
+    const auditFs = new NodeFileSystem({ baseDir: auditDir });
+    audit = createAuditWriter(auditFs, 'audit.tsv', null);
+    reader = createAuditReader(auditFs, 'audit.tsv');
   });
 
   afterEach(async () => {
+    reader.close();
+    await audit.disposeWithOutcome();
     await cleanupTempDir(tempDir);
   });
 
-  it('same-claw default path: displays foo.txt not clawspace/foo.txt', async () => {
-    const clawDir = path.join(tempDir, 'claw');
-    await fs.mkdir(path.join(clawDir, 'clawspace'), { recursive: true });
-    await fs.writeFile(path.join(clawDir, 'clawspace', 'foo.txt'), 'needle in haystack');
-
-    const mockFs = new NodeFileSystem({ baseDir: clawDir });
-    const ctx = new ExecContextImpl({
+  function makeCtx(workspace = workspaceDir): ExecContextImpl {
+    return new ExecContextImpl({
       access: makeTestAgentAccess(),
       clawId: 'claw',
       clawDir,
-      workspaceDir: path.join(clawDir, 'clawspace'),
-      syncDir: path.join(clawDir, 'tasks/sync'),
+      workspaceDir: workspace,
+      syncDir: path.join(clawDir, 'tasks', 'sync'),
       profile: 'full',
-      fs: mockFs,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir, strict: true, fs: new NodeFileSystem({ baseDir: clawDir }) }),
+      fs: realFs,
+      auditWriter: audit,
+      permissionChecker: createClawPermissionChecker({ audit, clawDir, strict: true, fs: realFs }),
     });
+  }
 
-    const result = await searchTool.execute({ text: 'needle' }, ctx);
-
+  it('same-claw default path: displays foo.txt not clawspace/foo.txt', async () => {
+    await fs.writeFile(path.join(workspaceDir, 'foo.txt'), 'needle in haystack');
+    const result = await searchTool.execute({ text: 'needle' }, makeCtx());
     expect(result.success).toBe(true);
     expect(result.content).toContain('[Content matches]');
     expect(result.content).toContain('foo.txt');
@@ -54,68 +64,38 @@ describe('search tool — workspace-relative display (phase 776 + 1422)', () => 
     expect(result.content).not.toContain('clawspace/foo.txt');
   });
 
-  it('same-claw path: "..": displays MEMORY.md not clawspace/MEMORY.md', async () => {
-    const clawDir = path.join(tempDir, 'claw');
-    await fs.mkdir(path.join(clawDir, 'clawspace'), { recursive: true });
+  it('same-claw path "..": displays MEMORY.md without a clawspace prefix', async () => {
     await fs.writeFile(path.join(clawDir, 'MEMORY.md'), 'needle memory');
-
-    const mockFs = new NodeFileSystem({ baseDir: clawDir });
-    const ctx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-      clawId: 'claw',
-      clawDir,
-      workspaceDir: path.join(clawDir, 'clawspace'),
-      syncDir: path.join(clawDir, 'tasks/sync'),
-      profile: 'full',
-      fs: mockFs,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir, strict: true, fs: new NodeFileSystem({ baseDir: clawDir }) }),
-    });
-
-    const result = await searchTool.execute({ text: 'needle', path: '..' }, ctx);
-
+    const result = await searchTool.execute({ text: 'needle', path: '..' }, makeCtx());
     expect(result.success).toBe(true);
     expect(result.content).toContain('MEMORY.md');
     expect(result.content).toContain('1: needle memory');
     expect(result.content).not.toContain('clawspace/');
   });
 
-  it('overflow 提示：预览路径仍相对 workspace，artifact 路径可在 claw root 内被 read 取回', async () => {
-    const clawDir = path.join(tempDir, 'claw');
-    await fs.mkdir(path.join(clawDir, 'clawspace', 'sub'), { recursive: true });
-    // 21 条命中（超过 20 条预览上限）→ 触发一次落盘
+  it('overflow uses a workspace-relative retrieval path that read can resolve', async () => {
+    await fs.mkdir(path.join(workspaceDir, 'sub'), { recursive: true });
     await fs.writeFile(
-      path.join(clawDir, 'clawspace', 'sub', 'many.txt'),
-      Array.from({ length: 21 }, (_, i) => `needle-${String(i).padStart(3, '0')}`).join('\n'),
+      path.join(workspaceDir, 'sub', 'many.txt'),
+      Array.from(
+        { length: SEARCH_PREVIEW_LIMIT + 1 },
+        (_, index) => `needle-${String(index).padStart(3, '0')}`,
+      ).join('\n'),
     );
-
-    const mockFs = new NodeFileSystem({ baseDir: clawDir });
-    const ctx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-      clawId: 'claw',
-      clawDir,
-      workspaceDir: path.join(clawDir, 'clawspace'),
-      syncDir: path.join(clawDir, 'tasks/sync'),
-      profile: 'full',
-      fs: mockFs,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir, strict: true, fs: new NodeFileSystem({ baseDir: clawDir }) }),
-    });
-
+    const ctx = makeCtx();
     const result = await searchTool.execute({ text: 'needle' }, ctx);
     expect(result.success).toBe(true);
-    // 预览路径语义不变：相对 workspace，不带 clawspace/ 前缀
     expect(result.content).toContain('sub/many.txt');
     expect(result.content).not.toContain('clawspace/sub/many.txt');
-    // footer 给出的 artifact 位置相对 claw root
     expect(result.content).toContain('Full results saved at ../tasks/sync/search/');
     const hinted = /Full results saved at (\.\.\/tasks\/sync\/search\/[^\s)]+\.md)/.exec(result.content);
     expect(hinted).not.toBeNull();
     const artifactRel = hinted![1]!;
-    // artifact 确实在 claw root 内（提示路径相对 workspace 解析）
-    const artifactAbs = path.resolve(path.join(clawDir, 'clawspace'), artifactRel);
+    const artifactAbs = path.resolve(workspaceDir, artifactRel);
     expect(artifactAbs.startsWith(path.join(clawDir, 'tasks', 'sync', 'search'))).toBe(true);
-    expect(await fs.readFile(artifactAbs, 'utf-8')).toContain('needle-000');
+    expect(await fs.readFile(artifactAbs, 'utf8')).toContain('needle-000');
+    expect(result.metadata?.output?.artifact).toEqual({ kind: 'durable', path: artifactRel });
 
-    // 提示路径交给 read（offset:1 limit:200）能取回首段
     const readBack = await readTool.execute({ path: artifactRel, offset: 1, limit: 200 }, ctx);
     expect(readBack.success).toBe(true);
     expect(readBack.content).toContain('[Content matches]');
@@ -123,50 +103,20 @@ describe('search tool — workspace-relative display (phase 776 + 1422)', () => 
   });
 
   it('same-claw nested subdir: displays sub/bar.txt not clawspace/sub/bar.txt', async () => {
-    const clawDir = path.join(tempDir, 'claw');
-    await fs.mkdir(path.join(clawDir, 'clawspace', 'sub'), { recursive: true });
-    await fs.writeFile(path.join(clawDir, 'clawspace', 'sub', 'bar.txt'), 'needle nested');
-
-    const mockFs = new NodeFileSystem({ baseDir: clawDir });
-    const ctx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-      clawId: 'claw',
-      clawDir,
-      workspaceDir: path.join(clawDir, 'clawspace'),
-      syncDir: path.join(clawDir, 'tasks/sync'),
-      profile: 'full',
-      fs: mockFs,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir, strict: true, fs: new NodeFileSystem({ baseDir: clawDir }) }),
-    });
-
-    const result = await searchTool.execute({ text: 'needle' }, ctx);
-
+    await fs.mkdir(path.join(workspaceDir, 'sub'), { recursive: true });
+    await fs.writeFile(path.join(workspaceDir, 'sub', 'bar.txt'), 'needle nested');
+    const result = await searchTool.execute({ text: 'needle' }, makeCtx());
     expect(result.success).toBe(true);
     expect(result.content).toContain('sub/bar.txt');
     expect(result.content).toContain('1: needle nested');
     expect(result.content).not.toContain('clawspace/sub/');
   });
 
-  it('subagent workspace: displays foo.txt not tasks/subagents/<id>/foo.txt', async () => {
-    const clawDir = path.join(tempDir, 'claw');
-    const workspaceDir = path.join(clawDir, 'tasks', 'subagents', 'task-123');
-    await fs.mkdir(workspaceDir, { recursive: true });
-    await fs.writeFile(path.join(workspaceDir, 'foo.txt'), 'needle subagent');
-
-    const mockFs = new NodeFileSystem({ baseDir: clawDir });
-    const ctx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-      clawId: 'claw',
-      clawDir,
-      workspaceDir,
-      syncDir: path.join(clawDir, 'tasks/sync'),
-      profile: 'full',
-      fs: mockFs,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir, strict: true, fs: new NodeFileSystem({ baseDir: clawDir }) }),
-    });
-
-    const result = await searchTool.execute({ text: 'needle' }, ctx);
-
+  it('subagent workspace displays paths relative to its own root', async () => {
+    const subagentWorkspace = path.join(clawDir, 'tasks', 'subagents', 'task-123');
+    await fs.mkdir(subagentWorkspace, { recursive: true });
+    await fs.writeFile(path.join(subagentWorkspace, 'foo.txt'), 'needle subagent');
+    const result = await searchTool.execute({ text: 'needle' }, makeCtx(subagentWorkspace));
     expect(result.success).toBe(true);
     expect(result.content).toContain('foo.txt');
     expect(result.content).toContain('1: needle subagent');

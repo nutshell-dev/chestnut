@@ -14,9 +14,9 @@ import { searchTool, readTool } from '../../../src/foundation/file-tool/index.js
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
-import type { AuditLog } from '../../../src/foundation/audit/index.js';
+import { createAuditWriter, type ConfirmedAuditLog } from '../../../src/foundation/audit/index.js';
+import { createAuditReader, type AuditReader } from '../../../src/foundation/audit/reader.js';
 import { createClawPermissionChecker } from '../../../src/core/permissions/claw-permissions.js';
-import { makeMockAudit } from '../../helpers/audit.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import {
   SEARCH_PREVIEW_LIMIT,
@@ -25,8 +25,24 @@ import {
 } from '../../../src/foundation/file-tool/constants.js';
 import { FILE_TOOL_AUDIT_EVENTS } from '../../../src/foundation/file-tool/audit-events.js';
 
-function makeCtx(clawDir: string, opts?: { fs?: FileSystem; audit?: AuditLog }) {
-  const mockFs = opts?.fs ?? new NodeFileSystem({ baseDir: clawDir });
+let audit: ConfirmedAuditLog;
+let reader: AuditReader;
+
+async function setupAudit(tempDir: string): Promise<void> {
+  const auditDir = path.join(tempDir, 'audit');
+  await fs.mkdir(auditDir, { recursive: true });
+  const auditFs = new NodeFileSystem({ baseDir: auditDir });
+  audit = createAuditWriter(auditFs, 'audit.tsv', null);
+  reader = createAuditReader(auditFs, 'audit.tsv');
+}
+
+async function disposeAudit(): Promise<void> {
+  reader.close();
+  await audit.disposeWithOutcome();
+}
+
+function makeCtx(clawDir: string, opts?: { fs?: FileSystem }) {
+  const realFs = opts?.fs ?? new NodeFileSystem({ baseDir: clawDir });
   return new ExecContextImpl({
       access: makeTestAgentAccess(),
     clawId: 'claw',
@@ -34,9 +50,9 @@ function makeCtx(clawDir: string, opts?: { fs?: FileSystem; audit?: AuditLog }) 
     workspaceDir: path.join(clawDir, 'clawspace'),
     syncDir: path.join(clawDir, 'tasks/sync'),
     profile: 'full',
-    fs: mockFs,
-    auditWriter: opts?.audit ?? makeMockAudit(),
-    permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir, strict: true, fs: new NodeFileSystem({ baseDir: clawDir }) }),
+    fs: realFs,
+    auditWriter: audit,
+    permissionChecker: createClawPermissionChecker({ audit, clawDir, strict: true, fs: realFs }),
   });
 }
 
@@ -84,30 +100,39 @@ function throwingFs(baseDir: string, message: string) {
   return { fs, control };
 }
 
-function auditCalls(audit: AuditLog): Array<[string, ...(string | number)[]]> {
-  return (audit.write as unknown as { mock: { calls: Array<[string, ...(string | number)[]]> } }).mock.calls;
+async function auditCalls(): Promise<Array<[string, ...string[]]>> {
+  const events: Array<[string, ...string[]]> = [];
+  for await (const record of reader.read()) events.push([record.type, ...record.cols]);
+  return events;
 }
 
+// @verifies FileTool-SEARCH-RESULTS
 describe('phase 1422: search design completion', () => {
   let tempDir: string;
   let clawDir: string;
 
   beforeEach(async () => {
     tempDir = await createTempDir();
+    await setupAudit(tempDir);
     clawDir = path.join(tempDir, 'claw');
     await fs.mkdir(path.join(clawDir, 'clawspace'), { recursive: true });
     await fs.mkdir(path.join(clawDir, 'tasks/sync/search'), { recursive: true });
   });
 
   afterEach(async () => {
+    await disposeAudit();
     await cleanupTempDir(tempDir);
   });
 
+  // @verifies FileTool-STRUCTURED-ERROR
   it('Q1: rejects missing text arg with error', async () => {
     const ctx = makeCtx(clawDir);
     const result = await searchTool.execute({}, ctx);
     expect(result.success).toBe(false);
     expect(result.content).toContain('text');
+    const event = (await auditCalls()).find(([type]) => type === FILE_TOOL_AUDIT_EVENTS.INPUT_VALIDATION_FAILED);
+    expect(event).toContain('tool=search');
+    expect(event?.some((col) => col.startsWith('error='))).toBe(true);
   });
 
   it('Q1: rejects empty text', async () => {
@@ -133,6 +158,16 @@ describe('phase 1422: search design completion', () => {
     expect(result.content).toContain('foo-config.txt');
     expect(result.content).toContain('[Content matches]');
     expect(result.content).toContain('3: foo somewhere here');
+  });
+
+  it('Q2: treats regexp metacharacters as literal text', async () => {
+    await fs.writeFile(path.join(clawDir, 'clawspace', 'literal.txt'), 'prefix a.*b[0] suffix');
+    await fs.writeFile(path.join(clawDir, 'clawspace', 'other.txt'), 'aXXb0 must not match');
+    const result = await searchTool.execute({ text: 'a.*b[0]' }, makeCtx(clawDir));
+    expect(result.success).toBe(true);
+    expect(result.content).toContain('literal.txt');
+    expect(result.content).toContain('prefix a.*b[0] suffix');
+    expect(result.content).not.toContain('aXXb0 must not match');
   });
 
   it('Q3 caseSensitive default false: matches FOO with pattern foo', async () => {
@@ -201,11 +236,13 @@ describe('phase 1422: search design completion', () => {
     expect(result.content).not.toContain('Preview truncated');
     expect(result.content).not.toContain('Showing up to');
     expect(result.content).not.toContain('Full results saved at');
+    expect(result.metadata).toBeUndefined();
     const overflowDir = path.join(clawDir, 'tasks/sync/search');
     const files = await fs.readdir(overflowDir);
     expect(files.length).toBe(0);
   });
 
+  // @verifies FileTool-SEARCH-SAVE
   it('Q6: matches > preview limit triggers overflow persist + preview footer', async () => {
     const lines = Array.from({ length: SEARCH_PREVIEW_LIMIT + 10 }, () => 'needle line').join('\n');
     await fs.writeFile(path.join(clawDir, 'clawspace', 'a.txt'), lines);
@@ -221,6 +258,10 @@ describe('phase 1422: search design completion', () => {
     expect(result.content).toMatch(/Full results saved at \.\.\/tasks\/sync\/search\//);
     // phase 2086 C：取回从 offset 1 开始（匹配序号不是文件行号）
     expect(result.content).toMatch(/read\(\{ "path": "\.\.\/tasks\/sync\/search\/.+\.md", "offset": 1, "limit": 200 \}\)/);
+    expect(result.metadata?.output).toEqual({
+      ownerBounded: true,
+      artifact: { kind: 'durable', path: parseReadPath(result.content) },
+    });
     const overflowDir = path.join(clawDir, 'tasks/sync/search');
     const files = await fs.readdir(overflowDir);
     expect(files.length).toBe(1);
@@ -241,8 +282,7 @@ describe('phase 1422: search design completion', () => {
     const { total } = await makeOverflowFixture();
     const fsError = Object.assign(new Error('dir fsync unsupported'), { code: 'EINVAL' });
     const { fs: wrappedFs, control } = committedFs(clawDir, 'committed_platform_limited', fsError);
-    const audit = makeMockAudit();
-    const ctx = makeCtx(clawDir, { fs: wrappedFs, audit });
+    const ctx = makeCtx(clawDir, { fs: wrappedFs });
     const result = await searchTool.execute({ text: 'needle' }, ctx);
 
     expect(result.success).toBe(true);
@@ -252,6 +292,10 @@ describe('phase 1422: search design completion', () => {
     expect(result.content).toContain('durability unconfirmed: committed_platform_limited');
     expect(result.content).not.toContain('persist failed');
     expect(result.content).not.toContain('not delivered');
+    expect(result.metadata?.output).toEqual({
+      ownerBounded: true,
+      artifact: { kind: 'committed_platform_limited', path: parseReadPath(result.content) },
+    });
 
     // committed 不重写：writeAtomic 只调用一次，artifact 内容完整可读
     expect(control.writeAtomicCalls).toBe(1);
@@ -261,7 +305,7 @@ describe('phase 1422: search design completion', () => {
     expect(persisted.match(/needle line/g)).toHaveLength(total);
     expect(result.content).toContain(files[0]);
 
-    const persistCall = auditCalls(audit).find(([type]) => type === FILE_TOOL_AUDIT_EVENTS.SEARCH_OVERFLOW_PERSIST_FAILED);
+    const persistCall = (await auditCalls()).find(([type]) => type === FILE_TOOL_AUDIT_EVENTS.SEARCH_OVERFLOW_PERSIST_FAILED);
     expect(persistCall).toBeDefined();
     expect(persistCall).toContain('stage=durability');
     expect(persistCall).toContain('commit=committed_platform_limited');
@@ -273,27 +317,30 @@ describe('phase 1422: search design completion', () => {
     const { total } = await makeOverflowFixture();
     const fsError = Object.assign(new Error('dir fsync EIO'), { code: 'EIO' });
     const { fs: wrappedFs, control } = committedFs(clawDir, 'committed_durability_unknown', fsError);
-    const audit = makeMockAudit();
-    const ctx = makeCtx(clawDir, { fs: wrappedFs, audit });
+    const ctx = makeCtx(clawDir, { fs: wrappedFs });
     const result = await searchTool.execute({ text: 'needle' }, ctx);
 
     expect(result.success).toBe(true);
     expect(result.content).toContain('durability unconfirmed: committed_durability_unknown');
     expect(result.content).not.toContain('persist failed');
+    expect(result.metadata?.output).toEqual({
+      ownerBounded: true,
+      artifact: { kind: 'committed_durability_unknown', path: parseReadPath(result.content) },
+    });
     expect(control.writeAtomicCalls).toBe(1);
     const files = await fs.readdir(path.join(clawDir, 'tasks/sync/search'));
     expect(files).toHaveLength(1);
-    const persistCall = auditCalls(audit).find(([type]) => type === FILE_TOOL_AUDIT_EVENTS.SEARCH_OVERFLOW_PERSIST_FAILED);
+    const persistCall = (await auditCalls()).find(([type]) => type === FILE_TOOL_AUDIT_EVENTS.SEARCH_OVERFLOW_PERSIST_FAILED);
     expect(persistCall).toContain('commit=committed_durability_unknown');
     expect(persistCall).toContain('stage=durability');
     expect(result.content).toContain(String(total));
   });
 
+  // @verifies FileTool-SEARCH-FAIL
   it('B/failed：真正未落盘时 success=false、只回当前预览、不谎报 saved、不回退全量', async () => {
     const { total } = await makeOverflowFixture();
     const { fs: wrappedFs, control } = throwingFs(clawDir, 'disk full injection');
-    const audit = makeMockAudit();
-    const ctx = makeCtx(clawDir, { fs: wrappedFs, audit });
+    const ctx = makeCtx(clawDir, { fs: wrappedFs });
     const result = await searchTool.execute({ text: 'needle' }, ctx);
 
     expect(result.success).toBe(false);
@@ -302,6 +349,10 @@ describe('phase 1422: search design completion', () => {
     expect(result.content).not.toContain('durability unconfirmed');
     expect(result.content).toContain('overflow persist failed:');
     expect(result.content).toContain('disk full injection');
+    expect(result.metadata?.output).toEqual({
+      ownerBounded: true,
+      artifact: { kind: 'failed' },
+    });
     // 只回有限预览（SEARCH_PREVIEW_LIMIT 条），不输出全量
     expect(result.content.match(/needle line/g)).toHaveLength(SEARCH_PREVIEW_LIMIT);
     expect(result.content).toContain(`Showing up to ${SEARCH_PREVIEW_LIMIT} of ${total} matches.`);
@@ -310,7 +361,7 @@ describe('phase 1422: search design completion', () => {
     const files = await fs.readdir(path.join(clawDir, 'tasks/sync/search'));
     expect(files).toHaveLength(0);
     // 既有审计出口保留原诊断
-    const persistCall = auditCalls(audit).find(([type]) => type === FILE_TOOL_AUDIT_EVENTS.SEARCH_OVERFLOW_PERSIST_FAILED);
+    const persistCall = (await auditCalls()).find(([type]) => type === FILE_TOOL_AUDIT_EVENTS.SEARCH_OVERFLOW_PERSIST_FAILED);
     expect(persistCall).toBeDefined();
     expect(persistCall!.some((col) => String(col).includes('disk full injection'))).toBe(true);
   });
@@ -337,18 +388,18 @@ function isWellFormedString(text: string): boolean {
   return fn === undefined ? true : fn.call(text);
 }
 
-/** 记录 writeAtomic 调用但不真正落盘（仅用于「路径极长、OS 不允许真实落盘」的防御分支） */
+/** 记录 writeAtomic 调用并转发真实落盘。 */
 function recordingFs(baseDir: string) {
   const inner = new NodeFileSystem({ baseDir });
   const control = { writeAtomicCalls: 0, lastPath: '', lastContent: '' };
   const fs = new Proxy(inner, {
     get(target, prop) {
       if (prop === 'writeAtomic') {
-        return async (p: string, content: string): Promise<{ kind: 'durable' }> => {
+        return async (p: string, content: string) => {
           control.writeAtomicCalls += 1;
           control.lastPath = p;
           control.lastContent = content;
-          return { kind: 'durable' };
+          return target.writeAtomic(p, content);
         };
       }
       const value = Reflect.get(target, prop, target);
@@ -394,6 +445,7 @@ function virtualSkipFs(baseDir: string, names: string[]): FileSystem {
   return fs;
 }
 
+// @verifies FileTool-SEARCH-CAP
 describe('phase 2086 C: bounded search preview (line / total byte budget)', () => {
   let tempDir: string;
   let clawDir: string;
@@ -402,12 +454,14 @@ describe('phase 2086 C: bounded search preview (line / total byte budget)', () =
 
   beforeEach(async () => {
     tempDir = await createTempDir();
+    await setupAudit(tempDir);
     clawDir = path.join(tempDir, 'claw');
     await fs.mkdir(workspace(), { recursive: true });
     await fs.mkdir(overflowDir(), { recursive: true });
   });
 
   afterEach(async () => {
+    await disposeAudit();
     await cleanupTempDir(tempDir);
   });
 
@@ -573,7 +627,7 @@ describe('phase 2086 C: bounded search preview (line / total byte budget)', () =
     const longMessage = `boom-${'e'.repeat(4000)}`;
 
     const committed = committedFs(clawDir, 'committed_durability_unknown', Object.assign(new Error(longMessage), { code: 'EIO' }));
-    const ctxCommitted = makeCtx(clawDir, { fs: committed.fs, audit: makeMockAudit() });
+    const ctxCommitted = makeCtx(clawDir, { fs: committed.fs });
     const committedResult = await searchTool.execute({ text: 'needle' }, ctxCommitted);
     expect(committedResult.success).toBe(true);
     expect(bytesOf(committedResult.content)).toBeLessThanOrEqual(SEARCH_OUTPUT_MAX_BYTES);
@@ -583,7 +637,7 @@ describe('phase 2086 C: bounded search preview (line / total byte budget)', () =
 
     for (const f of await overflowFiles()) await fs.rm(path.join(overflowDir(), f));
     const throwing = throwingFs(clawDir, longMessage);
-    const ctxFailed = makeCtx(clawDir, { fs: throwing.fs, audit: makeMockAudit() });
+    const ctxFailed = makeCtx(clawDir, { fs: throwing.fs });
     const failedResult = await searchTool.execute({ text: 'needle' }, ctxFailed);
     expect(failedResult.success).toBe(false);
     expect(bytesOf(failedResult.content)).toBeLessThanOrEqual(SEARCH_OUTPUT_MAX_BYTES);
@@ -601,7 +655,6 @@ describe('phase 2086 C: bounded search preview (line / total byte budget)', () =
     const deepSegment = 'd'.repeat(200);
     const deepSync = path.join(clawDir, 'ignored-sync', ...Array.from({ length: 60 }, () => deepSegment));
     const recorder = recordingFs(clawDir);
-    const audit = makeMockAudit();
     const ctx = new ExecContextImpl({
       access: makeTestAgentAccess(),
       clawId: 'claw',
@@ -611,7 +664,7 @@ describe('phase 2086 C: bounded search preview (line / total byte budget)', () =
       profile: 'full',
       fs: recorder.fs,
       auditWriter: audit,
-      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir, strict: true, fs: new NodeFileSystem({ baseDir: clawDir }) }),
+      permissionChecker: createClawPermissionChecker({ audit, clawDir, strict: true, fs: new NodeFileSystem({ baseDir: clawDir }) }),
     });
 
     const result = await searchTool.execute({ text: 'needle' }, ctx);
@@ -623,8 +676,44 @@ describe('phase 2086 C: bounded search preview (line / total byte budget)', () =
     expect(recorder.control.writeAtomicCalls).toBe(1);
     expect(path.isAbsolute(recorder.control.lastPath)).toBe(false);
     expect(recorder.control.lastPath).toMatch(/^tasks\/sync\/search\/[^/]+\.md$/);
-    expect(auditCalls(audit).some(([type, ...cols]) =>
+    expect((await auditCalls()).some(([type, ...cols]) =>
       type === FILE_TOOL_AUDIT_EVENTS.SEARCH_OVERFLOW_PERSIST_FAILED && cols.includes('stage=output-budget'))).toBe(false);
+  });
+
+  // @verifies FileTool-SEARCH-FAIL
+  it('C/footer 超过 16 KiB 输出预算时保留产物并返回固定短错误与真实审计', async () => {
+    const lines = Array.from(
+      { length: SEARCH_PREVIEW_LIMIT + 1 },
+      () => 'needle line',
+    ).join('\n');
+    await fs.writeFile(path.join(workspace(), 'a.txt'), lines);
+    const ctx = makeCtx(clawDir);
+    const outputFs = new NodeFileSystem({ baseDir: clawDir });
+    Object.assign(ctx, {
+      toolOutput: {
+        fs: outputFs,
+        baseDir: clawDir,
+        syncDir: path.join(clawDir, 'tasks', 'sync'),
+        workspaceDir: `/${'deep/'.repeat(5000)}`,
+      },
+    });
+
+    const result = await searchTool.execute({ text: 'needle' }, ctx);
+
+    expect(result.success).toBe(false);
+    expect(result.content).toBe(
+      'search: preview unavailable — the full result was saved, but its artifact path does not fit the output byte budget; see audit log for the path.',
+    );
+    expect(result.metadata?.output?.artifact?.kind).toBe('durable');
+    expect(result.metadata?.output?.artifact).toHaveProperty('path');
+    expect(await overflowFiles()).toHaveLength(1);
+    const event = (await auditCalls()).find(
+      ([type, ...cols]) => type === FILE_TOOL_AUDIT_EVENTS.SEARCH_OVERFLOW_PERSIST_FAILED
+        && cols.includes('stage=output-budget'),
+    );
+    expect(event).toBeDefined();
+    expect(event).toContain('commit=durable');
+    expect(event?.some((col) => col.startsWith('path='))).toBe(true);
   });
 
   it('C/取回：提示路径交给 read 能从 offset 1 取回首段（含 frontmatter 与标题）', async () => {
@@ -659,12 +748,14 @@ describe('phase 2086 R: complete skipped delivery', () => {
 
   beforeEach(async () => {
     tempDir = await createTempDir();
+    await setupAudit(tempDir);
     clawDir = path.join(tempDir, 'claw');
     await fs.mkdir(workspace(), { recursive: true });
     await fs.mkdir(overflowDir(), { recursive: true });
   });
 
   afterEach(async () => {
+    await disposeAudit();
     await cleanupTempDir(tempDir);
   });
 
