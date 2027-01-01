@@ -1,158 +1,121 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fsAsync from 'node:fs/promises';
+import * as path from 'node:path';
 import { createOutboxReader } from '../../../src/foundation/messaging/index.js';
-import { CLAIM_STALE_THRESHOLD_MS, ClaimObservationPersistenceError, type ClaimRecord } from '../../../src/foundation/messaging/claim-observation-store.js';
-import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import {
-  decodeProcessRef,
-  type inspectProcessRef as InspectProcessRefFn,
-  type ProcessRefObservation,
-} from '../../../src/foundation/process-exec/index.js';
-import { encodeProcessEvidence } from '../../../src/foundation/process-exec/process-evidence.js';
+  CLAIM_STALE_THRESHOLD_MS,
+  ClaimObservationPersistenceError,
+  type ClaimRecord,
+} from '../../../src/foundation/messaging/claim-observation-store.js';
+import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createAuditReader, createAuditWriter, type AuditRecord } from '../../../src/foundation/audit/index.js';
+import { decodeProcessRef } from '../../../src/foundation/process-exec/index.js';
+import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
 const NOW = 1_700_000_000_000;
-const PROCESSING_DIR = '/claw/outbox/processing';
-const PENDING_TARGET = '/claw/outbox/pending/msg.md';
-const DEFAULT_RAW_NAME = 'cli_42_0_abc123_msg.md';
-const inspectProcessRef = vi.fn<typeof InspectProcessRefFn>();
+const DEAD_PID = 99_999_999;
+const LEGACY_START_TIME = 'Mon Jan 01 00:00:00 2020';
+const FRESH_MTIME_MS = NOW - 1_000;
 
-type WriteResult = Awaited<ReturnType<FileSystem['writeAtomic']>>;
-type CapturedWrite = { targetPath: string; content: string };
+let root: string;
+let clawRoot: string;
+let pendingDir: string;
+let processingDir: string;
+let fs: NodeFileSystem;
+let auditFs: NodeFileSystem;
+let audit: ReturnType<typeof createAuditWriter>;
 
-function enoent(targetPath: string): NodeJS.ErrnoException {
-  return Object.assign(new Error(`ENOENT: ${targetPath}`), { code: 'ENOENT' });
+beforeEach(async () => {
+  root = await createTrackedTempDir('outbox-claim-observation-');
+  clawRoot = path.join(root, 'claw');
+  pendingDir = path.join(clawRoot, 'outbox/pending');
+  processingDir = path.join(clawRoot, 'outbox/processing');
+  fs = new NodeFileSystem({ baseDir: root });
+  auditFs = new NodeFileSystem({ baseDir: path.join(root, '_audit') });
+  audit = createAuditWriter(auditFs, 'audit.tsv', null);
+  vi.spyOn(Date, 'now').mockReturnValue(NOW);
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await audit.disposeWithOutcome();
+  await cleanupTempDir(root);
+});
+
+function makeReader(targetFs: NodeFileSystem = fs) {
+  return createOutboxReader({ clawRoot, fs: targetFs, audit });
 }
 
-function unknownObservation(
-  pid: number,
-  reason: 'query_failed' | 'permission_denied' | 'identity_unverifiable' = 'query_failed',
-): ProcessRefObservation {
-  const code = reason === 'permission_denied' ? 'EPERM' : 'EIO';
-  const cause = Object.assign(new Error(`${reason}: ${code}`), { code });
-  const error = Object.assign(new Error(`signal0 ${code}`, { cause }), {
-    code,
-    errno: -5,
-    syscall: 'kill',
-  });
-  return {
-    kind: 'unknown',
-    reason,
-    evidence: encodeProcessEvidence(NOW - 2, [
-      {
-        operation: 'inspect',
-        outcome: 'start',
-        compatibility: 'legacy-v0',
-        reference: { version: 0, pid },
-      },
-      {
-        operation: 'observe',
-        outcome: {
-          kind: 'unknown',
-          reason,
-          evidence: [
-            reason === 'identity_unverifiable'
-              ? { operation: 'signal0', outcome: 'alive' }
-              : { operation: 'signal0', outcome: 'throw', error },
-            { operation: 'query_bytes', outcome: 'result', stdout: Buffer.from([0, 1, 255]) },
-          ],
-        },
-      },
-      { operation: 'decision', outcome: { kind: 'unknown', reason } },
-    ]),
-  };
+async function seedClaim(rawName: string, mtimeMs = FRESH_MTIME_MS, content = 'message content') {
+  await fsAsync.mkdir(processingDir, { recursive: true });
+  const sourcePath = path.join(processingDir, rawName);
+  await fsAsync.writeFile(sourcePath, content, 'utf8');
+  const mtime = new Date(mtimeMs);
+  await fsAsync.utimes(sourcePath, mtime, mtime);
+  return { rawName, sourcePath, content, targetPath: path.join(pendingDir, originalName(rawName)) };
 }
 
-function queryFailureObservation(pid: number): ProcessRefObservation {
-  return unknownObservation(pid);
+function originalName(rawName: string): string {
+  const current = rawName.match(/^cli_\d+_(?:0|[0-9a-f]+)_[0-9a-z]+_(.+\.md)$/i);
+  const pidOnly = rawName.match(/^cli_(\d+)_[0-9a-z]+_(.+\.md)$/i);
+  return current?.[1] ?? pidOnly?.[2] ?? rawName.replace(/^cli_[^_]+_/, '');
 }
 
-function goneObservation(pid: number): ProcessRefObservation {
-  return {
-    kind: 'gone',
-    reason: 'absent',
-    evidence: encodeProcessEvidence(NOW - 2, [
-      {
-        operation: 'inspect',
-        outcome: 'start',
-        compatibility: 'legacy-v0',
-        reference: { version: 0, pid },
-      },
-      { operation: 'signal0', outcome: 'error', error: { code: 'ESRCH' } },
-      { operation: 'decision', outcome: { kind: 'gone', reason: 'absent' } },
-    ]),
-  };
+async function mdFiles(dir: string): Promise<string[]> {
+  try {
+    return (await fsAsync.readdir(dir)).filter(name => name.endsWith('.md')).sort();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
 }
 
-function makeAudit() {
-  const events: Array<[string, ...unknown[]]> = [];
-  return {
-    audit: {
-      write: (type: string, ...columns: unknown[]) => { events.push([type, ...columns]); },
-      preview: (value: string) => value,
-      message: (value: string) => value,
-      summary: (value: string) => value,
-    },
-    events,
-  };
+async function observationRecords(): Promise<ClaimRecord[]> {
+  const observationRoot = `${processingDir}-observations`;
+  let entries;
+  try {
+    entries = await fsAsync.readdir(observationRoot, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const records: ClaimRecord[] = [];
+  const attempts = entries.filter(entry => entry.isDirectory()).sort((a, b) => a.name.localeCompare(b.name));
+  for (const attempt of attempts) {
+    const attemptDir = path.join(observationRoot, attempt.name);
+    const names = (await fsAsync.readdir(attemptDir))
+      .filter(name => /^\d+\.json$/.test(name))
+      .sort((a, b) => Number.parseInt(a, 10) - Number.parseInt(b, 10));
+    for (const name of names) {
+      records.push(JSON.parse(await fsAsync.readFile(path.join(attemptDir, name), 'utf8')) as ClaimRecord);
+    }
+  }
+  return records;
 }
 
-function makeMockFs(options: {
-  rawName?: string;
-  mtimeMs?: number;
-  statError?: unknown;
-  writeAtomic?: (targetPath: string, content: string) => Promise<WriteResult>;
-} = {}): { fs: FileSystem; writes: CapturedWrite[] } {
-  const rawName = options.rawName ?? DEFAULT_RAW_NAME;
-  const mtimeMs = options.mtimeMs ?? NOW - 1_000;
-  const writes: CapturedWrite[] = [];
-  const fs = {
-    list: vi.fn().mockImplementation((dir: string) => Promise.resolve(
-      dir === PROCESSING_DIR ? [{ name: rawName }] : [],
-    )),
-    stat: vi.fn().mockImplementation(() => {
-      if (options.statError !== undefined) return Promise.reject(options.statError);
-      return Promise.resolve({
-        mtime: { getTime: () => mtimeMs } as Date,
-        ctime: new Date(mtimeMs),
-        size: 1,
-        isDirectory: false,
-        isFile: true,
-      });
-    }),
-    read: vi.fn().mockImplementation((targetPath: string) => (
-      targetPath.includes('.staging')
-        ? Promise.resolve('message content')
-        : Promise.reject(enoent(targetPath))
-    )),
-    move: vi.fn().mockResolvedValue(undefined),
-    ensureDir: vi.fn().mockResolvedValue(undefined),
-    mkdirExclusiveSync: vi.fn().mockImplementation((targetPath: string) => targetPath),
-    syncSync: vi.fn(),
-    writeAtomic: vi.fn().mockImplementation(async (targetPath: string, content: string) => {
-      writes.push({ targetPath, content });
-      return options.writeAtomic
-        ? options.writeAtomic(targetPath, content)
-        : { kind: 'durable' };
-    }),
-    writeExclusiveSync: vi.fn(),
-    deleteSync: vi.fn(),
-  } as unknown as FileSystem;
-  return { fs, writes };
+async function readAuditEvents(): Promise<AuditRecord[]> {
+  const reader = createAuditReader(auditFs, 'audit.tsv');
+  try {
+    const events: AuditRecord[] = [];
+    for await (const event of reader.read()) events.push(event);
+    return events;
+  } finally {
+    reader.close();
+  }
 }
 
-function capturedRecords(writes: CapturedWrite[]): ClaimRecord[] {
-  return writes
-    .map(({ content }) => JSON.parse(content) as Partial<ClaimRecord>)
-    .filter((record): record is ClaimRecord => record.event !== undefined);
-}
-
-function legacyReference(pid: number, startTime?: string) {
-  const decoded = decodeProcessRef({
+function expectUnknownV0(record: ClaimRecord, pid: number, startTime?: string): void {
+  expect(record.process?.decoded).toEqual(decodeProcessRef({
     version: 0,
     pid,
     ...(startTime !== undefined && { startTime }),
-  });
-  if (decoded.kind !== 'decoded') throw new Error('expected a valid legacy test reference');
-  return decoded;
+  }));
+  expect(record.process?.observed?.kind).toBe('unknown');
+  expect(['identity_unverifiable', 'permission_denied']).toContain(record.process?.observed?.reason);
+  const encodedEvidence = JSON.stringify(record.process?.observed?.evidence);
+  expect(encodedEvidence).toContain('"value":"inspect"');
+  expect(encodedEvidence).toContain('"value":"legacy-v0"');
+  if (startTime !== undefined) expect(encodedEvidence).toContain(`"value":${JSON.stringify(startTime)}`);
 }
 
 async function persistenceError(promise: Promise<unknown>): Promise<ClaimObservationPersistenceError> {
@@ -165,154 +128,115 @@ async function persistenceError(promise: Promise<unknown>): Promise<ClaimObserva
   throw new Error('expected claim observation persistence failure');
 }
 
+// @verifies Messaging-V0
+// @verifies Messaging-LEASE
+// @verifies Messaging-BARRIER
+// @verifies Messaging-RECORD-FAIL
 describe('OutboxReader claim observation and recovery decisions', () => {
-  beforeEach(() => {
-    inspectProcessRef.mockReset();
-    vi.spyOn(Date, 'now').mockReturnValue(NOW);
-  });
+  it('retains a fresh live PID-only claim and persists unknown facts before its lease decision', async () => {
+    const claim = await seedClaim(`cli_${process.pid}_abc123_msg.md`);
 
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
+    const result = await makeReader().init();
 
-  it('retains a fresh claim after EIO and persists the complete unknown facts before its decision', async () => {
-    const observed = queryFailureObservation(42);
-    inspectProcessRef.mockReturnValue(observed);
-    const { fs, writes } = makeMockFs();
-    const { audit } = makeAudit();
-
-    await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
-
-    expect(fs.move).not.toHaveBeenCalled();
-    expect(fs.writeExclusiveSync).not.toHaveBeenCalled();
-    const records = capturedRecords(writes);
-    expect(records).toHaveLength(2);
-    const processFacts = { decoded: legacyReference(42), observed };
-    expect(records[0]).toMatchObject({
-      version: 1,
-      sequence: 1,
-      atMs: NOW,
-      sourceDir: PROCESSING_DIR,
-      rawName: DEFAULT_RAW_NAME,
-      originalName: 'msg.md',
-      event: 'process_observed',
-    });
-    expect(records[0].process).toEqual(processFacts);
+    expect(result).toEqual({ kind: 'ready', recovered: 0 });
+    expect(await mdFiles(processingDir)).toEqual([claim.rawName]);
+    expect(await mdFiles(pendingDir)).toEqual([]);
+    const records = await observationRecords();
+    expect(records.map(record => record.event)).toEqual(['process_observed', 'decision']);
+    expectUnknownV0(records[0], process.pid);
     expect(records[1]).toMatchObject({
+      version: 1,
       sequence: 2,
-      rawName: DEFAULT_RAW_NAME,
+      atMs: NOW,
+      sourceDir: processingDir,
+      rawName: claim.rawName,
       originalName: 'msg.md',
       event: 'decision',
-      lease: { thresholdMs: CLAIM_STALE_THRESHOLD_MS, observedAtMs: NOW, valueMs: NOW - 1_000 },
+      lease: { thresholdMs: CLAIM_STALE_THRESHOLD_MS, observedAtMs: NOW, valueMs: FRESH_MTIME_MS },
       decision: { kind: 'retain', reason: 'lease_active' },
     });
-    expect(records[1].process).toEqual(processFacts);
-    expect(inspectProcessRef).toHaveBeenCalledWith(legacyReference(42).value);
+    expect(records[1].process).toEqual(records[0].process);
   });
 
-  it('reclaims a gone owner only after both observation and decision records are durable', async () => {
-    const startTime = 'Mon Jan 01 00:00:00 2020';
-    const rawName = `cli_42_${Buffer.from(startTime).toString('hex')}_abc123_msg.md`;
-    const observed = goneObservation(42);
-    inspectProcessRef.mockReturnValue(observed);
-    const { fs, writes } = makeMockFs({ rawName });
-    const { audit } = makeAudit();
+  it.each([
+    ['zero startTime', `cli_${process.pid}_0_abc123_msg.md`],
+    ['PID-only token', `cli_${process.pid}_abc123_msg.md`],
+  ])('retains an over-age live %s claim as unknown with lease evidence', async (_label, rawName) => {
+    const mtimeMs = NOW - CLAIM_STALE_THRESHOLD_MS;
+    const claim = await seedClaim(rawName, mtimeMs);
 
-    await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
+    const result = await makeReader().init();
 
-    expect(fs.move).toHaveBeenCalledWith(
-      `${PROCESSING_DIR}/${rawName}`,
-      expect.stringMatching(/^\/claw\/outbox\/pending\/\.tmp_[0-9a-f]{8}_msg\.md\.staging$/),
-    );
-    expect(fs.writeExclusiveSync).toHaveBeenCalledWith(PENDING_TARGET, 'message content');
-    const records = capturedRecords(writes);
+    expect(result).toEqual({ kind: 'ready', recovered: 0 });
+    expect(await mdFiles(processingDir)).toEqual([claim.rawName]);
+    expect(await mdFiles(pendingDir)).toEqual([]);
+    const records = await observationRecords();
+    expectUnknownV0(records[1], process.pid);
+    expect(records[1].lease).toEqual({
+      thresholdMs: CLAIM_STALE_THRESHOLD_MS,
+      observedAtMs: NOW,
+      valueMs: mtimeMs,
+    });
+    expect(records[1].decision).toEqual({ kind: 'retain', reason: 'unknown' });
+  });
+
+  it.each([
+    ['zero startTime', `cli_${DEAD_PID}_0_abc123_msg.md`],
+    ['nonzero startTime', `cli_${DEAD_PID}_${Buffer.from(LEGACY_START_TIME).toString('hex')}_abc123_msg.md`],
+    ['PID-only token', `cli_${DEAD_PID}_abc123_msg.md`],
+  ])('reclaims a gone %s owner only after both observation and decision records are durable', async (_label, rawName) => {
+    const claim = await seedClaim(rawName);
+
+    const result = await makeReader().init();
+
+    expect(result).toEqual({ kind: 'ready', recovered: 1 });
+    expect(await mdFiles(processingDir)).toEqual([]);
+    expect(await mdFiles(pendingDir)).toEqual(['msg.md']);
+    await expect(fsAsync.readFile(claim.targetPath, 'utf8')).resolves.toBe(claim.content);
+    const records = await observationRecords();
     expect(records.map(record => record.event)).toEqual(['process_observed', 'decision']);
-    expect(records[0].process).toEqual({ decoded: legacyReference(42, startTime), observed });
+    expect(records[0].process?.observed).toMatchObject({ kind: 'gone', reason: 'absent' });
+    expect(records[1].process).toEqual(records[0].process);
     expect(records[1].decision).toEqual({ kind: 'reclaim', reason: 'process_gone' });
   });
 
-  it('does not turn an over-age nonzero-startTime claim into a lease recovery', async () => {
-    const startTime = 'Mon Jan 01 00:00:00 2020';
-    const rawName = `cli_42_${Buffer.from(startTime).toString('hex')}_abc123_msg.md`;
-    const observed = queryFailureObservation(42);
-    inspectProcessRef.mockReturnValue(observed);
-    const { fs, writes } = makeMockFs({ rawName, mtimeMs: NOW - CLAIM_STALE_THRESHOLD_MS });
-    const { audit } = makeAudit();
+  it('does not turn an over-age live nonzero-startTime claim into a lease recovery', async () => {
+    const startTimeHex = Buffer.from(LEGACY_START_TIME).toString('hex');
+    const mtimeMs = NOW - CLAIM_STALE_THRESHOLD_MS;
+    const claim = await seedClaim(`cli_${process.pid}_${startTimeHex}_abc123_msg.md`, mtimeMs);
 
-    await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
+    await makeReader().init();
 
-    expect(fs.move).not.toHaveBeenCalled();
-    expect(fs.writeExclusiveSync).not.toHaveBeenCalled();
-    const records = capturedRecords(writes);
+    expect(await mdFiles(processingDir)).toEqual([claim.rawName]);
+    expect(await mdFiles(pendingDir)).toEqual([]);
+    const records = await observationRecords();
+    expectUnknownV0(records[0], process.pid, LEGACY_START_TIME);
     expect(records[1].lease).toEqual({
       thresholdMs: CLAIM_STALE_THRESHOLD_MS,
       observedAtMs: NOW,
-      valueMs: NOW - CLAIM_STALE_THRESHOLD_MS,
+      valueMs: mtimeMs,
     });
     expect(records[1].decision).toEqual({ kind: 'retain', reason: 'unknown' });
   });
 
   it.each([
-    { label: 'query failure', observed: unknownObservation(42) },
-    { label: 'EPERM', observed: unknownObservation(42, 'permission_denied') },
-    { label: 'alive but identity-unverifiable', observed: unknownObservation(42, 'identity_unverifiable') },
-  ])('retains an over-age v0 startTime=0 claim after $label with complete evidence', async ({ observed }) => {
-    inspectProcessRef.mockReturnValue(observed);
-    const { fs, writes } = makeMockFs({ mtimeMs: NOW - CLAIM_STALE_THRESHOLD_MS });
-    const { audit } = makeAudit();
+    ['fresh', FRESH_MTIME_MS, { kind: 'retain', reason: 'lease_active' }],
+    ['exactly five minutes old', NOW - CLAIM_STALE_THRESHOLD_MS, { kind: 'reclaim', reason: 'lease_elapsed' }],
+  ] as const)('applies the mtime-only lease to a %s no-PID legacy name', async (_label, mtimeMs, expected) => {
+    const claim = await seedClaim('cli_legacy_msg.md', mtimeMs);
+    const kill = vi.spyOn(process, 'kill');
 
-    await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
+    await makeReader().init();
 
-    expect(fs.move).not.toHaveBeenCalled();
-    expect(fs.writeExclusiveSync).not.toHaveBeenCalled();
-    const records = capturedRecords(writes);
-    const processFacts = { decoded: legacyReference(42), observed };
-    expect(records[0].process).toEqual(processFacts);
-    expect(records[1].process).toEqual(processFacts);
-    expect(records[1].process?.observed?.evidence).toEqual(observed.evidence);
-    expect(records[1].lease).toEqual({
-      thresholdMs: CLAIM_STALE_THRESHOLD_MS,
-      observedAtMs: NOW,
-      valueMs: NOW - CLAIM_STALE_THRESHOLD_MS,
-    });
-    expect(records[1].decision).toEqual({ kind: 'retain', reason: 'unknown' });
-  });
-
-  it.each([
-    { label: 'zero startTime', rawName: 'cli_42_0_abc123_msg.md' },
-    { label: 'PID-only token', rawName: 'cli_42_abc123_msg.md' },
-  ])('still reclaims an over-age $label claim by lease when its owner is alive', async ({ rawName }) => {
-    const observed = { kind: 'alive', evidence: { version: 1, atMs: NOW - 2, facts: [] } } as const;
-    inspectProcessRef.mockReturnValue(observed);
-    const { fs, writes } = makeMockFs({ rawName, mtimeMs: NOW - CLAIM_STALE_THRESHOLD_MS });
-    const { audit } = makeAudit();
-
-    await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
-
-    expect(fs.writeExclusiveSync).toHaveBeenCalledWith(PENDING_TARGET, 'message content');
-    const records = capturedRecords(writes);
-    expect(records[0].process).toEqual({ decoded: legacyReference(42), observed });
-    expect(records[1].decision).toEqual({ kind: 'reclaim', reason: 'lease_elapsed' });
-    expect(records[1].process).toEqual({ decoded: legacyReference(42), observed });
-  });
-
-  it('keeps a no-PID legacy name on the mtime-only lease path', async () => {
-    const { fs, writes } = makeMockFs({
-      rawName: 'cli_legacy_msg.md',
-      mtimeMs: NOW - CLAIM_STALE_THRESHOLD_MS,
-    });
-    const { audit } = makeAudit();
-
-    await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
-
-    expect(inspectProcessRef).not.toHaveBeenCalled();
-    expect(fs.writeExclusiveSync).toHaveBeenCalledWith(PENDING_TARGET, 'message content');
-    const records = capturedRecords(writes);
+    expect(kill).not.toHaveBeenCalled();
+    expect(await mdFiles(processingDir)).toEqual(expected.kind === 'reclaim' ? [] : [claim.rawName]);
+    expect(await mdFiles(pendingDir)).toEqual(expected.kind === 'reclaim' ? ['msg.md'] : []);
+    const records = await observationRecords();
     expect(records).toHaveLength(1);
     expect(records[0]).toMatchObject({
       event: 'decision',
-      lease: { thresholdMs: CLAIM_STALE_THRESHOLD_MS, observedAtMs: NOW, valueMs: NOW - CLAIM_STALE_THRESHOLD_MS },
-      decision: { kind: 'reclaim', reason: 'lease_elapsed' },
+      lease: { thresholdMs: CLAIM_STALE_THRESHOLD_MS, observedAtMs: NOW, valueMs: mtimeMs },
+      decision: expected,
     });
     expect(records[0].process).toBeUndefined();
   });
@@ -321,14 +245,26 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     { label: 'non-finite', mtimeMs: Number.NaN, leaseValue: { valueMsText: 'NaN' } },
     { label: 'future', mtimeMs: NOW + CLAIM_STALE_THRESHOLD_MS, leaseValue: { valueMs: NOW + CLAIM_STALE_THRESHOLD_MS } },
   ])('does not expire a $label mtime', async ({ mtimeMs, leaseValue }) => {
-    inspectProcessRef.mockReturnValue(queryFailureObservation(42));
-    const { fs, writes } = makeMockFs({ mtimeMs });
-    const { audit } = makeAudit();
+    const claim = await seedClaim(`cli_${process.pid}_0_abc123_msg.md`, mtimeMs);
+    let faultHits = 0;
+    if (!Number.isFinite(mtimeMs)) {
+      const realStat = fs.stat.bind(fs);
+      vi.spyOn(fs, 'stat').mockImplementation(async targetPath => {
+        const stat = await realStat(targetPath);
+        if (targetPath === claim.sourcePath) {
+          faultHits += 1;
+          return { ...stat, mtime: { getTime: () => mtimeMs } as Date };
+        }
+        return stat;
+      });
+    }
 
-    await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
+    await makeReader().init();
 
-    expect(fs.move).not.toHaveBeenCalled();
-    const records = capturedRecords(writes);
+    if (!Number.isFinite(mtimeMs)) expect(faultHits).toBeGreaterThanOrEqual(1);
+    expect(await mdFiles(processingDir)).toEqual([claim.rawName]);
+    expect(await mdFiles(pendingDir)).toEqual([]);
+    const records = await observationRecords();
     expect(records[1].lease).toEqual({
       thresholdMs: CLAIM_STALE_THRESHOLD_MS,
       observedAtMs: NOW,
@@ -337,118 +273,150 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     expect(records[1].decision).toEqual({ kind: 'retain', reason: 'lease_active' });
   });
 
-  it('blocks source and target changes when the reclaim decision is not durable', async () => {
-    const observed = goneObservation(42);
-    inspectProcessRef.mockReturnValue(observed);
-    const durabilityError = Object.assign(new Error('directory fsync failed'), { code: 'EIO' });
-    const writeResult: WriteResult = {
-      kind: 'committed_durability_unknown',
-      error: durabilityError,
-    };
-    const { fs } = makeMockFs({
-      writeAtomic: async (_targetPath, content) => (
-        content.includes('"event":"decision"') ? writeResult : { kind: 'durable' }
-      ),
+  it('retains an invalid legacy PID without OS probing or lease fallback', async () => {
+    const claim = await seedClaim(
+      'cli_9007199254740992_0_abc123_msg.md',
+      NOW - CLAIM_STALE_THRESHOLD_MS,
+    );
+    const kill = vi.spyOn(process, 'kill');
+
+    await makeReader().init();
+
+    expect(kill).not.toHaveBeenCalled();
+    expect(await mdFiles(processingDir)).toEqual([claim.rawName]);
+    expect(await mdFiles(pendingDir)).toEqual([]);
+    const records = await observationRecords();
+    expect(records).toHaveLength(2);
+    expect(records[0].process).toEqual({
+      decoded: decodeProcessRef({ version: 0, pid: 9_007_199_254_740_992 }),
     });
-    const { audit } = makeAudit();
-
-    const error = await persistenceError(createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init());
-
-    expect(error.cause).toBe(durabilityError);
-    expect(error.writeResult).toBe(writeResult);
-    expect(error.pendingRecord.event).toBe('decision');
-    expect(error.pendingRecord.decision).toEqual({ kind: 'reclaim', reason: 'process_gone' });
-    expect(error.pendingRecord.process).toEqual({ decoded: legacyReference(42), observed });
-    expect(fs.move).not.toHaveBeenCalled();
-    expect(fs.writeExclusiveSync).not.toHaveBeenCalled();
+    expect(records[1].decision).toEqual({ kind: 'retain', reason: 'invalid_reference' });
   });
 
-  it('blocks source and target changes when the observation record throws', async () => {
-    const observed = goneObservation(42);
-    inspectProcessRef.mockReturnValue(observed);
-    const writeError = new Error('record write failed');
-    const { fs } = makeMockFs({
-      writeAtomic: async (_targetPath, content) => {
-        if (content.includes('"event":"process_observed"')) throw writeError;
-        return { kind: 'durable' };
-      },
+  it('records source_absent without observing or restoring when stat reports ENOENT', async () => {
+    const claim = await seedClaim(`cli_${process.pid}_0_abc123_msg.md`);
+    const realStat = fs.stat.bind(fs);
+    const absent = Object.assign(new Error('processing source vanished'), { code: 'ENOENT' });
+    const kill = vi.spyOn(process, 'kill');
+    let faultHits = 0;
+    vi.spyOn(fs, 'stat').mockImplementation(async targetPath => {
+      if (targetPath === claim.sourcePath) {
+        faultHits += 1;
+        throw absent;
+      }
+      return realStat(targetPath);
     });
-    const { audit } = makeAudit();
 
-    const error = await persistenceError(createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init());
+    const result = await makeReader().init();
 
+    expect(faultHits).toBeGreaterThanOrEqual(1);
+    expect(kill).not.toHaveBeenCalled();
+    expect(result).toEqual({ kind: 'ready', recovered: 0 });
+    expect(await mdFiles(processingDir)).toEqual([claim.rawName]);
+    expect(await mdFiles(pendingDir)).toEqual([]);
+    const records = await observationRecords();
+    expect(records).toHaveLength(1);
+    expect(records[0].decision).toEqual({ kind: 'skip', reason: 'source_absent' });
+  });
+
+  it('blocks source and target changes when the process observation record throws', async () => {
+    const claim = await seedClaim(`cli_${DEAD_PID}_0_abc123_msg.md`);
+    const writeError = new Error('record write failed');
+    const realWrite = fs.writeAtomic.bind(fs);
+    let faultHits = 0;
+    vi.spyOn(fs, 'writeAtomic').mockImplementation(async (targetPath, content) => {
+      if (targetPath.includes('-observations') && content.includes('"event":"process_observed"')) {
+        faultHits += 1;
+        throw writeError;
+      }
+      return realWrite(targetPath, content);
+    });
+
+    const error = await persistenceError(makeReader().init());
+
+    expect(faultHits).toBeGreaterThanOrEqual(1);
     expect(error.cause).toBe(writeError);
     expect(error.pendingRecord.event).toBe('process_observed');
-    expect(error.pendingRecord.process).toEqual({ decoded: legacyReference(42), observed });
-    expect(fs.move).not.toHaveBeenCalled();
-    expect(fs.writeExclusiveSync).not.toHaveBeenCalled();
+    expect(error.pendingRecord.process?.observed).toMatchObject({ kind: 'gone', reason: 'absent' });
+    await expect(fsAsync.readFile(claim.sourcePath, 'utf8')).resolves.toBe(claim.content);
+    expect(await mdFiles(pendingDir)).toEqual([]);
   });
 
-  it('does not inspect or move after stat failure and preserves both stat and storage errors', async () => {
+  it.each([
+    'committed_platform_limited',
+    'committed_durability_unknown',
+  ] as const)('blocks source and target changes after a %s reclaim decision', async kind => {
+    const claim = await seedClaim(`cli_${DEAD_PID}_0_abc123_msg.md`);
+    const durabilityError = Object.assign(new Error(`directory fsync: ${kind}`), { code: 'EIO' });
+    const realWrite = fs.writeAtomic.bind(fs);
+    let faultHits = 0;
+    vi.spyOn(fs, 'writeAtomic').mockImplementation(async (targetPath, content) => {
+      if (targetPath.includes('-observations') && content.includes('"event":"decision"')) {
+        faultHits += 1;
+        await realWrite(targetPath, content);
+        return { kind, error: durabilityError };
+      }
+      return realWrite(targetPath, content);
+    });
+
+    const error = await persistenceError(makeReader().init());
+
+    expect(faultHits).toBeGreaterThanOrEqual(1);
+    expect(error.cause).toBe(durabilityError);
+    expect(error.writeResult).toEqual({ kind, error: durabilityError });
+    expect(error.pendingRecord.event).toBe('decision');
+    expect(error.pendingRecord.decision).toEqual({ kind: 'reclaim', reason: 'process_gone' });
+    await expect(fsAsync.readFile(claim.sourcePath, 'utf8')).resolves.toBe(claim.content);
+    expect(await mdFiles(pendingDir)).toEqual([]);
+  });
+
+  it('does not inspect or move after stat failure and preserves stat, storage, and audit evidence', async () => {
+    const claim = await seedClaim(`cli_${process.pid}_0_abc123_msg.md`);
     const originalStatError = Object.assign(new Error('stat EIO'), {
       code: 'EIO',
       detail: 'original-stat-fact',
     });
     const storageError = new Error('decision record failed');
-    const { fs } = makeMockFs({
-      statError: originalStatError,
-      writeAtomic: async (_targetPath, content) => {
-        if (content.includes('"event":"decision"')) throw storageError;
-        return { kind: 'durable' };
-      },
+    const realStat = fs.stat.bind(fs);
+    const realWrite = fs.writeAtomic.bind(fs);
+    const kill = vi.spyOn(process, 'kill');
+    const move = vi.spyOn(fs, 'move');
+    let statFaultHits = 0;
+    let writeFaultHits = 0;
+    vi.spyOn(fs, 'stat').mockImplementation(async targetPath => {
+      if (targetPath === claim.sourcePath) {
+        statFaultHits += 1;
+        throw originalStatError;
+      }
+      return realStat(targetPath);
     });
-    const { audit, events } = makeAudit();
+    vi.spyOn(fs, 'writeAtomic').mockImplementation(async (targetPath, content) => {
+      if (targetPath.includes('-observations') && content.includes('"event":"decision"')) {
+        writeFaultHits += 1;
+        throw storageError;
+      }
+      return realWrite(targetPath, content);
+    });
 
-    const error = await persistenceError(createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init());
+    const error = await persistenceError(makeReader().init());
 
+    expect(statFaultHits).toBeGreaterThanOrEqual(1);
+    expect(writeFaultHits).toBeGreaterThanOrEqual(1);
+    expect(kill).not.toHaveBeenCalled();
+    expect(move).not.toHaveBeenCalled();
     expect(error.originalStatError).toBe(originalStatError);
     expect(error.cause).toBe(storageError);
     expect(error.pendingRecord).toMatchObject({
-      rawName: DEFAULT_RAW_NAME,
+      rawName: claim.rawName,
       originalName: 'msg.md',
       event: 'decision',
       decision: { kind: 'skip', reason: 'stat_failed' },
     });
-    expect(error.pendingRecord.process).toBeUndefined();
-    expect(error.pendingRecord.lease).toBeUndefined();
-    expect(inspectProcessRef).not.toHaveBeenCalled();
-    expect(fs.move).not.toHaveBeenCalled();
-    expect(fs.writeExclusiveSync).not.toHaveBeenCalled();
+    await expect(fsAsync.readFile(claim.sourcePath, 'utf8')).resolves.toBe(claim.content);
+    expect(await mdFiles(pendingDir)).toEqual([]);
+    const events = await readAuditEvents();
     expect(events.some(event =>
-      event[0] === 'outbox_claim_failed' && String(event).includes('op=reconcile_stat')
+      event.type === 'outbox_claim_failed' && event.cols.some(column => column.includes('op=reconcile_stat'))
     )).toBe(true);
-  });
-
-  it('records source_absent without observing when stat reports ENOENT', async () => {
-    const { fs, writes } = makeMockFs({ statError: enoent('processing source') });
-    const { audit } = makeAudit();
-
-    await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
-
-    expect(inspectProcessRef).not.toHaveBeenCalled();
-    expect(fs.move).not.toHaveBeenCalled();
-    expect(fs.writeExclusiveSync).not.toHaveBeenCalled();
-    const records = capturedRecords(writes);
-    expect(records).toHaveLength(1);
-    expect(records[0]).toMatchObject({
-      event: 'decision',
-      decision: { kind: 'skip', reason: 'source_absent' },
-    });
-  });
-
-  it('retains an invalid legacy reference even when its mtime lease is over age', async () => {
-    const rawName = 'cli_9007199254740992_0_abc123_msg.md';
-    const { fs, writes } = makeMockFs({ rawName, mtimeMs: NOW - CLAIM_STALE_THRESHOLD_MS });
-    const { audit } = makeAudit();
-
-    await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
-
-    expect(inspectProcessRef).not.toHaveBeenCalled();
-    expect(fs.move).not.toHaveBeenCalled();
-    const records = capturedRecords(writes);
-    expect(records).toHaveLength(2);
-    expect(records[0].process?.observed).toBeUndefined();
-    expect(records[0].process?.decoded.kind).toBe('invalid');
-    expect(records[1].decision).toEqual({ kind: 'retain', reason: 'invalid_reference' });
   });
 });

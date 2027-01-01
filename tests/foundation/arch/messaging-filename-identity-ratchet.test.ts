@@ -14,6 +14,7 @@ const INBOX_REWRITE_FORBIDDEN_RE = 'extractMessageUuidFromId|UUID_V4_RE|\\.id = 
 describe('messaging filename identity ratchet (Phase 1230)', () => {
   const repoRoot = path.join(__dirname, '..', '..', '..');
 
+  // @verifies Messaging-OUT-ID
   it('production code contains no sequence counter symbols', () => {
     const cmd = `grep -rEn '${COUNTER_FORBIDDEN_RE}' ${path.join(repoRoot, 'src')} --include='*.ts' || true`;
     const out = execSync(cmd, { encoding: 'utf8' });
@@ -30,6 +31,7 @@ describe('messaging filename identity ratchet (Phase 1230)', () => {
     expect(offenders).toEqual([]);
   });
 
+  // @verifies Messaging-IN-ID
   it('async InboxWriter does not rewrite caller-owned id', () => {
     const inboxWriter = path.join(repoRoot, 'src/foundation/messaging/inbox-writer.ts');
     const cmd = `grep -rEn '${INBOX_REWRITE_FORBIDDEN_RE}' ${inboxWriter} || true`;

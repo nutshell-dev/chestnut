@@ -1,51 +1,61 @@
-/**
- * Phase 930: inbox branded handle + inflight claim lease + transient error handling
- */
-
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import * as fs from 'fs/promises';
-import * as path from 'path';
-import { tmpdir } from 'os';
-import { randomUUID } from 'crypto';
-import { createInboxWriter, createInboxReader, InboxReader, InboxWriter, MESSAGING_WRITER_LIMITS_DEFAULT } from '../../../src/foundation/messaging/index.js';
-
-
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fsAsync from 'node:fs/promises';
+import * as path from 'node:path';
+import {
+  createInboxWriter,
+  createInboxReader,
+  InboxReader,
+  InboxWriter,
+  MESSAGING_WRITER_LIMITS_DEFAULT,
+} from '../../../src/foundation/messaging/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { MESSAGING_AUDIT_EVENTS } from '../../../src/foundation/messaging/audit-events.js';
 import { CLAIM_STALE_THRESHOLD_MS } from '../../../src/foundation/messaging/claim-observation-store.js';
 import { getProcessStartTime } from '../../../src/foundation/process-exec/process-starttime.js';
 import type { InboxHandle } from '../../../src/foundation/messaging/types.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
-import type { AuditLog } from '../../../src/foundation/audit/index.js';
+import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createAuditReader, createAuditWriter, type AuditRecord } from '../../../src/foundation/audit/index.js';
+import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
+const LEGACY_START_TIME = 'Mon Jan 01 00:00:00 2020';
+
+// @verifies Messaging-V0
+// @verifies Messaging-LEASE
 describe('InboxReader phase 930', () => {
   let testDir: string;
   let nfs: FileSystem;
-  let auditCalls: Array<{ type: string; cols: string[] }>;
-  let audit: { write(type: string, ...cols: (string | number)[]): void };
+  let auditFs: NodeFileSystem;
+  let audit: ReturnType<typeof createAuditWriter>;
   let reader: InboxReader;
   let writer: InboxWriter;
 
   beforeEach(async () => {
-    // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
-    testDir = path.join(tmpdir(), `inbox-p930-${randomUUID()}`);
-    await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
-    await fs.mkdir(testDir, { recursive: true });
+    testDir = await createTrackedTempDir('inbox-p930-');
     nfs = createNoFsyncFileSystem(testDir);
-    auditCalls = [];
-    audit = {
-      write(type: string, ...cols: (string | number)[]) {
-        auditCalls.push({ type, cols: cols.map(String) });
-      },
-    };
+    auditFs = new NodeFileSystem({ baseDir: path.join(testDir, '_audit') });
+    audit = createAuditWriter(auditFs, 'audit.tsv', null);
     writer = createInboxWriter(nfs, '.', audit, MESSAGING_WRITER_LIMITS_DEFAULT);
     reader = createInboxReader(nfs, audit, testDir);
     await reader.init();
   });
 
   afterEach(async () => {
-    await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
+    vi.restoreAllMocks();
+    await audit.disposeWithOutcome();
+    await cleanupTempDir(testDir);
   });
+
+  async function readAuditEvents(): Promise<AuditRecord[]> {
+    const auditReader = createAuditReader(auditFs, 'audit.tsv');
+    try {
+      const events: AuditRecord[] = [];
+      for await (const event of auditReader.read()) events.push(event);
+      return events;
+    } finally {
+      auditReader.close();
+    }
+  }
 
   async function writeMsg(id: string, body: string) {
     await writer.write({
@@ -59,7 +69,15 @@ describe('InboxReader phase 930', () => {
     });
   }
 
-  // ─── Case 1: forged handle with path traversal → throw ────────────────────
+  async function movePendingToInflight(rawName: (originalName: string) => string) {
+    const pendingDir = path.join(testDir, 'inbox/pending');
+    const inflightDir = path.join(testDir, 'inbox/inflight');
+    const originalName = (await fsAsync.readdir(pendingDir)).find(name => name.endsWith('.md'))!;
+    const inflightPath = path.join(inflightDir, rawName(originalName));
+    await fsAsync.rename(path.join(pendingDir, originalName), inflightPath);
+    return { pendingDir, inflightDir, originalName, inflightPath };
+  }
+
   it('rejects forged handle with path traversal', async () => {
     const forged = { filePath: '../../../etc/passwd', originalFileName: 'test.md' } as InboxHandle;
     await expect(reader.ack(forged)).rejects.toThrow(/traversal/i);
@@ -67,191 +85,110 @@ describe('InboxReader phase 930', () => {
     await expect(reader.markMisrouted(forged)).rejects.toThrow(/traversal/i);
   });
 
-  // ─── Case 2: alive inflight claim → not reclaimed ─────────────────────────
-  it('does not reclaim inflight with alive PID and matching startTime', async () => {
+  it('does not reclaim inflight with a live PID and current nonzero startTime', async () => {
     await writeMsg('msg-1', 'hello');
-    const pid = process.pid;
-    const startTime = getProcessStartTime(pid);
+    const startTime = getProcessStartTime(process.pid);
     const startTimeHex = startTime ? Buffer.from(startTime).toString('hex') : '0';
+    const claim = await movePendingToInflight(originalName => `${process.pid}_${startTimeHex}_${originalName}`);
 
-    // Move pending file to inflight using the claim-lease format.
-    const pendingDir = path.join(testDir, 'inbox', 'pending');
-    const inflightDir = path.join(testDir, 'inbox', 'inflight');
-    const files = await fs.readdir(pendingDir);
-    const originalName = files.find(f => f.endsWith('.md'))!;
-    await fs.rename(
-      path.join(pendingDir, originalName),
-      path.join(inflightDir, `${pid}_${startTimeHex}_${originalName}`),
-    );
+    await createInboxReader(nfs, audit, testDir).init();
 
-    // Create a fresh reader; init() should leave the alive claim alone.
-    const freshAuditCalls: Array<{ type: string; cols: string[] }> = [];
-    const freshAudit = {
-      write(type: string, ...cols: (string | number)[]) {
-        freshAuditCalls.push({ type, cols: cols.map(String) });
-      },
-    };
-    const freshReader = createInboxReader(nfs, freshAudit, testDir);
-    await freshReader.init();
-
-    const pendingFiles = await fs.readdir(pendingDir);
-    expect(pendingFiles.filter(f => f.endsWith('.md'))).toHaveLength(0);
-
-    const inflightFiles = await fs.readdir(inflightDir);
-    expect(inflightFiles).toHaveLength(1);
-
-    const reconcileAudit = freshAuditCalls.filter(c => c.type === MESSAGING_AUDIT_EVENTS.INBOX_RECONCILE);
-    expect(reconcileAudit).toHaveLength(0);
+    expect((await fsAsync.readdir(claim.pendingDir)).filter(name => name.endsWith('.md'))).toHaveLength(0);
+    expect(await fsAsync.readdir(claim.inflightDir)).toHaveLength(1);
+    const events = await readAuditEvents();
+    expect(events.some(event => event.type === MESSAGING_AUDIT_EVENTS.INBOX_RECONCILE)).toBe(false);
   });
 
-  // ─── Case 3: startTime=0 + alive/unverifiable v0 owner → retain ───────────
-  it('retains inflight when startTime=0 and the v0 owner is alive but unverifiable', async () => {
-    await writeMsg('msg-1', 'hello');
-    const pid = process.pid;
-
-    const pendingDir = path.join(testDir, 'inbox', 'pending');
-    const inflightDir = path.join(testDir, 'inbox', 'inflight');
-    const files = await fs.readdir(pendingDir);
-    const originalName = files.find(f => f.endsWith('.md'))!;
-    const inflightPath = path.join(inflightDir, `${pid}_0_${originalName}`);
-    await fs.rename(path.join(pendingDir, originalName), inflightPath);
-
-    // Backdate mtime beyond STALE_THRESHOLD_MS (5 minutes)
+  it('does not reclaim an over-age live v0 claim with a nonzero legacy startTime', async () => {
+    await writeMsg('msg-old-start', 'hello');
+    const startTimeHex = Buffer.from(LEGACY_START_TIME).toString('hex');
+    const claim = await movePendingToInflight(originalName => `${process.pid}_${startTimeHex}_${originalName}`);
     const oldMtime = new Date(Date.now() - CLAIM_STALE_THRESHOLD_MS * 2);
-    await fs.utimes(inflightPath, oldMtime, oldMtime);
+    await fsAsync.utimes(claim.inflightPath, oldMtime, oldMtime);
 
-    const freshReader = createInboxReader(nfs, audit, testDir);
-    await freshReader.init();
+    await createInboxReader(nfs, audit, testDir).init();
 
-    const pendingFiles = (await fs.readdir(pendingDir)).filter(f => f.endsWith('.md'));
-    expect(pendingFiles).toHaveLength(0);
-    expect((await fs.readdir(inflightDir)).filter(f => f.endsWith('.md'))).toEqual([
-      path.basename(inflightPath),
+    expect((await fsAsync.readdir(claim.pendingDir)).filter(name => name.endsWith('.md'))).toHaveLength(0);
+    expect((await fsAsync.readdir(claim.inflightDir)).filter(name => name.endsWith('.md'))).toEqual([
+      path.basename(claim.inflightPath),
+    ]);
+    const events = await readAuditEvents();
+    expect(events.some(event => event.type === MESSAGING_AUDIT_EVENTS.INBOX_RECONCILE)).toBe(false);
+  });
+
+  it('retains inflight when startTime=0 and the live v0 owner is identity-unverifiable', async () => {
+    await writeMsg('msg-1', 'hello');
+    const claim = await movePendingToInflight(originalName => `${process.pid}_0_${originalName}`);
+    const oldMtime = new Date(Date.now() - CLAIM_STALE_THRESHOLD_MS * 2);
+    await fsAsync.utimes(claim.inflightPath, oldMtime, oldMtime);
+
+    await createInboxReader(nfs, audit, testDir).init();
+
+    expect((await fsAsync.readdir(claim.pendingDir)).filter(name => name.endsWith('.md'))).toHaveLength(0);
+    expect((await fsAsync.readdir(claim.inflightDir)).filter(name => name.endsWith('.md'))).toEqual([
+      path.basename(claim.inflightPath),
     ]);
   });
 
-  // ─── Case 4: startTime=0 with recent mtime → keep inflight ──────────────────
-  it('keeps inflight when startTime=0 but mtime lease has not expired', async () => {
+  it('keeps inflight when startTime=0 but the mtime lease has not expired', async () => {
     await writeMsg('msg-1', 'hello');
-    const pid = process.pid;
-
-    const pendingDir = path.join(testDir, 'inbox', 'pending');
-    const inflightDir = path.join(testDir, 'inbox', 'inflight');
-    const files = await fs.readdir(pendingDir);
-    const originalName = files.find(f => f.endsWith('.md'))!;
-    const inflightPath = path.join(inflightDir, `${pid}_0_${originalName}`);
-    await fs.rename(path.join(pendingDir, originalName), inflightPath);
-
-    // Keep recent mtime
+    const claim = await movePendingToInflight(originalName => `${process.pid}_0_${originalName}`);
     const recentMtime = new Date();
-    await fs.utimes(inflightPath, recentMtime, recentMtime);
+    await fsAsync.utimes(claim.inflightPath, recentMtime, recentMtime);
 
-    const freshReader = createInboxReader(nfs, audit, testDir);
-    await freshReader.init();
+    await createInboxReader(nfs, audit, testDir).init();
 
-    const pendingFiles = (await fs.readdir(pendingDir)).filter(f => f.endsWith('.md'));
-    expect(pendingFiles).toHaveLength(0);
-
-    const inflightFiles = await fs.readdir(inflightDir);
-    expect(inflightFiles).toHaveLength(1);
+    expect((await fsAsync.readdir(claim.pendingDir)).filter(name => name.endsWith('.md'))).toHaveLength(0);
+    expect(await fsAsync.readdir(claim.inflightDir)).toHaveLength(1);
   });
 
   it('reclaims a recent dead-PID startTime=0 claim before drain and delivers it', async () => {
     await writeMsg('msg-dead-drain', 'hello');
-    const pendingDir = path.join(testDir, 'inbox', 'pending');
-    const inflightDir = path.join(testDir, 'inbox', 'inflight');
-    const originalName = (await fs.readdir(pendingDir)).find(f => f.endsWith('.md'))!;
-    await fs.rename(
-      path.join(pendingDir, originalName),
-      path.join(inflightDir, `99999999_0_${originalName}`),
-    );
+    await movePendingToInflight(originalName => `99999999_0_${originalName}`);
 
     const result = await reader.drainAndDeliver();
 
     expect(result.kind).toBe('complete');
     expect(result.entries.map(entry => entry.message.id)).toEqual(['msg-dead-drain']);
     expect(result.handles).toHaveLength(1);
-    expect(auditCalls.some(c => c.type === MESSAGING_AUDIT_EVENTS.INBOX_RECONCILE)).toBe(true);
+    const events = await readAuditEvents();
+    expect(events.some(event => event.type === MESSAGING_AUDIT_EVENTS.INBOX_RECONCILE)).toBe(true);
   });
 
   it('keeps a recent live-PID startTime=0 claim during drain', async () => {
     await writeMsg('msg-live-drain', 'hello');
-    const pendingDir = path.join(testDir, 'inbox', 'pending');
-    const inflightDir = path.join(testDir, 'inbox', 'inflight');
-    const originalName = (await fs.readdir(pendingDir)).find(f => f.endsWith('.md'))!;
-    await fs.rename(
-      path.join(pendingDir, originalName),
-      path.join(inflightDir, `${process.pid}_0_${originalName}`),
-    );
+    const claim = await movePendingToInflight(originalName => `${process.pid}_0_${originalName}`);
 
     const result = await reader.drainAndDeliver();
 
     expect(result.kind).toBe('complete');
     expect(result.entries).toHaveLength(0);
     expect(result.handles).toHaveLength(0);
-    expect(await fs.readdir(inflightDir)).toHaveLength(1);
-    expect(auditCalls.some(c => c.type === MESSAGING_AUDIT_EVENTS.INBOX_RECONCILE)).toBe(false);
+    expect(await fsAsync.readdir(claim.inflightDir)).toHaveLength(1);
+    const events = await readAuditEvents();
+    expect(events.some(event => event.type === MESSAGING_AUDIT_EVENTS.INBOX_RECONCILE)).toBe(false);
   });
 
-  // ─── Case 5: transient read error → keep pending ──────────────────────────
-  it('keeps message in pending on transient read error', async () => {
-    const events: Array<[string, ...(string | number)[]]> = [];
-    const audit: AuditLog = {
-      write: (type: string, ...cols: (string | number)[]) => {
-        events.push([type, ...cols]);
-      },
-      preview: (s: string) => s,
-      message: (s: string) => s,
-      summary: (s: string) => s,
-    };
+  it.each([
+    ['EACCES', 'permission denied'],
+    ['ENOSPC', 'no space left'],
+  ])('keeps a real pending file on transient %s read error', async (code, message) => {
+    await writeMsg(`msg-${code}`, 'hello');
+    const readError = Object.assign(new Error(message), { code });
+    const read = vi.spyOn(nfs, 'read').mockRejectedValueOnce(readError);
 
-    const readError = Object.assign(new Error('permission denied'), { code: 'EACCES' });
-    const mockFs: FileSystem = {
-      list: vi.fn().mockResolvedValue([{ name: 'msg.md', path: '/inbox/pending/msg.md' }]),
-      read: vi.fn().mockRejectedValue(readError),
-      ensureDir: vi.fn().mockResolvedValue(undefined),
-    } as unknown as FileSystem;
+    const { entries, transientErrors } = await reader.drainInbox();
 
-    const r = createInboxReader(mockFs, audit, '/');
-    const { entries } = await r.drainInbox();
-
+    expect(read.mock.calls.length).toBeGreaterThanOrEqual(1);
     expect(entries).toHaveLength(0);
-    const failedAudit = events.filter(e => e[0] === MESSAGING_AUDIT_EVENTS.INBOX_FAILED);
-    expect(failedAudit).toHaveLength(1);
-    const reasonCol = failedAudit[0].find(c => typeof c === 'string' && c.includes('transient IO error'));
-    expect(reasonCol).toBeTruthy();
-    const codeCol = failedAudit[0].find(c => typeof c === 'string' && c.includes('error_code=EACCES'));
-    expect(codeCol).toBeTruthy();
-  });
-
-  // ─── Case 6: ENOSPC read error → keep pending (inverse whitelist) ──────────
-  it('keeps message in pending on ENOSPC read error', async () => {
-    const events: Array<[string, ...(string | number)[]]> = [];
-    const audit: AuditLog = {
-      write: (type: string, ...cols: (string | number)[]) => {
-        events.push([type, ...cols]);
-      },
-      preview: (s: string) => s,
-      message: (s: string) => s,
-      summary: (s: string) => s,
-    };
-
-    const readError = Object.assign(new Error('ENOSPC: no space left'), { code: 'ENOSPC' });
-    const mockFs: FileSystem = {
-      list: vi.fn().mockResolvedValue([{ name: 'msg.md', path: '/inbox/pending/msg.md' }]),
-      read: vi.fn().mockRejectedValue(readError),
-      ensureDir: vi.fn().mockResolvedValue(undefined),
-    } as unknown as FileSystem;
-
-    const r = createInboxReader(mockFs, audit, '/');
-    const { entries } = await r.drainInbox();
-
-    expect(entries).toHaveLength(0);
-    const failedAudit = events.filter(e => e[0] === MESSAGING_AUDIT_EVENTS.INBOX_FAILED);
-    expect(failedAudit).toHaveLength(1);
-    const reasonCol = failedAudit[0].find(c => typeof c === 'string' && c.includes('transient IO error'));
-    expect(reasonCol).toBeTruthy();
-    const codeCol = failedAudit[0].find(c => typeof c === 'string' && c.includes('error_code=ENOSPC'));
-    expect(codeCol).toBeTruthy();
+    expect(transientErrors).toBe(1);
+    const pendingFiles = (await fsAsync.readdir(path.join(testDir, 'inbox/pending')))
+      .filter(name => name.endsWith('.md'));
+    expect(pendingFiles).toHaveLength(1);
+    const events = await readAuditEvents();
+    const failed = events.filter(event => event.type === MESSAGING_AUDIT_EVENTS.INBOX_FAILED);
+    expect(failed).toHaveLength(1);
+    expect(failed[0].cols.some(column => column.includes('transient IO error'))).toBe(true);
+    expect(failed[0].cols.some(column => column.includes(`error_code=${code}`))).toBe(true);
   });
 });

@@ -1,78 +1,63 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { observeLegacyClaim } from '../../../src/foundation/messaging/claim-process-observation.js';
-import {
-  decodeProcessRef,
-  type inspectProcessRef as InspectProcessRefFn,
-  type ProcessEvidence,
-  type ProcessRef,
-  type ProcessRefDecode,
-  type ProcessRefObservation,
-} from '../../../src/foundation/process-exec/index.js';
 
-const EVIDENCE: ProcessEvidence = {
-  version: 1,
-  atMs: 123,
-  facts: [{ operation: 'inspect', outcome: 'start', compatibility: 'legacy-v0' }],
-};
+const DEAD_PID = 99_999_999;
+const LEGACY_START_TIME = 'Mon Jan 01 00:00:00 2020';
 
-const DECODED: ProcessRefDecode = {
-  kind: 'decoded',
-  value: 'legacy-reference' as ProcessRef,
-};
+function expectUnknownV0(facts: {
+  decoded: { kind: string; value?: string };
+  observed?: { kind: string; reason?: string; evidence: { facts: readonly unknown[] } };
+}, pid: number, startTime?: string): void {
+  expect(facts.decoded.kind).toBe('decoded');
+  expect(JSON.parse(facts.decoded.value!)).toEqual({
+    version: 0,
+    pid,
+    ...(startTime !== undefined && { startTime }),
+  });
+  expect(facts.observed?.kind).toBe('unknown');
+  expect(['identity_unverifiable', 'permission_denied']).toContain(facts.observed?.reason);
+  const encodedEvidence = JSON.stringify(facts.observed?.evidence);
+  expect(encodedEvidence).toContain('"value":"inspect"');
+  expect(encodedEvidence).toContain('"value":"legacy-v0"');
+  if (startTime !== undefined) expect(encodedEvidence).toContain(`"value":${JSON.stringify(startTime)}`);
+}
 
-const OBSERVED: ProcessRefObservation = {
-  kind: 'unknown',
-  reason: 'identity_unverifiable',
-  evidence: EVIDENCE,
-};
-
+// @verifies Messaging-V0
 describe('legacy claim process observation', () => {
-  it.each([
-    ['with a start time', 'legacy opaque start', { version: 0, pid: 42, startTime: 'legacy opaque start' }],
-    ['without a start time', undefined, { version: 0, pid: 42 }],
-  ])('passes the complete v0 reference and L1 results through %s', (
-    _label,
-    startTime,
-    expectedReference,
-  ) => {
-    const decode = vi.fn<typeof decodeProcessRef>().mockReturnValue(DECODED);
-    const inspect = vi.fn<typeof InspectProcessRefFn>().mockReturnValue(OBSERVED);
-
-    const facts = observeLegacyClaim(42, startTime, {
-      decodeProcessRef: decode,
-      inspectProcessRef: inspect,
-    });
-
-    expect(decode).toHaveBeenCalledTimes(1);
-    expect(decode).toHaveBeenCalledWith(expectedReference);
-    expect(inspect).toHaveBeenCalledTimes(1);
-    expect(inspect).toHaveBeenCalledWith('legacy-reference');
-    expect(facts.decoded).toBe(DECODED);
-    expect(facts.observed).toBe(OBSERVED);
-    expect(facts).toEqual({ decoded: DECODED, observed: OBSERVED });
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
-  it('returns complete invalid decode evidence without inspecting the process', () => {
-    const decoded: ProcessRefDecode = {
+  it.each([
+    ['with a start time', LEGACY_START_TIME],
+    ['without a start time', undefined],
+  ])('uses the real v0 decoder and observer %s', (_label, startTime) => {
+    const facts = observeLegacyClaim(process.pid, startTime);
+
+    expectUnknownV0(facts, process.pid, startTime);
+  });
+
+  it('observes an absent v0 PID through the real ProcessExec path', () => {
+    const facts = observeLegacyClaim(DEAD_PID);
+
+    expect(facts.decoded).toEqual({
+      kind: 'decoded',
+      value: JSON.stringify({ version: 0, pid: DEAD_PID }),
+    });
+    expect(facts.observed).toMatchObject({ kind: 'gone', reason: 'absent' });
+    expect(JSON.stringify(facts.observed?.evidence)).toContain('"value":"legacy-v0"');
+  });
+
+  it.each([0, 9_007_199_254_740_992])('rejects invalid PID %s without probing the OS', pid => {
+    const kill = vi.spyOn(process, 'kill');
+
+    const facts = observeLegacyClaim(pid);
+
+    expect(facts.decoded).toMatchObject({
       kind: 'invalid',
       reason: 'invalid_v0_shape_or_pid',
-      evidence: EVIDENCE,
-    };
-    const decode = vi.fn<typeof decodeProcessRef>().mockReturnValue(decoded);
-    const inspect = vi.fn<typeof InspectProcessRefFn>();
-
-    expect(observeLegacyClaim(0, undefined, {
-      decodeProcessRef: decode,
-      inspectProcessRef: inspect,
-    })).toEqual({ decoded });
-    expect(inspect).not.toHaveBeenCalled();
-  });
-
-  it('uses the L1 decoder and observer by default', () => {
-    const facts = observeLegacyClaim(process.pid);
-    const expectedDecode = decodeProcessRef({ version: 0, pid: process.pid });
-
-    expect(facts.decoded).toEqual(expectedDecode);
-    if (expectedDecode.kind === 'decoded') expect(facts.observed).toBeDefined();
+    });
+    expect(facts.observed).toBeUndefined();
+    expect(kill).not.toHaveBeenCalled();
   });
 });
